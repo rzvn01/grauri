@@ -78,6 +78,8 @@ struct Slot {
 }
 
 pub struct Inner {
+    /// Changes when slots get new numbers.
+    pub generation: u64,
     ids: BTreeMap<PointId, u32>,
     slots: Vec<Option<Slot>>,
     dense: BTreeMap<String, Column>,
@@ -119,6 +121,7 @@ pub enum Allowed<'a> {
 impl Inner {
     pub fn new(dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> Inner {
         Inner {
+            generation: 0,
             ids: BTreeMap::new(),
             slots: Vec::new(),
             dense: dense
@@ -378,6 +381,7 @@ impl Inner {
         let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).chain(multi).collect();
         let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
         let mut fresh = Inner::new(&dense, &sparse);
+        fresh.generation = self.generation + 1;
         for (path, field) in self.indexes.1.drain() {
             fresh.set_schema(&path, Some(field));
         }
@@ -631,8 +635,15 @@ impl Inner {
         let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
         if start > 0 {
             let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
-            let ok = |s: u32| d.present[s as usize] && self.is_allowed(s, allowed);
-            d.graph.search(ef, near, &ok).into_iter().for_each(|h| top.add(h));
+            // Nodes that are being inserted right now are compared one by one below.
+            let ok =
+                |s: u32| (s as usize) < d.indexed && d.present[s as usize] && self.is_allowed(s, allowed);
+            let found = d.graph.search(ef, near, &ok);
+            let seen: HashSet<u32> =
+                if d.open.is_empty() { HashSet::new() } else { found.iter().map(|h| h.1).collect() };
+            found.into_iter().for_each(|h| top.add(h));
+            let open = d.open.iter().filter(|(s, missing)| *missing && !seen.contains(s) && ok(*s));
+            open.for_each(|(s, _)| top.add(Hit(near(*s), *s)));
         }
         for s in self.candidates(allowed, start).filter(|s| d.present[*s as usize]) {
             top.add(Hit(near(s), s));
@@ -711,8 +722,84 @@ impl Inner {
                 (d.params.m, d.params.ef_construct) = (p.m, p.ef_construct);
                 d.graph = crate::hnsw::Hnsw::new(p.m, p.ef_construct);
                 d.indexed = 0;
+                d.open.clear();
+                d.stored = 0;
             }
         }
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Names of vectors whose graph is not begun, so that one from a file helps.
+    pub fn graphs_wanted(&self) -> Vec<String> {
+        let wanted = |d: &Column| d.params.m > 0 && d.indexed == 0 && self.slots.len() >= INDEX_FROM;
+        self.dense.iter().filter(|(_, d)| wanted(d)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Names of vectors whose graph has grown since it was stored.
+    pub fn graphs_grown(&self) -> Vec<String> {
+        let grown = |d: &Column| {
+            d.open.is_empty() && d.indexed >= 10_000 && d.indexed - d.stored.min(d.indexed) > d.indexed / 20
+        };
+        self.dense.iter().filter(|(_, d)| grown(d)).map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn graph_is_stored(&mut self, name: &str) {
+        if let Some(d) = self.dense.get_mut(name) {
+            d.stored = d.indexed;
+        }
+    }
+
+    pub fn graph_settings(&self, name: &str) -> Option<Value> {
+        let p = &self.dense.get(name)?.params;
+        Some(crate::stored::settings(p.size, p.m, p.ef_construct, &format!("{:?}", p.distance)))
+    }
+
+    /// Settings, and up to which slot the graph is complete.
+    pub fn graph_head(&self, name: &str) -> Option<(Value, usize)> {
+        let d = self.dense.get(name)?;
+        Some((self.graph_settings(name)?, d.indexed))
+    }
+
+    pub fn graph_nodes(&self, name: &str, slots: std::ops::Range<usize>) -> Vec<crate::stored::Node> {
+        let Some(d) = self.dense.get(name) else { return Vec::new() };
+        let mut out = Vec::with_capacity(slots.len());
+        let live = slots.filter(|s| d.present[*s] && self.slots[*s].is_some());
+        d.each(live.map(|s| s as u32), |slot, v| {
+            let (level, links) = d.graph.node(slot as usize);
+            out.push(crate::stored::Node {
+                slot,
+                id: self.id(slot),
+                sum: crate::stored::checksum(v),
+                level,
+                links,
+            });
+        });
+        out
+    }
+
+    /// Appends the checksums of vectors; None where there is none.
+    pub fn graph_sums(&self, name: &str, slots: std::ops::Range<usize>, out: &mut Vec<Option<u32>>) {
+        let start = slots.start;
+        out.resize(slots.end, None);
+        let Some(d) = self.dense.get(name) else { return };
+        let live = slots.filter(|s| d.present[*s] && self.slots[*s].is_some());
+        d.each(live.map(|s| s as u32), |slot, v| out[slot as usize] = Some(crate::stored::checksum(v)));
+        debug_assert!(out.len() >= start);
+    }
+
+    /// Takes over a graph from a file, unless something changed meanwhile.
+    pub fn graph_restore(&mut self, name: &str, g: crate::stored::Graph, generation: u64) -> bool {
+        let same = self.generation == generation;
+        let Some(d) = self.dense.get_mut(name).filter(|d| same && d.indexed == 0) else { return false };
+        let weak = g.open.iter().filter(|(_, missing)| !missing).map(|(s, _)| *s).collect();
+        d.graph = crate::hnsw::Hnsw::restored(d.params.m, d.params.ef_construct, g.nodes, &weak);
+        d.indexed = g.slots;
+        d.stored = g.slots;
+        d.open = g.open;
+        true
     }
 
     /// Reserves graph nodes for vectors that are not indexed yet.
@@ -724,6 +811,7 @@ impl Inner {
                 d.graph.grow(total);
                 any = true;
             }
+            any |= !d.open.is_empty();
         }
         any
     }
@@ -732,6 +820,22 @@ impl Inner {
     pub fn index_step(&self, threads: usize) -> Vec<(String, usize)> {
         let mut done = Vec::new();
         for (name, d) in &self.dense {
+            if !d.open.is_empty() {
+                let part = &d.open[d.open.len().saturating_sub(64 * threads)..];
+                let sim = |a: u32, b: u32| d.sim(a, b);
+                std::thread::scope(|s| {
+                    for slots in part.chunks(part.len().div_ceil(threads)) {
+                        s.spawn(move || {
+                            for (i, _) in slots.iter().filter(|(i, _)| self.slots[*i as usize].is_some()) {
+                                let own = d.at(*i);
+                                d.graph.insert(*i, &d.compare(&own), &sim);
+                            }
+                        });
+                    }
+                });
+                done.push((name.clone(), d.indexed));
+                continue;
+            }
             let end = (d.indexed + 64 * threads).min(d.graph.len());
             if end <= d.indexed {
                 continue;
@@ -759,9 +863,14 @@ impl Inner {
         done
     }
 
-    pub fn index_commit(&mut self, done: Vec<(String, usize)>) {
+    pub fn index_commit(&mut self, done: Vec<(String, usize)>, threads: usize) {
         for (name, end) in done {
-            self.dense.get_mut(&name).unwrap().indexed = end;
+            let d = self.dense.get_mut(&name).expect("vector names do not change while indexing");
+            if d.open.is_empty() {
+                d.indexed = end;
+            } else {
+                d.open.truncate(d.open.len().saturating_sub(64 * threads));
+            }
         }
     }
 

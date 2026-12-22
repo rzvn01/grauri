@@ -44,7 +44,7 @@ All instances depend on the one volume. High availability does not replace backu
 
 - With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
-- `/readyz` answers when all data is loaded. Searches are complete from the first moment; until the index is built again after a start, they compare more vectors and take longer.
+- `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
 - `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
 
@@ -134,12 +134,16 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
 
+## The stored search index
+
+The leader stores the search index of collections with 10,000 points or more, and again whenever it has grown by 5 %. The files need about 130 bytes per point. They are only a shortcut: every entry has a checksum of its vector, so changed points are added again, and a missing or damaged file means that the index is built from the data. Files can be deleted at any time while Grauri is stopped. Backups do not contain them.
+
 ## Moving data
 
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.0 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.1 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.

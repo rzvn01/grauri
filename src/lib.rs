@@ -24,6 +24,7 @@ pub mod relay;
 pub mod s3;
 pub mod server;
 pub mod snapshot;
+pub mod stored;
 mod text;
 pub mod token;
 pub mod types;

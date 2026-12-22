@@ -51,15 +51,48 @@ impl Hnsw {
 
     pub fn grow(&mut self, len: usize) {
         for id in self.nodes.len()..len {
+            let level = self.level(id);
+            self.nodes.push(Node { level, links: RwLock::new(Vec::new()) });
+        }
+    }
+
+    fn level(&self, id: usize) -> usize {
+        {
             // Deterministic level from a mixed id, distributed like -ln(u)/ln(m).
             let mut x = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
             x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             x ^= x >> 31;
             let u = ((x >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
-            let level = ((-u.ln() / (self.m as f64).ln()) as usize).min(16);
-            self.nodes.push(Node { level, links: RwLock::new(Vec::new()) });
+            ((-u.ln() / (self.m as f64).ln()) as usize).min(16)
         }
+    }
+
+    /// Level and links of a node, for a file.
+    pub fn node(&self, id: usize) -> (usize, Vec<Vec<u32>>) {
+        (self.nodes[id].level, self.nodes[id].links.read().clone())
+    }
+
+    /// A graph from a file. Nodes without contents wait to be inserted; `weak` ones
+    /// are inserted again and are no place to start from.
+    pub fn restored(
+        m: usize,
+        ef_construct: usize,
+        nodes: Vec<Option<(usize, Vec<Vec<u32>>)>>,
+        weak: &std::collections::HashSet<u32>,
+    ) -> Hnsw {
+        let mut graph = Hnsw::new(m, ef_construct);
+        let mut entry: Option<(u32, usize)> = None;
+        for (id, n) in nodes.into_iter().enumerate() {
+            let (level, links) = n.unwrap_or_else(|| (graph.level(id), Vec::new()));
+            let linked = links.first().is_some_and(|l| !l.is_empty()) && !weak.contains(&(id as u32));
+            if linked && entry.is_none_or(|(_, top)| level > top) {
+                entry = Some((id as u32, level));
+            }
+            graph.nodes.push(Node { level, links: RwLock::new(links) });
+        }
+        graph.entry = RwLock::new(entry);
+        graph
     }
 
     fn cap(&self, layer: usize) -> usize {

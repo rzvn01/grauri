@@ -30,6 +30,11 @@ pub struct Column {
     pub present: Vec<bool>,
     pub graph: Hnsw,
     pub indexed: usize,
+    /// Slots below `indexed` that wait to be inserted: true if they are not in the
+    /// graph at all, false if they only have few links.
+    pub open: Vec<(u32, bool)>,
+    /// `indexed` when the graph was stored last.
+    pub stored: usize,
     cache: Option<(File, PathBuf)>,
     /// The cache could not be written; originals stay in memory from then on.
     cache_failed: bool,
@@ -61,6 +66,8 @@ impl Column {
             present: Vec::new(),
             graph,
             indexed: 0,
+            open: Vec::new(),
+            stored: 0,
             cache: None,
             cache_failed: false,
         }

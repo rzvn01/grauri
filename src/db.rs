@@ -8,6 +8,7 @@ use crate::follow::Follower;
 use crate::frame;
 use crate::ha::Ha;
 use crate::index::Field;
+use crate::stored;
 use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
@@ -527,6 +528,11 @@ impl Db {
         Ok(db)
     }
 
+    /// Whether this instance writes at all, without asking the storage.
+    fn leads_now(&self) -> bool {
+        self.engine.read().is_some()
+    }
+
     pub fn still_leads(&self) -> bool {
         self.engine.read().clone().is_some_and(|e| !e.status().failed() && e.is_owner())
     }
@@ -682,6 +688,8 @@ impl Db {
             engine.write(chunk.to_vec())?;
         }
         *self.engine.write() = Some(engine);
+        let known: Vec<u64> = self.collections.read().values().map(|c| c.number).collect();
+        stored::clean(&self.dir, &|n| known.contains(&n));
         Ok(())
     }
 
@@ -1266,10 +1274,48 @@ impl Db {
 
 fn index_loop(db: Weak<Db>) {
     let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 16));
-    while let Some(db) = db.upgrade() {
-        let all: Vec<_> = db.collections.read().values().cloned().collect();
-        drop(db);
+    // Collections and generations whose files were looked at.
+    let mut tried = std::collections::HashSet::new();
+    while let Some(strong) = db.upgrade() {
+        let all: Vec<_> = strong.collections.read().values().cloned().collect();
+        let dir = strong.dir.clone();
+        drop(strong);
         for c in all {
+            let (wanted, generation) = {
+                let inner = c.inner.read();
+                (inner.graphs_wanted(), inner.generation)
+            };
+            for name in wanted {
+                if tried.insert((c.number, generation, name.clone())) {
+                    let start = std::time::Instant::now();
+                    if let Some((g, generation)) = stored::load(&dir, c.number, &c.inner, &name) {
+                        let (all, open) = (g.slots, g.open.len());
+                        if c.inner.write().graph_restore(&name, g, generation) {
+                            println!(
+                                "search index of {all} points read in {:.1?}, {open} to add",
+                                start.elapsed()
+                            );
+                        }
+                    }
+                }
+            }
+            let grown = c.inner.read().graphs_grown();
+            for name in grown {
+                let Some(db) = db.upgrade() else { return };
+                if !db.leads_now() {
+                    break;
+                }
+                let leads = || db.still_leads();
+                match stored::save(&dir, c.number, &c.inner, &name, &leads) {
+                    Ok(true) => c.inner.write().graph_is_stored(&name),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("search index: {e}; it will be built again after a restart");
+                        // Tried again when it has grown further.
+                        c.inner.write().graph_is_stored(&name);
+                    }
+                }
+            }
             // Waiting for the lock would hold up new searches behind a long one.
             if !c.inner.try_write().is_some_and(|mut inner| inner.index_reserve()) {
                 continue;
@@ -1283,7 +1329,7 @@ fn index_loop(db: Weak<Db>) {
                 }
                 loop {
                     if let Some(mut inner) = c.inner.try_write_for(Duration::from_millis(5)) {
-                        inner.index_commit(done);
+                        inner.index_commit(done, threads);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(5));
