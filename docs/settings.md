@@ -21,13 +21,13 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_BACKUP_HOURS` | `backup.hours` | `24` | Hours between two backups, 1 to 744 |
 | `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | 1 to 3650. Older backups are removed, except the newest three |
 | `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |
-| `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Uploaded snapshots are not limited |
+| `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Requests that only read may have 8 MiB. Uploaded snapshots are not limited |
 | `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
 | `GRAURI_GRPC_ADDRESS` | fixed | `0.0.0.0:6334` | Address of the gRPC interface |
 
 Certificate files are checked every minute. A renewed certificate is used for new connections without a restart; incomplete files are ignored and logged.
 
-`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs one of the keys. `/readyz` answers 503 while an instance loads its data again.
+`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs a key that is not limited to collections. `/readyz` answers 503 while an instance loads its data again.
 
 ## Collections
 

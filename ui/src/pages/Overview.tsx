@@ -31,10 +31,11 @@ export function Overview() {
   const wanted = big.reduce((n, c) => n + c.info!.points_count * vectorsOf(c.info!).filter((v) => v.kind === 'dense').length, 0)
   const done = big.reduce((n, c) => n + c.info!.indexed_vectors_count, 0)
   const building = big.filter((c) => c.info!.indexed_vectors_count < c.info!.points_count * 0.9)
-  const old = info?.backups && (!info.last_backup || info.now - info.last_backup > 36 * 3600)
+  const late = (info?.backup_hours ?? 24) * 1.5
+  const old = info?.backups && (!info.last_backup || info.now - info.last_backup > late * 3600)
   const todo: [string, string, string][] = [
     ...(info && !info.backups && everything ? [['!', 'backups to S3 are not set up', '#/backups'] as [string, string, string]] : []),
-    ...(old ? [['!', info.last_backup ? 'the last backup is older than 36 hours' : 'there is no backup yet', '#/backups'] as [string, string, string]] : []),
+    ...(old ? [['!', info.last_backup ? `the last backup is older than ${Math.round(late)} hours` : 'there is no backup yet', '#/backups'] as [string, string, string]] : []),
     ...(building.length ? [[count(building.length), building.length === 1 ? 'collection builds its search index' : 'collections build their search index', '#/collections'] as [string, string, string]] : []),
   ]
   return (

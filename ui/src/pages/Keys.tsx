@@ -15,7 +15,7 @@ export function Keys() {
   const [fresh, setFresh] = useState<{ name: string; key: string } | null>(null)
   const [name, setName] = useState('')
   const [role, setRole] = useState<Role>('reader')
-  const [chosen, setChosen] = useState<string[]>([])
+  const [chosen, setChosen] = useState<string[] | null>(null)
   const [days, setDays] = useState('365')
   const [failed, setFailed] = useState('')
   const reload = () => client.invalidateQueries({ queryKey: ['keys'] })
@@ -23,10 +23,10 @@ export function Keys() {
     e.preventDefault()
     setFailed('')
     try {
-      const { key } = await call<{ key: string }>('POST', '/keys', { name, role, collections: chosen.length ? chosen : null, days: days ? Number(days) : null })
+      const { key } = await call<{ key: string }>('POST', '/keys', { name, role, collections: chosen, days: days ? Number(days) : null })
       setFresh({ name, key })
       setName('')
-      setChosen([])
+      setChosen(null)
       await reload()
     } catch (e) {
       setFailed(messageOf(e))

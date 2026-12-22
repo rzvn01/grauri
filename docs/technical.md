@@ -166,7 +166,7 @@ client.upsert("docs", [models.PointStruct(id=1, vector=text("The machine stopped
 client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
 ```
 
-BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors, one request at a time; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
+BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors; requests take turns after every 16 texts; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
 
 ## Dashboard
 

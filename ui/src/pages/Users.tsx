@@ -63,9 +63,9 @@ export function Users() {
                     <span className="flex flex-wrap justify-end gap-x-3">
                       {u.locked && <Button variant="link" onClick={() => act(u, { unlock: true }, 'User unlocked')}>Unlock</Button>}
                       <Button variant="link" onClick={() => setEditing(u)}>Edit</Button>
-                      <Button variant="link" onClick={() => void reset(u).catch(report)}>Reset password</Button>
                       {u.username !== own && (
                         <>
+                          <Button variant="link" onClick={() => void reset(u).catch(report)}>Reset password</Button>
                           <Button variant="link" onClick={() => act(u, { disabled: !u.disabled }, u.disabled ? 'User enabled' : 'User disabled')}>{u.disabled ? 'Enable' : 'Disable'}</Button>
                           <Button variant="link" onClick={() => void remove(u).catch(report)}>Delete</Button>
                         </>
@@ -98,7 +98,7 @@ function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: {
   const [username, setUsername] = useState(user?.username ?? '')
   const [name, setName] = useState(user?.name ?? '')
   const [role, setRole] = useState<Role>(user?.role ?? 'reader')
-  const [chosen, setChosen] = useState<string[]>(user?.collections ?? [])
+  const [chosen, setChosen] = useState<string[] | null>(user?.collections ?? null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   async function submit(e: SyntheticEvent) {
@@ -107,13 +107,13 @@ function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: {
     setBusy(true)
     setError('')
     try {
-      const body = { username: username.trim().toLowerCase(), name, role, collections: role === 'admin' || !chosen.length ? null : chosen }
+      const body = { username: username.trim().toLowerCase(), name, role, collections: role === 'admin' ? null : chosen }
       await onSave(body)
       if (!user) {
         setUsername('')
         setName('')
         setRole('reader')
-        setChosen([])
+        setChosen(null)
       }
     } catch (e) {
       setError(messageOf(e))
@@ -125,7 +125,7 @@ function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: {
     <form className="flex flex-wrap items-start gap-3 px-(--edge) pt-2 pb-6" onSubmit={submit}>
       {!user && <Field name="User name" className="w-52"><Input value={username} onChange={(e) => setUsername(e.target.value)} required maxLength={64} pattern="[A-Za-z0-9._@\-]+" autoComplete="off" /></Field>}
       <Field name="Name" className="w-52"><Input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="off" /></Field>
-      <Access role={role} setRole={setRole} chosen={chosen} setChosen={setChosen} names={[...new Set([...names, ...chosen])]} />
+      <Access role={role} setRole={setRole} chosen={chosen} setChosen={setChosen} names={[...new Set([...names, ...(chosen ?? [])])]} />
       <div className="mt-6 flex gap-2">
         <Button type="submit" variant="primary" aria-disabled={busy || undefined}>{user ? 'Save' : 'Add user'}</Button>
         {onCancel && <Button onClick={onCancel}>Cancel</Button>}

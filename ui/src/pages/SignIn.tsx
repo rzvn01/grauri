@@ -52,7 +52,7 @@ export function SignIn({ first }: { first: boolean }) {
 /** Everybody replaces the temporary password before anything else. */
 export function FirstPassword({ user }: { user: Me }) {
   return (
-    <Card title="Set your password" line={`Welcome, ${user.name}. The temporary password works only once.`}>
+    <Card title="Set your password" line={`Welcome, ${user.name}. Replace the temporary password with your own.`}>
       <NewPassword old="Temporary password" />
     </Card>
   )

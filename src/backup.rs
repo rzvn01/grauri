@@ -43,7 +43,7 @@ struct Index {
 
 pub struct Backup {
     s3: S3,
-    every: Duration,
+    pub every: Duration,
     keep_days: i64,
     running: Mutex<HashMap<String, File>>,
     runtime: tokio::runtime::Handle,

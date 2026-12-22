@@ -5,7 +5,7 @@ export const roleNames: Record<Role, string> = { admin: 'Administrator', editor:
 export const roleHelp: Record<Role, string> = { admin: 'everything, with users and keys', editor: 'changes data and collections', reader: 'searches and reads' }
 
 /** Role and collections, for a user or a key. */
-export function Access({ role, setRole, chosen, setChosen, names, noAdmin }: { role: Role; setRole: (r: Role) => void; chosen: string[]; setChosen: (c: string[]) => void; names: string[]; noAdmin?: boolean }) {
+export function Access({ role, setRole, chosen, setChosen, names, noAdmin }: { role: Role; setRole: (r: Role) => void; chosen: string[] | null; setChosen: (c: string[] | null) => void; names: string[]; noAdmin?: boolean }) {
   return (
     <>
       <Field name="Role" hint={roleHelp[role]} className="w-52">
@@ -16,7 +16,11 @@ export function Access({ role, setRole, chosen, setChosen, names, noAdmin }: { r
       {role !== 'admin' && (
         <fieldset className="grid w-72 content-start gap-1 text-[13px]">
           <legend className="font-semibold">Collections</legend>
-          <div className="mt-1 max-h-30 overflow-auto rounded-control border border-line-strong py-1">
+          <Select aria-label="Collections" className="mt-1 mb-1 w-full max-w-none" value={chosen ? 'some' : 'all'} onChange={(e) => setChosen(e.target.value === 'all' ? null : [])}>
+            <option value="all">All, also new ones</option>
+            <option value="some">Only these:</option>
+          </Select>
+          {chosen && <div className="max-h-30 overflow-auto rounded-control border border-line-strong py-1">
             {names.map((n) => (
               <label key={n} className="flex min-w-0 items-center gap-2 px-2.5 py-1 text-sm hover:bg-hover">
                 <Checkbox checked={chosen.includes(n)} onChange={(e) => setChosen(e.target.checked ? [...chosen, n] : chosen.filter((c) => c !== n))} />
@@ -24,8 +28,8 @@ export function Access({ role, setRole, chosen, setChosen, names, noAdmin }: { r
               </label>
             ))}
             {!names.length && <p className="px-2.5 py-1 text-muted">There are none yet.</p>}
-          </div>
-          <small className="text-xs text-muted">{chosen.length ? 'Only the marked ones.' : 'None marked: all, also new ones.'}</small>
+          </div>}
+          {chosen && !chosen.length && <small className="text-xs text-warn">Mark at least one.</small>}
         </fieldset>
       )}
     </>

@@ -3,7 +3,7 @@ import { QueryClient, useQuery } from '@tanstack/react-query'
 export type Role = 'admin' | 'editor' | 'reader'
 export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean }
 export interface Session { user: Me | null; open: boolean; users: boolean }
-export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number }
+export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number }
 export interface DenseVector { size: number; distance: string; datatype?: string; multivector_config?: object | null; hnsw_config?: object; quantization_config?: object }
 export interface Collection {
   points_count: number
@@ -53,7 +53,22 @@ export const client = new QueryClient({ defaultOptions: { queries: { retry: 1, s
 export const link = (name: string) => '/collections/' + encodeURIComponent(name)
 
 export const useSession = () => useQuery({ queryKey: ['me'], queryFn: () => call<Session>('GET', '/auth/me'), staleTime: 60000 })
-export const useInfo = () => useQuery({ queryKey: ['info'], queryFn: () => call<Info>('GET', '/info'), refetchInterval: 15000 })
+/** The time in the name of a backup, in seconds: 20261222T183841Z. */
+export const timeOf = (backup: string) => Date.parse(backup.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z')) / 1000
+export const useInfo = () =>
+  useQuery({
+    queryKey: ['info'],
+    refetchInterval: 15000,
+    queryFn: async () => {
+      const info = await call<Info>('GET', '/info')
+      // Only the leader remembers the last backup; the others look at the list.
+      if (info.backups && !info.last_backup) {
+        const all = await call<BackupEntry[]>('GET', '/backups').catch(() => [])
+        info.last_backup = all.length ? timeOf(all[all.length - 1]!.name) : null
+      }
+      return info
+    },
+  })
 export const useCollections = () =>
   useQuery({
     queryKey: ['collections'],
