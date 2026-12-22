@@ -20,7 +20,7 @@ const SNAPSHOT: u64 = 0x5653_4e41_5001;
 pub struct Collection {
     number: u64,
     /// The settings as the client sent them.
-    pub config: Value,
+    pub config: RwLock<Value>,
     pub inner: RwLock<Inner>,
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
@@ -85,7 +85,7 @@ impl Collection {
         }
         Ok(Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
-            config: meta["config"].clone(),
+            config: RwLock::new(meta["config"].clone()),
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
@@ -94,7 +94,8 @@ impl Collection {
 
     fn meta(&self) -> Vec<u8> {
         let schema = &self.inner.read().schema;
-        serde_json::to_vec(&json!({"number": self.number, "config": self.config, "schema": schema})).unwrap()
+        serde_json::to_vec(&json!({"number": self.number, "config": *self.config.read(), "schema": schema}))
+            .unwrap()
     }
 }
 
@@ -120,13 +121,20 @@ impl Selector {
     }
 }
 
+#[derive(PartialEq)]
+pub enum Mode {
+    Upsert,
+    InsertOnly,
+    UpdateOnly,
+}
+
 pub enum Update {
-    Upsert(Vec<Point>),
+    Upsert { points: Vec<Point>, mode: Mode, only: Option<Filter> },
     Delete(Selector),
     SetPayload { payload: Map<String, Value>, at: Option<String>, replace: bool, to: Selector },
     DeletePayload(Vec<String>, Selector),
     ClearPayload(Selector),
-    SetVectors(Vec<(PointId, Vec<(String, Vector)>)>),
+    SetVectors(Vec<(PointId, Vec<(String, Vector)>)>, Option<Filter>),
     DeleteVectors(Vec<String>, Selector),
 }
 
@@ -174,10 +182,15 @@ impl Update {
             Ok(edited.collect())
         };
         match self {
-            Update::Upsert(mut points) => {
+            Update::Upsert { mut points, mode, only } => {
                 for p in &mut points {
                     inner.prepare(&mut p.vectors)?;
                 }
+                let only = only.as_ref().map(|f| vec![f]);
+                points.retain(|p| match inner.slot(p.id) {
+                    Some(s) => mode != Mode::InsertOnly && inner.matches(s, only.as_deref()),
+                    None => mode != Mode::UpdateOnly,
+                });
                 Ok(points.into_iter().map(Change::Put).collect())
             }
             Update::Delete(sel) => {
@@ -198,13 +211,17 @@ impl Update {
                 }
                 edit(&to, &|p| p.vectors.retain(|(n, _)| !names.contains(n)))
             }
-            Update::SetVectors(list) => {
+            Update::SetVectors(list, only) => {
+                let only = only.as_ref().map(|f| vec![f]);
                 let mut points: BTreeMap<PointId, Point> = BTreeMap::new();
                 for (id, mut vectors) in list {
                     inner.prepare(&mut vectors)?;
                     let slot = inner.slot(id).ok_or_else(|| {
                         ApiError::NotFound(format!("Not found: No point with id {} found", id.json()))
                     })?;
+                    if !inner.matches(slot, only.as_deref()) {
+                        continue;
+                    }
                     let p = points.entry(id).or_insert_with(|| inner.point(slot));
                     for (n, v) in vectors {
                         p.vectors.retain(|(have, _)| *have != n);
@@ -290,6 +307,30 @@ impl Db {
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
         Ok(())
+    }
+
+    /// Stores new settings. Those for the index apply when it is built again.
+    pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
+        let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
+        let c = self.get(name)?;
+        let _changes = self.lock(&c, name)?;
+        let old = c.config.read().clone();
+        let mut config = old.clone();
+        for (k, v) in new.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+            match (config[k].as_object_mut(), v) {
+                (Some(have), Value::Object(v)) => {
+                    have.extend(v.clone().into_iter().filter(|(_, v)| !v.is_null()))
+                }
+                _ => config[k] = v.clone(),
+            }
+        }
+        parse_config(&config)?;
+        *c.config.write() = config;
+        let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
+        written.map_err(|e| {
+            *c.config.write() = old;
+            e.into()
+        })
     }
 
     pub fn delete(&self, name: &str) -> ApiResult<bool> {

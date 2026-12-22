@@ -1,0 +1,1258 @@
+//! gRPC interface. Every call is translated into the request the REST interface
+//! would receive, so both share one implementation.
+#![allow(deprecated)]
+use crate::api;
+use crate::db::Db;
+use crate::engine::Error;
+use crate::types::ApiError;
+use serde_json::{json, Map, Value as Json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use tonic::{Request, Response, Status};
+
+#[allow(clippy::all)]
+pub mod pb {
+    tonic::include_proto!("qdrant");
+}
+use pb::*;
+
+type Reply<T> = Result<Response<T>, Status>;
+
+#[derive(Clone)]
+pub struct Service {
+    pub db: Arc<Db>,
+}
+
+fn bad(m: &str) -> Status {
+    Status::invalid_argument(m)
+}
+
+fn unsupported<T>(what: &str) -> Result<T, Status> {
+    Err(Status::invalid_argument(format!("{what} is not supported")))
+}
+
+impl Service {
+    async fn call(
+        &self,
+        method: &'static str,
+        path: &[&str],
+        wait: Option<bool>,
+        body: Json,
+    ) -> Result<(Json, f64), Status> {
+        let start = Instant::now();
+        let db = self.db.clone();
+        let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
+        let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
+        let work = move || {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            api::handle(&db, method, &path, &args, body)
+        };
+        let result =
+            tokio::task::spawn_blocking(work).await.map_err(|_| Status::internal("internal error"))?;
+        match result {
+            Ok(v) => Ok((v, start.elapsed().as_secs_f64())),
+            Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
+            Err(ApiError::NotFound(m)) => Err(Status::not_found(m)),
+            Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
+            Err(ApiError::Storage(Error::Fenced)) => {
+                eprintln!("{}; stopping", Error::Fenced);
+                std::process::exit(4);
+            }
+            Err(ApiError::Storage(e)) => {
+                eprintln!("write failed: {e}");
+                Err(Status::resource_exhausted(e.to_string()))
+            }
+        }
+    }
+
+    async fn points(
+        &self,
+        method: &'static str,
+        collection: &str,
+        path: &[&str],
+        wait: Option<bool>,
+        body: Json,
+    ) -> Reply<PointsOperationResponse> {
+        let path = [&["collections", collection], path].concat();
+        let (v, time) = self.call(method, &path, wait, body).await?;
+        Ok(Response::new(PointsOperationResponse { result: Some(update_result(&v)), time, usage: None }))
+    }
+
+    async fn query(&self, collection: &str, body: Json) -> Result<(Vec<ScoredPoint>, f64), Status> {
+        let (v, time) =
+            self.call("POST", &["collections", collection, "points", "query"], None, body).await?;
+        Ok((list(&v["points"]).iter().map(scored).collect(), time))
+    }
+
+    async fn batch(&self, collection: &str, bodies: Vec<Json>) -> Result<(Vec<BatchResult>, f64), Status> {
+        let path = ["collections", collection, "points", "query", "batch"];
+        let (v, time) = self.call("POST", &path, None, json!({"searches": bodies})).await?;
+        let one =
+            |r: &Json| BatchResult { result: list(&r["points"]).iter().map(scored).collect(), error: None };
+        Ok((list(&v).iter().map(one).collect(), time))
+    }
+
+    async fn groups(&self, collection: &str, body: Json) -> Result<(GroupsResult, f64), Status> {
+        let path = ["collections", collection, "points", "query", "groups"];
+        let (v, time) = self.call("POST", &path, None, body).await?;
+        let group = |g: &Json| {
+            let kind = match &g["id"] {
+                Json::String(s) => group_id::Kind::StringValue(s.clone()),
+                n => match n.as_u64() {
+                    Some(n) => group_id::Kind::UnsignedValue(n),
+                    None => group_id::Kind::IntegerValue(n.as_i64().unwrap_or_default()),
+                },
+            };
+            let hits = list(&g["hits"]).iter().map(scored).collect();
+            PointGroup { id: Some(GroupId { kind: Some(kind) }), hits, lookup: None }
+        };
+        Ok((GroupsResult { groups: list(&v["groups"]).iter().map(group).collect() }, time))
+    }
+}
+
+// ---------- values ----------
+
+fn list(v: &Json) -> &[Json] {
+    v.as_array().map_or(&[], |a| a)
+}
+
+fn text(v: &Json) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+fn from_value(v: Value) -> Json {
+    use value::Kind::*;
+    match v.kind {
+        None | Some(NullValue(_)) => Json::Null,
+        Some(DoubleValue(x)) => json!(x),
+        Some(IntegerValue(x)) => json!(x),
+        Some(StringValue(x)) => json!(x),
+        Some(BoolValue(x)) => json!(x),
+        Some(StructValue(x)) => from_map(x.fields),
+        Some(ListValue(x)) => x.values.into_iter().map(from_value).collect(),
+    }
+}
+
+fn from_map(m: HashMap<String, Value>) -> Json {
+    Json::Object(m.into_iter().map(|(k, v)| (k, from_value(v))).collect())
+}
+
+fn to_value(v: &Json) -> Value {
+    use value::Kind::*;
+    let kind = match v {
+        Json::Null => NullValue(0),
+        Json::Bool(x) => BoolValue(*x),
+        Json::Number(n) => {
+            n.as_i64().map_or_else(|| DoubleValue(n.as_f64().unwrap_or_default()), IntegerValue)
+        }
+        Json::String(x) => StringValue(x.clone()),
+        Json::Array(a) => ListValue(pb::ListValue { values: a.iter().map(to_value).collect() }),
+        Json::Object(o) => StructValue(Struct { fields: to_map(o) }),
+    };
+    Value { kind: Some(kind) }
+}
+
+fn to_map(o: &Map<String, Json>) -> HashMap<String, Value> {
+    o.iter().map(|(k, v)| (k.clone(), to_value(v))).collect()
+}
+
+fn payload(v: &Json) -> HashMap<String, Value> {
+    v.as_object().map(to_map).unwrap_or_default()
+}
+
+fn from_id(id: PointId) -> Result<Json, Status> {
+    match id.point_id_options {
+        Some(point_id::PointIdOptions::Num(n)) => Ok(json!(n)),
+        Some(point_id::PointIdOptions::Uuid(u)) => Ok(json!(u)),
+        None => Err(bad("point id is empty")),
+    }
+}
+
+fn need_id(id: Option<PointId>) -> Result<Json, Status> {
+    from_id(id.ok_or_else(|| bad("point id is required"))?)
+}
+
+fn ids(list: Vec<PointId>) -> Result<Vec<Json>, Status> {
+    list.into_iter().map(from_id).collect()
+}
+
+fn to_id(v: &Json) -> Option<PointId> {
+    let id = match v {
+        Json::Null => return None,
+        Json::String(s) => point_id::PointIdOptions::Uuid(s.clone()),
+        n => point_id::PointIdOptions::Num(n.as_u64().unwrap_or_default()),
+    };
+    Some(PointId { point_id_options: Some(id) })
+}
+
+// ---------- vectors ----------
+
+fn multi(m: MultiDenseVector) -> Json {
+    json!(m.vectors.into_iter().map(|v| v.data).collect::<Vec<_>>())
+}
+
+fn from_vector(v: Vector) -> Result<Json, Status> {
+    use vector::Vector::*;
+    Ok(match v.vector {
+        Some(Dense(d)) => json!(d.data),
+        Some(Sparse(s)) => json!({"indices": s.indices, "values": s.values}),
+        Some(MultiDense(m)) => multi(m),
+        Some(_) => return unsupported("inference on the server"),
+        // Older clients.
+        None => match (v.indices, v.vectors_count) {
+            (Some(i), _) => json!({"indices": i.data, "values": v.data}),
+            (None, Some(n)) if n > 0 && v.data.len().is_multiple_of(n as usize) => {
+                json!(v.data.chunks(v.data.len() / n as usize).collect::<Vec<_>>())
+            }
+            _ => json!(v.data),
+        },
+    })
+}
+
+fn from_vectors(v: Option<Vectors>) -> Result<Json, Status> {
+    match v.and_then(|v| v.vectors_options) {
+        None => Ok(Json::Null),
+        Some(vectors::VectorsOptions::Vector(v)) => from_vector(v),
+        Some(vectors::VectorsOptions::Vectors(n)) => {
+            let all: Result<Map<_, _>, Status> =
+                n.vectors.into_iter().map(|(k, v)| Ok((k, from_vector(v)?))).collect();
+            Ok(Json::Object(all?))
+        }
+    }
+}
+
+fn floats(v: &Json) -> Vec<f32> {
+    list(v).iter().map(|x| x.as_f64().unwrap_or_default() as f32).collect()
+}
+
+fn to_vector(v: &Json) -> VectorOutput {
+    use vector_output::Vector::*;
+    let vector = if v.is_object() {
+        let indices = list(&v["indices"]).iter().map(|x| x.as_u64().unwrap_or_default() as u32).collect();
+        Sparse(SparseVector { values: floats(&v["values"]), indices })
+    } else if list(v).first().is_some_and(Json::is_array) {
+        MultiDense(MultiDenseVector {
+            vectors: list(v).iter().map(|r| DenseVector { data: floats(r) }).collect(),
+        })
+    } else {
+        Dense(DenseVector { data: floats(v) })
+    };
+    VectorOutput { vector: Some(vector), ..VectorOutput::default() }
+}
+
+fn to_vectors(v: &Json) -> Option<VectorsOutput> {
+    use vectors_output::VectorsOptions::*;
+    let all = match v {
+        Json::Null => return None,
+        Json::Object(o) => Vectors(NamedVectorsOutput {
+            vectors: o.iter().map(|(k, v)| (k.clone(), to_vector(v))).collect(),
+        }),
+        one => Vector(to_vector(one)),
+    };
+    Some(VectorsOutput { vectors_options: Some(all) })
+}
+
+fn from_input(v: Option<VectorInput>) -> Result<Json, Status> {
+    use vector_input::Variant::*;
+    match v.and_then(|v| v.variant).ok_or_else(|| bad("vector is empty"))? {
+        Id(i) => from_id(i),
+        Dense(d) => Ok(json!(d.data)),
+        Sparse(s) => Ok(json!({"indices": s.indices, "values": s.values})),
+        MultiDense(m) => Ok(multi(m)),
+        _ => unsupported("inference on the server"),
+    }
+}
+
+// ---------- filters ----------
+
+fn point(p: Option<GeoPoint>) -> Json {
+    p.map_or(Json::Null, |p| json!({"lat": p.lat, "lon": p.lon}))
+}
+
+fn ring(r: GeoLineString) -> Json {
+    json!({"points": r.points.into_iter().map(|p| point(Some(p))).collect::<Vec<_>>()})
+}
+
+fn time(t: Option<prost_types::Timestamp>) -> Json {
+    let at = t.and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos.max(0) as u32));
+    at.map_or(Json::Null, |t| json!(t.to_rfc3339()))
+}
+
+fn conditions(list: Vec<Condition>) -> Result<Vec<Json>, Status> {
+    use condition::ConditionOneOf::*;
+    let one = |c: Condition| {
+        Ok(match c.condition_one_of.ok_or_else(|| bad("condition is empty"))? {
+            Field(f) => return field(f),
+            IsEmpty(k) => json!({"is_empty": {"key": k.key}}),
+            IsNull(k) => json!({"is_null": {"key": k.key}}),
+            HasId(h) => json!({"has_id": ids(h.has_id)?}),
+            Filter(f) => filter(Some(f))?,
+            Nested(n) => json!({"nested": {"key": n.key, "filter": filter(n.filter)?}}),
+            HasVector(h) => json!({"has_vector": h.has_vector}),
+            Slice(_) => return unsupported("the condition `slice`"),
+        })
+    };
+    list.into_iter().map(one).collect()
+}
+
+fn field(f: FieldCondition) -> Result<Json, Status> {
+    if f.is_empty == Some(true) {
+        return Ok(json!({"is_empty": {"key": f.key}}));
+    }
+    if f.is_null == Some(true) {
+        return Ok(json!({"is_null": {"key": f.key}}));
+    }
+    let mut out = json!({"key": f.key});
+    if f.is_empty == Some(false) || f.is_null == Some(false) {
+        let kind = if f.is_empty.is_some() { "is_empty" } else { "is_null" };
+        return Ok(json!({"must_not": [{kind: out}]}));
+    }
+    if let Some(m) = f.r#match {
+        use r#match::MatchValue::*;
+        out["match"] = match m.match_value.ok_or_else(|| bad("match is empty"))? {
+            Keyword(x) => json!({"value": x}),
+            Integer(x) => json!({"value": x}),
+            Boolean(x) => json!({"value": x}),
+            Text(x) => json!({"text": x}),
+            TextAny(x) => json!({"text_any": x}),
+            Phrase(x) => json!({"phrase": x}),
+            Prefix(x) => json!({"prefix": x}),
+            Substring(x) => json!({"substring": x}),
+            Keywords(x) => json!({"any": x.strings}),
+            Integers(x) => json!({"any": x.integers}),
+            ExceptKeywords(x) => json!({"except": x.strings}),
+            ExceptIntegers(x) => json!({"except": x.integers}),
+        };
+    }
+    if let Some(r) = f.range {
+        out["range"] = json!({"lt": r.lt, "gt": r.gt, "gte": r.gte, "lte": r.lte});
+    }
+    if let Some(r) = f.datetime_range {
+        out["range"] = json!({"lt": time(r.lt), "gt": time(r.gt), "gte": time(r.gte), "lte": time(r.lte)});
+    }
+    if let Some(r) = f.values_count {
+        out["values_count"] = json!({"lt": r.lt, "gt": r.gt, "gte": r.gte, "lte": r.lte});
+    }
+    if let Some(b) = f.geo_bounding_box {
+        out["geo_bounding_box"] =
+            json!({"top_left": point(b.top_left), "bottom_right": point(b.bottom_right)});
+    }
+    if let Some(r) = f.geo_radius {
+        out["geo_radius"] = json!({"center": point(r.center), "radius": r.radius});
+    }
+    if let Some(p) = f.geo_polygon {
+        let inner: Vec<Json> = p.interiors.into_iter().map(ring).collect();
+        out["geo_polygon"] = json!({"exterior": p.exterior.map(ring), "interiors": inner});
+    }
+    Ok(out)
+}
+
+fn filter(f: Option<Filter>) -> Result<Json, Status> {
+    let Some(f) = f else { return Ok(Json::Null) };
+    let mut out = json!({
+        "must": conditions(f.must)?, "should": conditions(f.should)?, "must_not": conditions(f.must_not)?});
+    if let Some(m) = f.min_should {
+        out["min_should"] = json!({"conditions": conditions(m.conditions)?, "min_count": m.min_count});
+    }
+    Ok(out)
+}
+
+fn selector(s: Option<PointsSelector>) -> Result<Json, Status> {
+    use points_selector::PointsSelectorOneOf::*;
+    match s.and_then(|s| s.points_selector_one_of).ok_or_else(|| bad("points selector is required"))? {
+        Points(p) => Ok(json!({"points": ids(p.ids)?})),
+        Filter(f) => Ok(json!({"filter": filter(Some(f))?})),
+    }
+}
+
+fn with(mut base: Json, more: Json) -> Json {
+    if let (Some(b), Json::Object(m)) = (base.as_object_mut(), more) {
+        b.extend(m);
+    }
+    base
+}
+
+// ---------- queries ----------
+
+fn with_payload(s: Option<WithPayloadSelector>) -> Json {
+    use with_payload_selector::SelectorOptions::*;
+    match s.and_then(|s| s.selector_options) {
+        None => Json::Null,
+        Some(Enable(b)) => json!(b),
+        Some(Include(i)) => json!({"include": i.fields}),
+        Some(Exclude(e)) => json!({"exclude": e.fields}),
+    }
+}
+
+fn with_vector(s: Option<WithVectorsSelector>) -> Json {
+    use with_vectors_selector::SelectorOptions::*;
+    match s.and_then(|s| s.selector_options) {
+        None => Json::Null,
+        Some(Enable(b)) => json!(b),
+        Some(Include(i)) => json!(i.names),
+    }
+}
+
+fn params(p: Option<SearchParams>) -> Result<Json, Status> {
+    let Some(p) = p else { return Ok(Json::Null) };
+    if p.idf.is_some() {
+        return unsupported("the search parameter `idf`");
+    }
+    Ok(json!({"hnsw_ef": p.hnsw_ef, "exact": p.exact, "indexed_only": p.indexed_only}))
+}
+
+fn order(o: OrderBy) -> Json {
+    let direction = if o.direction == Some(Direction::Desc as i32) { "desc" } else { "asc" };
+    let from = o.start_from.and_then(|s| s.value).map_or(Json::Null, |v| match v {
+        start_from::Value::Float(x) => json!(x),
+        start_from::Value::Integer(x) => json!(x),
+        start_from::Value::Timestamp(t) => time(Some(t)),
+        start_from::Value::Datetime(s) => json!(s),
+    });
+    json!({"key": o.key, "direction": direction, "start_from": from})
+}
+
+fn strategy(s: Option<i32>) -> Json {
+    match s.map(RecommendStrategy::try_from) {
+        Some(Ok(RecommendStrategy::BestScore)) => json!("best_score"),
+        Some(Ok(RecommendStrategy::SumScores)) => json!("sum_scores"),
+        _ => Json::Null,
+    }
+}
+
+fn pairs(c: Option<ContextInput>) -> Result<Vec<Json>, Status> {
+    let one = |p: ContextInputPair| {
+        Ok(json!({"positive": from_input(p.positive)?, "negative": from_input(p.negative)?}))
+    };
+    c.map(|c| c.pairs).unwrap_or_default().into_iter().map(one).collect()
+}
+
+fn from_query(q: Option<Query>) -> Result<Json, Status> {
+    use query::Variant::*;
+    let Some(q) = q else { return Ok(Json::Null) };
+    let inputs =
+        |l: Vec<VectorInput>| l.into_iter().map(|v| from_input(Some(v))).collect::<Result<Vec<_>, _>>();
+    Ok(match q.variant.ok_or_else(|| bad("query is empty"))? {
+        Nearest(v) => json!({"nearest": from_input(Some(v))?}),
+        Recommend(r) => json!({"recommend": {
+            "positive": inputs(r.positive)?, "negative": inputs(r.negative)?, "strategy": strategy(r.strategy)}}),
+        Discover(d) => json!({"discover": {"target": from_input(d.target)?, "context": pairs(d.context)?}}),
+        Context(c) => json!({"context": pairs(Some(c))?}),
+        OrderBy(o) => json!({"order_by": order(o)}),
+        Fusion(f) => json!({"fusion": if f == pb::Fusion::Dbsf as i32 { "dbsf" } else { "rrf" }}),
+        Sample(_) => json!({"sample": "random"}),
+        NearestWithMmr(n) => {
+            let m = n.mmr.unwrap_or_default();
+            json!({"nearest": from_input(n.nearest)?,
+                "mmr": {"diversity": m.diversity, "candidates_limit": m.candidates_limit}})
+        }
+        Rrf(r) => json!({"rrf": {"k": r.k, "weights": r.weights}}),
+        Dbsf(d) if d.weights.is_empty() => json!({"fusion": "dbsf"}),
+        Dbsf(_) => return unsupported("weights for dbsf"),
+        Formula(_) => return unsupported("the query type `formula`"),
+        RelevanceFeedback(_) => return unsupported("the query type `relevance_feedback`"),
+        Text(_) => return unsupported("the query type `text`"),
+    })
+}
+
+fn no_lookup(l: Option<LookupLocation>) -> Result<(), Status> {
+    if l.is_some() {
+        unsupported("`lookup_from`")
+    } else {
+        Ok(())
+    }
+}
+
+fn prefetch(list: Vec<PrefetchQuery>) -> Result<Vec<Json>, Status> {
+    let one = |p: PrefetchQuery| {
+        no_lookup(p.lookup_from)?;
+        Ok(json!({"prefetch": prefetch(p.prefetch)?, "query": from_query(p.query)?, "using": p.using,
+            "filter": filter(p.filter)?, "params": params(p.params)?, "score_threshold": p.score_threshold,
+            "limit": p.limit}))
+    };
+    list.into_iter().map(one).collect()
+}
+
+fn query_body(q: QueryPoints) -> Result<Json, Status> {
+    no_lookup(q.lookup_from)?;
+    Ok(json!({"prefetch": prefetch(q.prefetch)?, "query": from_query(q.query)?, "using": q.using,
+        "filter": filter(q.filter)?, "params": params(q.params)?, "score_threshold": q.score_threshold,
+        "limit": q.limit, "offset": q.offset, "with_payload": with_payload(q.with_payload),
+        "with_vector": with_vector(q.with_vectors)}))
+}
+
+fn old_vector(data: Vec<f32>, indices: Option<SparseIndices>) -> Json {
+    match indices {
+        Some(i) => json!({"indices": i.data, "values": data}),
+        None => json!(data),
+    }
+}
+
+fn search_body(s: SearchPoints) -> Result<Json, Status> {
+    Ok(
+        json!({"query": old_vector(s.vector, s.sparse_indices), "using": s.vector_name, "filter": filter(s.filter)?,
+        "limit": s.limit, "offset": s.offset, "params": params(s.params)?, "score_threshold": s.score_threshold,
+        "with_payload": with_payload(s.with_payload), "with_vector": with_vector(s.with_vectors)}),
+    )
+}
+
+fn examples(ids_: Vec<PointId>, vectors: Vec<Vector>) -> Result<Vec<Json>, Status> {
+    let mut out = ids(ids_)?;
+    for v in vectors {
+        out.push(from_vector(v)?);
+    }
+    Ok(out)
+}
+
+fn recommend_body(r: RecommendPoints) -> Result<Json, Status> {
+    no_lookup(r.lookup_from)?;
+    let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
+        "negative": examples(r.negative, r.negative_vectors)?, "strategy": strategy(r.strategy)}});
+    Ok(
+        json!({"query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit, "offset": r.offset,
+        "params": params(r.params)?, "score_threshold": r.score_threshold,
+        "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)}),
+    )
+}
+
+fn example(v: Option<VectorExample>) -> Result<Json, Status> {
+    match v.and_then(|v| v.example).ok_or_else(|| bad("example is empty"))? {
+        vector_example::Example::Id(i) => from_id(i),
+        vector_example::Example::Vector(v) => from_vector(v),
+    }
+}
+
+fn discover_body(d: DiscoverPoints) -> Result<Json, Status> {
+    no_lookup(d.lookup_from)?;
+    let pair = |p: ContextExamplePair| {
+        Ok(json!({"positive": example(p.positive)?, "negative": example(p.negative)?}))
+    };
+    let context = d.context.into_iter().map(pair).collect::<Result<Vec<_>, Status>>()?;
+    let query = match d.target.and_then(|t| t.target) {
+        Some(target_vector::Target::Single(t)) => {
+            json!({"discover": {"target": example(Some(t))?, "context": context}})
+        }
+        None => json!({"context": context}),
+    };
+    Ok(
+        json!({"query": query, "using": d.using, "filter": filter(d.filter)?, "limit": d.limit, "offset": d.offset,
+        "params": params(d.params)?, "with_payload": with_payload(d.with_payload),
+        "with_vector": with_vector(d.with_vectors)}),
+    )
+}
+
+// ---------- results ----------
+
+fn order_value(v: &Json) -> Option<OrderValue> {
+    let variant = match v.as_i64() {
+        Some(i) => order_value::Variant::Int(i),
+        None => order_value::Variant::Float(v.as_f64()?),
+    };
+    Some(OrderValue { variant: Some(variant) })
+}
+
+fn scored(p: &Json) -> ScoredPoint {
+    ScoredPoint {
+        id: to_id(&p["id"]),
+        payload: payload(&p["payload"]),
+        score: p["score"].as_f64().unwrap_or_default() as f32,
+        version: p["version"].as_u64().unwrap_or_default(),
+        vectors: to_vectors(&p["vector"]),
+        shard_key: None,
+        order_value: order_value(&p["order_value"]),
+    }
+}
+
+fn retrieved(p: &Json) -> RetrievedPoint {
+    RetrievedPoint {
+        id: to_id(&p["id"]),
+        payload: payload(&p["payload"]),
+        vectors: to_vectors(&p["vector"]),
+        shard_key: None,
+        order_value: order_value(&p["order_value"]),
+    }
+}
+
+fn update_result(v: &Json) -> UpdateResult {
+    let done = v["status"] == "completed";
+    let status = if done { UpdateStatus::Completed } else { UpdateStatus::Acknowledged };
+    UpdateResult { operation_id: v["operation_id"].as_u64(), status: status as i32 }
+}
+
+// ---------- updates ----------
+
+fn structs(points: Vec<PointStruct>) -> Result<Vec<Json>, Status> {
+    let one = |p: PointStruct| {
+        Ok(json!({"id": need_id(p.id)?, "payload": from_map(p.payload), "vector": from_vectors(p.vectors)?}))
+    };
+    points.into_iter().map(one).collect()
+}
+
+fn point_vectors(points: Vec<PointVectors>) -> Result<Vec<Json>, Status> {
+    points
+        .into_iter()
+        .map(|p| Ok(json!({"id": need_id(p.id)?, "vector": from_vectors(p.vectors)?})))
+        .collect()
+}
+
+fn mode(m: Option<i32>) -> &'static str {
+    match m.map(UpdateMode::try_from) {
+        Some(Ok(UpdateMode::InsertOnly)) => "insert_only",
+        Some(Ok(UpdateMode::UpdateOnly)) => "update_only",
+        _ => "upsert",
+    }
+}
+
+fn operation(o: PointsUpdateOperation) -> Result<Json, Status> {
+    use points_update_operation::Operation::*;
+    let names = |v: Option<VectorsSelector>| v.map(|v| v.names).unwrap_or_default();
+    Ok(match o.operation.ok_or_else(|| bad("operation is empty"))? {
+        Upsert(u) => {
+            json!({"upsert": {"points": structs(u.points)?, "update_filter": filter(u.update_filter)?,
+            "update_mode": mode(u.update_mode)}})
+        }
+        DeleteDeprecated(s) => json!({"delete": selector(Some(s))?}),
+        DeletePoints(d) => json!({"delete": selector(d.points)?}),
+        SetPayload(s) => json!({"set_payload":
+            with(selector(s.points_selector)?, json!({"payload": from_map(s.payload), "key": s.key}))}),
+        OverwritePayload(s) => json!({"overwrite_payload":
+            with(selector(s.points_selector)?, json!({"payload": from_map(s.payload), "key": s.key}))}),
+        DeletePayload(d) => {
+            json!({"delete_payload": with(selector(d.points_selector)?, json!({"keys": d.keys}))})
+        }
+        ClearPayloadDeprecated(s) => json!({"clear_payload": selector(Some(s))?}),
+        ClearPayload(c) => json!({"clear_payload": selector(c.points)?}),
+        UpdateVectors(u) => json!({"update_vectors": {"points": point_vectors(u.points)?,
+            "update_filter": filter(u.update_filter)?}}),
+        DeleteVectors(d) => json!({"delete_vectors":
+            with(selector(d.points_selector)?, json!({"vector": names(d.vectors)}))}),
+    })
+}
+
+// ---------- collections ----------
+
+fn hnsw(h: Option<HnswConfigDiff>) -> Json {
+    h.map_or(
+        Json::Null,
+        |h| json!({"m": h.m, "ef_construct": h.ef_construct, "full_scan_threshold": h.full_scan_threshold}),
+    )
+}
+
+fn quantization(q: Option<QuantizationConfig>) -> Result<Json, Status> {
+    use quantization_config::Quantization::*;
+    Ok(match q.and_then(|q| q.quantization) {
+        None => Json::Null,
+        Some(Scalar(s)) => json!({"scalar": {"type": "int8", "quantile": s.quantile}}),
+        Some(Product(p)) => {
+            let names = ["x4", "x8", "x16", "x32", "x64"];
+            json!({"product": {"compression": names.get(p.compression as usize).unwrap_or(&"x16")}})
+        }
+        Some(Binary(_)) => json!({"binary": {}}),
+        Some(Turboquant(_)) => return unsupported("turbo quantization"),
+    })
+}
+
+const DATATYPES: [&str; 7] = ["float32", "float32", "uint8", "float16", "turbo4", "turbo8", "turbo16"];
+
+fn vector_params(p: VectorParams) -> Result<Json, Status> {
+    let distance = Distance::try_from(p.distance).unwrap_or_default().as_str_name();
+    let mut out = json!({"size": p.size, "distance": distance});
+    let mut set = |k: &str, v: Json| {
+        if !v.is_null() {
+            out[k] = v;
+        }
+    };
+    set("hnsw_config", hnsw(p.hnsw_config));
+    set("quantization_config", quantization(p.quantization_config)?);
+    set("on_disk", json!(p.on_disk));
+    set("datatype", json!(p.datatype.and_then(|d| DATATYPES.get(d as usize))));
+    set("multivector_config", p.multivector_config.map_or(Json::Null, |_| json!({"comparator": "max_sim"})));
+    Ok(out)
+}
+
+fn create_body(c: CreateCollection) -> Result<Json, Status> {
+    let mut out = json!({});
+    out["vectors"] = match c.vectors_config.and_then(|v| v.config) {
+        None => json!({}),
+        Some(vectors_config::Config::Params(p)) => vector_params(p)?,
+        Some(vectors_config::Config::ParamsMap(m)) => {
+            let all: Result<Map<_, _>, Status> =
+                m.map.into_iter().map(|(k, v)| Ok((k, vector_params(v)?))).collect();
+            Json::Object(all?)
+        }
+    };
+    if let Some(s) = c.sparse_vectors_config {
+        let one = |p: SparseVectorParams| match p.modifier {
+            Some(m) if m == Modifier::Idf as i32 => json!({"modifier": "idf"}),
+            _ => json!({}),
+        };
+        out["sparse_vectors"] = Json::Object(s.map.into_iter().map(|(k, v)| (k, one(v))).collect());
+    }
+    let more = [
+        ("hnsw_config", hnsw(c.hnsw_config)),
+        ("quantization_config", quantization(c.quantization_config)?),
+        ("shard_number", json!(c.shard_number)),
+        ("replication_factor", json!(c.replication_factor)),
+        ("write_consistency_factor", json!(c.write_consistency_factor)),
+        ("metadata", if c.metadata.is_empty() { Json::Null } else { from_map(c.metadata) }),
+    ];
+    for (k, v) in more.into_iter().filter(|(_, v)| !v.is_null()) {
+        out[k] = v;
+    }
+    Ok(out)
+}
+
+fn to_hnsw(h: &Json) -> Option<HnswConfigDiff> {
+    h.is_object().then(|| HnswConfigDiff {
+        m: h["m"].as_u64(),
+        ef_construct: h["ef_construct"].as_u64(),
+        full_scan_threshold: h["full_scan_threshold"].as_u64(),
+        ..HnswConfigDiff::default()
+    })
+}
+
+fn to_vector_params(v: &Json) -> VectorParams {
+    VectorParams {
+        size: v["size"].as_u64().unwrap_or_default(),
+        distance: Distance::from_str_name(v["distance"].as_str().unwrap_or_default()).unwrap_or_default()
+            as i32,
+        hnsw_config: to_hnsw(&v["hnsw_config"]),
+        on_disk: v["on_disk"].as_bool(),
+        datatype: v["datatype"]
+            .as_str()
+            .and_then(|d| DATATYPES[1..].iter().position(|x| *x == d))
+            .map(|i| i as i32 + 1),
+        multivector_config: v["multivector_config"].is_object().then(MultiVectorConfig::default),
+        ..VectorParams::default()
+    }
+}
+
+fn collection_info(v: &Json) -> CollectionInfo {
+    let params = &v["config"]["params"];
+    let vectors = &params["vectors"];
+    let vectors = if vectors["size"].is_u64() {
+        vectors_config::Config::Params(to_vector_params(vectors))
+    } else {
+        let map = vectors
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), to_vector_params(v)))
+            .collect();
+        vectors_config::Config::ParamsMap(VectorParamsMap { map })
+    };
+    let sparse = params["sparse_vectors"].as_object().map(|o| {
+        let one = |v: &Json| SparseVectorParams {
+            index: None,
+            modifier: (v["modifier"] == "idf").then_some(Modifier::Idf as i32),
+        };
+        SparseVectorConfig { map: o.iter().map(|(k, v)| (k.clone(), one(v))).collect() }
+    });
+    let kind = |v: &Json| {
+        let mut name = text(v);
+        name[..1.min(v.as_str().map_or(0, str::len))].make_ascii_uppercase();
+        PayloadSchemaType::from_str_name(&name).unwrap_or(PayloadSchemaType::UnknownType) as i32
+    };
+    let schema = v["payload_schema"].as_object().into_iter().flatten();
+    let schema = schema.map(|(k, v)| {
+        (
+            k.clone(),
+            PayloadSchemaInfo {
+                data_type: kind(&v["data_type"]),
+                params: None,
+                points: v["points"].as_u64(),
+            },
+        )
+    });
+    let o = &v["config"]["optimizer_config"];
+    CollectionInfo {
+        status: CollectionStatus::Green as i32,
+        optimizer_status: Some(OptimizerStatus { ok: true, error: String::new() }),
+        segments_count: 1,
+        config: Some(CollectionConfig {
+            params: Some(CollectionParams {
+                shard_number: 1,
+                on_disk_payload: false,
+                vectors_config: Some(VectorsConfig { config: Some(vectors) }),
+                replication_factor: Some(1),
+                write_consistency_factor: Some(1),
+                sparse_vectors_config: sparse,
+                ..CollectionParams::default()
+            }),
+            hnsw_config: to_hnsw(&v["config"]["hnsw_config"]),
+            optimizer_config: Some(OptimizersConfigDiff {
+                deleted_threshold: o["deleted_threshold"].as_f64(),
+                vacuum_min_vector_number: o["vacuum_min_vector_number"].as_u64(),
+                default_segment_number: Some(1),
+                flush_interval_sec: Some(0),
+                ..OptimizersConfigDiff::default()
+            }),
+            wal_config: Some(WalConfigDiff {
+                wal_capacity_mb: Some(64),
+                wal_segments_ahead: Some(0),
+                ..WalConfigDiff::default()
+            }),
+            metadata: payload(&v["config"]["metadata"]),
+            ..CollectionConfig::default()
+        }),
+        payload_schema: schema.collect(),
+        points_count: v["points_count"].as_u64(),
+        indexed_vectors_count: v["indexed_vectors_count"].as_u64(),
+        warnings: list(&v["warnings"])
+            .iter()
+            .map(|w| CollectionWarning { message: text(&w["message"]) })
+            .collect(),
+        ..CollectionInfo::default()
+    }
+}
+
+fn alias_list(v: &Json) -> Vec<AliasDescription> {
+    let one = |a: &Json| AliasDescription {
+        alias_name: text(&a["alias_name"]),
+        collection_name: text(&a["collection_name"]),
+    };
+    list(&v["aliases"]).iter().map(one).collect()
+}
+
+macro_rules! unavailable {
+    ($($name:ident($request:ty) -> $reply:ty;)*) => {$(
+        // Written out because `async_trait` does not look inside macros.
+        fn $name<'a, 'b>(
+            &'a self,
+            _: Request<$request>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply<$reply>> + Send + 'b>>
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            let status = Status::unimplemented(concat!(stringify!($name), " is not supported"));
+            Box::pin(std::future::ready(Err(status)))
+        }
+    )*};
+}
+
+#[tonic::async_trait]
+impl collections_server::Collections for Service {
+    async fn get(&self, r: Request<GetCollectionInfoRequest>) -> Reply<GetCollectionInfoResponse> {
+        let (v, time) =
+            self.call("GET", &["collections", &r.get_ref().collection_name], None, Json::Null).await?;
+        Ok(Response::new(GetCollectionInfoResponse { result: Some(collection_info(&v)), time }))
+    }
+
+    async fn list(&self, _: Request<ListCollectionsRequest>) -> Reply<ListCollectionsResponse> {
+        let (v, time) = self.call("GET", &["collections"], None, Json::Null).await?;
+        let collections = list(&v["collections"])
+            .iter()
+            .map(|c| CollectionDescription { name: text(&c["name"]) })
+            .collect();
+        Ok(Response::new(ListCollectionsResponse { collections, time }))
+    }
+
+    async fn create(&self, r: Request<CreateCollection>) -> Reply<CollectionOperationResponse> {
+        let r = r.into_inner();
+        let name = r.collection_name.clone();
+        let (_, time) = self.call("PUT", &["collections", &name], None, create_body(r)?).await?;
+        Ok(Response::new(CollectionOperationResponse { result: true, time }))
+    }
+
+    async fn update(&self, r: Request<UpdateCollection>) -> Reply<CollectionOperationResponse> {
+        let r = r.into_inner();
+        if r.vectors_config.is_some() || r.sparse_vectors_config.is_some() {
+            return unsupported("changing the vectors of a collection");
+        }
+        let mut body = json!({"hnsw_config": hnsw(r.hnsw_config)});
+        if !r.metadata.is_empty() {
+            body["metadata"] = from_map(r.metadata);
+        }
+        let (_, time) = self.call("PATCH", &["collections", &r.collection_name], None, body).await?;
+        Ok(Response::new(CollectionOperationResponse { result: true, time }))
+    }
+
+    async fn delete(&self, r: Request<DeleteCollection>) -> Reply<CollectionOperationResponse> {
+        let (v, time) =
+            self.call("DELETE", &["collections", &r.get_ref().collection_name], None, Json::Null).await?;
+        Ok(Response::new(CollectionOperationResponse { result: v == json!(true), time }))
+    }
+
+    async fn update_aliases(&self, r: Request<ChangeAliases>) -> Reply<CollectionOperationResponse> {
+        use alias_operations::Action::*;
+        let one = |a: AliasOperations| {
+            Ok(match a.action.ok_or_else(|| bad("alias action is empty"))? {
+                CreateAlias(c) => {
+                    json!({"create_alias": {"collection_name": c.collection_name, "alias_name": c.alias_name}})
+                }
+                RenameAlias(c) => {
+                    json!({"rename_alias": {"old_alias_name": c.old_alias_name, "new_alias_name": c.new_alias_name}})
+                }
+                DeleteAlias(c) => json!({"delete_alias": {"alias_name": c.alias_name}}),
+            })
+        };
+        let actions = r.into_inner().actions.into_iter().map(one).collect::<Result<Vec<_>, Status>>()?;
+        let (_, time) =
+            self.call("POST", &["collections", "aliases"], None, json!({"actions": actions})).await?;
+        Ok(Response::new(CollectionOperationResponse { result: true, time }))
+    }
+
+    async fn list_collection_aliases(
+        &self,
+        r: Request<ListCollectionAliasesRequest>,
+    ) -> Reply<ListAliasesResponse> {
+        let path = ["collections", &r.get_ref().collection_name, "aliases"];
+        let (v, time) = self.call("GET", &path, None, Json::Null).await?;
+        Ok(Response::new(ListAliasesResponse { aliases: alias_list(&v), time }))
+    }
+
+    async fn list_aliases(&self, _: Request<ListAliasesRequest>) -> Reply<ListAliasesResponse> {
+        let (v, time) = self.call("GET", &["aliases"], None, Json::Null).await?;
+        Ok(Response::new(ListAliasesResponse { aliases: alias_list(&v), time }))
+    }
+
+    async fn collection_exists(
+        &self,
+        r: Request<CollectionExistsRequest>,
+    ) -> Reply<CollectionExistsResponse> {
+        let path = ["collections", &r.get_ref().collection_name, "exists"];
+        let (v, time) = self.call("GET", &path, None, Json::Null).await?;
+        let result = Some(CollectionExists { exists: v["exists"] == json!(true) });
+        Ok(Response::new(CollectionExistsResponse { result, time }))
+    }
+
+    unavailable! {
+        collection_cluster_info(CollectionClusterInfoRequest) -> CollectionClusterInfoResponse;
+        update_collection_cluster_setup(UpdateCollectionClusterSetupRequest) -> UpdateCollectionClusterSetupResponse;
+        create_shard_key(CreateShardKeyRequest) -> CreateShardKeyResponse;
+        delete_shard_key(DeleteShardKeyRequest) -> DeleteShardKeyResponse;
+        list_shard_keys(ListShardKeysRequest) -> ListShardKeysResponse;
+    }
+}
+
+#[tonic::async_trait]
+impl points_server::Points for Service {
+    async fn upsert(&self, r: Request<UpsertPoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let body = json!({"points": structs(r.points)?, "update_filter": filter(r.update_filter)?, "update_mode": mode(r.update_mode)});
+        self.points("PUT", &r.collection_name, &["points"], r.wait, body).await
+    }
+
+    async fn delete(&self, r: Request<DeletePoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        self.points("POST", &r.collection_name, &["points", "delete"], r.wait, selector(r.points)?).await
+    }
+
+    async fn get(&self, r: Request<GetPoints>) -> Reply<GetResponse> {
+        let r = r.into_inner();
+        let body = json!({"ids": ids(r.ids)?, "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
+        let (v, time) = self.call("POST", &["collections", &r.collection_name, "points"], None, body).await?;
+        Ok(Response::new(GetResponse { result: list(&v).iter().map(retrieved).collect(), time, usage: None }))
+    }
+
+    async fn update_vectors(&self, r: Request<UpdatePointVectors>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let body = json!({"points": point_vectors(r.points)?, "update_filter": filter(r.update_filter)?});
+        self.points("PUT", &r.collection_name, &["points", "vectors"], r.wait, body).await
+    }
+
+    async fn delete_vectors(&self, r: Request<DeletePointVectors>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let names = r.vectors.map(|v| v.names).unwrap_or_default();
+        let body = with(selector(r.points_selector)?, json!({"vector": names}));
+        self.points("POST", &r.collection_name, &["points", "vectors", "delete"], r.wait, body).await
+    }
+
+    async fn set_payload(&self, r: Request<SetPayloadPoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let body = with(selector(r.points_selector)?, json!({"payload": from_map(r.payload), "key": r.key}));
+        self.points("POST", &r.collection_name, &["points", "payload"], r.wait, body).await
+    }
+
+    async fn overwrite_payload(&self, r: Request<SetPayloadPoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let body = with(selector(r.points_selector)?, json!({"payload": from_map(r.payload), "key": r.key}));
+        self.points("PUT", &r.collection_name, &["points", "payload"], r.wait, body).await
+    }
+
+    async fn delete_payload(&self, r: Request<DeletePayloadPoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let body = with(selector(r.points_selector)?, json!({"keys": r.keys}));
+        self.points("POST", &r.collection_name, &["points", "payload", "delete"], r.wait, body).await
+    }
+
+    async fn clear_payload(&self, r: Request<ClearPayloadPoints>) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        self.points("POST", &r.collection_name, &["points", "payload", "clear"], r.wait, selector(r.points)?)
+            .await
+    }
+
+    async fn create_field_index(
+        &self,
+        r: Request<CreateFieldIndexCollection>,
+    ) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        let kinds = ["keyword", "integer", "float", "geo", "text", "bool", "datetime", "uuid"];
+        let kind = r.field_type.and_then(|t| kinds.get(t as usize)).unwrap_or(&"keyword");
+        let body = json!({"field_name": r.field_name, "field_schema": kind});
+        self.points("PUT", &r.collection_name, &["index"], r.wait, body).await
+    }
+
+    async fn delete_field_index(
+        &self,
+        r: Request<DeleteFieldIndexCollection>,
+    ) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        self.points("DELETE", &r.collection_name, &["index", &r.field_name], r.wait, Json::Null).await
+    }
+
+    async fn search(&self, r: Request<SearchPoints>) -> Reply<SearchResponse> {
+        let r = r.into_inner();
+        let name = r.collection_name.clone();
+        let (result, time) = self.query(&name, search_body(r)?).await?;
+        Ok(Response::new(SearchResponse { result, time, usage: None }))
+    }
+
+    async fn search_batch(&self, r: Request<SearchBatchPoints>) -> Reply<SearchBatchResponse> {
+        let r = r.into_inner();
+        let bodies = r.search_points.into_iter().map(search_body).collect::<Result<_, _>>()?;
+        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        Ok(Response::new(SearchBatchResponse { result, time, usage: None }))
+    }
+
+    async fn search_groups(&self, r: Request<SearchPointGroups>) -> Reply<SearchGroupsResponse> {
+        let r = r.into_inner();
+        if r.with_lookup.is_some() {
+            return unsupported("`with_lookup`");
+        }
+        let body = json!({"query": old_vector(r.vector, r.sparse_indices), "using": r.vector_name,
+            "filter": filter(r.filter)?, "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
+            "params": params(r.params)?, "score_threshold": r.score_threshold,
+            "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
+        let (result, time) = self.groups(&r.collection_name, body).await?;
+        Ok(Response::new(SearchGroupsResponse { result: Some(result), time, usage: None }))
+    }
+
+    async fn scroll(&self, r: Request<ScrollPoints>) -> Reply<ScrollResponse> {
+        let r = r.into_inner();
+        let offset = r.offset.map(from_id).transpose()?;
+        let body = json!({"filter": filter(r.filter)?, "offset": offset, "limit": r.limit,
+            "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors),
+            "order_by": r.order_by.map(order)});
+        let (v, time) =
+            self.call("POST", &["collections", &r.collection_name, "points", "scroll"], None, body).await?;
+        let result = list(&v["points"]).iter().map(retrieved).collect();
+        Ok(Response::new(ScrollResponse {
+            next_page_offset: to_id(&v["next_page_offset"]),
+            result,
+            time,
+            usage: None,
+        }))
+    }
+
+    async fn recommend(&self, r: Request<RecommendPoints>) -> Reply<RecommendResponse> {
+        let r = r.into_inner();
+        let name = r.collection_name.clone();
+        let (result, time) = self.query(&name, recommend_body(r)?).await?;
+        Ok(Response::new(RecommendResponse { result, time, usage: None }))
+    }
+
+    async fn recommend_batch(&self, r: Request<RecommendBatchPoints>) -> Reply<RecommendBatchResponse> {
+        let r = r.into_inner();
+        let bodies = r.recommend_points.into_iter().map(recommend_body).collect::<Result<_, _>>()?;
+        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        Ok(Response::new(RecommendBatchResponse { result, time, usage: None }))
+    }
+
+    async fn recommend_groups(&self, r: Request<RecommendPointGroups>) -> Reply<RecommendGroupsResponse> {
+        let r = r.into_inner();
+        no_lookup(r.lookup_from)?;
+        if r.with_lookup.is_some() {
+            return unsupported("`with_lookup`");
+        }
+        let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
+            "negative": examples(r.negative, r.negative_vectors)?, "strategy": strategy(r.strategy)}});
+        let body = json!({"query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit,
+            "group_size": r.group_size, "group_by": r.group_by, "params": params(r.params)?,
+            "score_threshold": r.score_threshold, "with_payload": with_payload(r.with_payload),
+            "with_vector": with_vector(r.with_vectors)});
+        let (result, time) = self.groups(&r.collection_name, body).await?;
+        Ok(Response::new(RecommendGroupsResponse { result: Some(result), time, usage: None }))
+    }
+
+    async fn discover(&self, r: Request<DiscoverPoints>) -> Reply<DiscoverResponse> {
+        let r = r.into_inner();
+        let name = r.collection_name.clone();
+        let (result, time) = self.query(&name, discover_body(r)?).await?;
+        Ok(Response::new(DiscoverResponse { result, time, usage: None }))
+    }
+
+    async fn discover_batch(&self, r: Request<DiscoverBatchPoints>) -> Reply<DiscoverBatchResponse> {
+        let r = r.into_inner();
+        let bodies = r.discover_points.into_iter().map(discover_body).collect::<Result<_, _>>()?;
+        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        Ok(Response::new(DiscoverBatchResponse { result, time, usage: None }))
+    }
+
+    async fn count(&self, r: Request<CountPoints>) -> Reply<CountResponse> {
+        let r = r.into_inner();
+        let path = ["collections", &r.collection_name, "points", "count"];
+        let (v, time) = self.call("POST", &path, None, json!({"filter": filter(r.filter)?})).await?;
+        let result = Some(CountResult { count: v["count"].as_u64().unwrap_or_default() });
+        Ok(Response::new(CountResponse { result, time, usage: None }))
+    }
+
+    async fn update_batch(&self, r: Request<UpdateBatchPoints>) -> Reply<UpdateBatchResponse> {
+        let r = r.into_inner();
+        let operations = r.operations.into_iter().map(operation).collect::<Result<Vec<_>, _>>()?;
+        let path = ["collections", &r.collection_name, "points", "batch"];
+        let (v, time) = self.call("POST", &path, r.wait, json!({"operations": operations})).await?;
+        Ok(Response::new(UpdateBatchResponse {
+            result: list(&v).iter().map(update_result).collect(),
+            time,
+            usage: None,
+        }))
+    }
+
+    async fn query(&self, r: Request<QueryPoints>) -> Reply<QueryResponse> {
+        let r = r.into_inner();
+        let name = r.collection_name.clone();
+        let (result, time) = Service::query(self, &name, query_body(r)?).await?;
+        Ok(Response::new(QueryResponse { result, time, usage: None }))
+    }
+
+    async fn query_batch(&self, r: Request<QueryBatchPoints>) -> Reply<QueryBatchResponse> {
+        let r = r.into_inner();
+        if r.on_error == Some(BatchErrorMode::FailQuery as i32) {
+            return unsupported("the batch error mode `FailQuery`");
+        }
+        let bodies = r.query_points.into_iter().map(query_body).collect::<Result<_, _>>()?;
+        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        Ok(Response::new(QueryBatchResponse { result, time, usage: None }))
+    }
+
+    async fn query_groups(&self, r: Request<QueryPointGroups>) -> Reply<QueryGroupsResponse> {
+        let r = r.into_inner();
+        no_lookup(r.lookup_from)?;
+        if r.with_lookup.is_some() {
+            return unsupported("`with_lookup`");
+        }
+        let body = json!({"prefetch": prefetch(r.prefetch)?, "query": from_query(r.query)?, "using": r.using,
+            "filter": filter(r.filter)?, "params": params(r.params)?, "score_threshold": r.score_threshold,
+            "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
+            "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
+        let (result, time) = self.groups(&r.collection_name, body).await?;
+        Ok(Response::new(QueryGroupsResponse { result: Some(result), time, usage: None }))
+    }
+
+    async fn facet(&self, r: Request<FacetCounts>) -> Reply<FacetResponse> {
+        let r = r.into_inner();
+        let body = json!({"key": r.key, "filter": filter(r.filter)?, "limit": r.limit});
+        let (v, time) = self.call("POST", &["collections", &r.collection_name, "facet"], None, body).await?;
+        let hit = |h: &Json| {
+            let variant = match &h["value"] {
+                Json::String(s) => facet_value::Variant::StringValue(s.clone()),
+                Json::Bool(b) => facet_value::Variant::BoolValue(*b),
+                n => facet_value::Variant::IntegerValue(n.as_i64().unwrap_or_default()),
+            };
+            FacetHit {
+                value: Some(FacetValue { variant: Some(variant) }),
+                count: h["count"].as_u64().unwrap_or_default(),
+            }
+        };
+        Ok(Response::new(FacetResponse {
+            hits: list(&v["hits"]).iter().map(hit).collect(),
+            time,
+            usage: None,
+        }))
+    }
+
+    unavailable! {
+        create_vector_name(CreateVectorNameRequest) -> PointsOperationResponse;
+        delete_vector_name(DeleteVectorNameRequest) -> PointsOperationResponse;
+        search_matrix_pairs(SearchMatrixPoints) -> SearchMatrixPairsResponse;
+        search_matrix_offsets(SearchMatrixPoints) -> SearchMatrixOffsetsResponse;
+    }
+}
+
+fn snapshot(v: &Json) -> SnapshotDescription {
+    let at = chrono::NaiveDateTime::parse_from_str(
+        v["creation_time"].as_str().unwrap_or_default(),
+        "%Y-%m-%dT%H:%M:%S",
+    );
+    SnapshotDescription {
+        name: text(&v["name"]),
+        creation_time: at.ok().map(|t| prost_types::Timestamp { seconds: t.and_utc().timestamp(), nanos: 0 }),
+        size: v["size"].as_i64().unwrap_or_default(),
+        checksum: None,
+    }
+}
+
+#[tonic::async_trait]
+impl snapshots_server::Snapshots for Service {
+    async fn create(&self, r: Request<CreateSnapshotRequest>) -> Reply<CreateSnapshotResponse> {
+        let path = ["collections", &r.get_ref().collection_name, "snapshots"];
+        let (v, time) = self.call("POST", &path, None, Json::Null).await?;
+        Ok(Response::new(CreateSnapshotResponse { snapshot_description: Some(snapshot(&v)), time }))
+    }
+
+    async fn list(&self, r: Request<ListSnapshotsRequest>) -> Reply<ListSnapshotsResponse> {
+        let path = ["collections", &r.get_ref().collection_name, "snapshots"];
+        let (v, time) = self.call("GET", &path, None, Json::Null).await?;
+        Ok(Response::new(ListSnapshotsResponse {
+            snapshot_descriptions: list(&v).iter().map(snapshot).collect(),
+            time,
+        }))
+    }
+
+    async fn delete(&self, r: Request<DeleteSnapshotRequest>) -> Reply<DeleteSnapshotResponse> {
+        let path = ["collections", &r.get_ref().collection_name, "snapshots", &r.get_ref().snapshot_name];
+        let (_, time) = self.call("DELETE", &path, None, Json::Null).await?;
+        Ok(Response::new(DeleteSnapshotResponse { time }))
+    }
+
+    unavailable! {
+        create_full(CreateFullSnapshotRequest) -> CreateSnapshotResponse;
+        list_full(ListFullSnapshotsRequest) -> ListSnapshotsResponse;
+        delete_full(DeleteFullSnapshotRequest) -> DeleteSnapshotResponse;
+    }
+}
+
+#[tonic::async_trait]
+impl qdrant_server::Qdrant for Service {
+    async fn health_check(&self, _: Request<HealthCheckRequest>) -> Reply<HealthCheckReply> {
+        Ok(Response::new(HealthCheckReply {
+            title: "grauri".into(),
+            version: api::API_LEVEL.into(),
+            commit: None,
+        }))
+    }
+}
+
+/// Serves until `stop` resolves. `allowed` decides about the request headers.
+pub async fn serve(
+    db: Arc<Db>,
+    listener: tokio::net::TcpListener,
+    limit: usize,
+    allowed: impl Fn(&dyn Fn(&str) -> Option<String>) -> bool + Clone + Send + Sync + 'static,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), tonic::transport::Error> {
+    let check = move |r: Request<()>| {
+        let header = |n: &str| Some(r.metadata().get(n)?.to_str().ok()?.to_string());
+        if allowed(&header) {
+            Ok(r)
+        } else {
+            Err(Status::unauthenticated("Must provide an API key"))
+        }
+    };
+    let s = Service { db };
+    let max = usize::MAX;
+    let points = points_server::PointsServer::new(s.clone())
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(max);
+    use tonic::service::interceptor::InterceptedService as Guard;
+    tonic::transport::Server::builder()
+        .add_service(qdrant_server::QdrantServer::new(s.clone()))
+        .add_service(Guard::new(collections_server::CollectionsServer::new(s.clone()), check.clone()))
+        .add_service(Guard::new(points, check.clone()))
+        .add_service(Guard::new(snapshots_server::SnapshotsServer::new(s), check))
+        .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), stop)
+        .await
+}

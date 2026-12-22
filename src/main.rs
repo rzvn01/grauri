@@ -3,7 +3,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use grauri::types::ApiError;
-use grauri::{api, db::Db, snapshot, Error};
+use grauri::{api, db::Db, grpc, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,11 +25,14 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn authorised(app: &App, h: &HeaderMap) -> bool {
-    let Some(key) = &app.key else { return true };
-    let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
-    let given = text("api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "));
-    given.is_some_and(|g| same(g.as_bytes(), key.as_bytes()))
+fn authorised(key: Option<&str>, header: &dyn Fn(&str) -> Option<String>) -> bool {
+    let Some(key) = key else { return true };
+    let bearer = || Some(header("authorization")?.strip_prefix("Bearer ")?.to_string());
+    header("api-key").or_else(bearer).is_some_and(|g| same(g.as_bytes(), key.as_bytes()))
+}
+
+fn header_of(h: &HeaderMap, name: &str) -> Option<String> {
+    Some(h.get(name)?.to_str().ok()?.to_string())
 }
 
 fn reply(code: StatusCode, body: &Value) -> Response {
@@ -51,7 +54,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         _ => {}
     }
-    if !authorised(&app, req.headers()) {
+    if !authorised(app.key.as_deref(), &|n| header_of(req.headers(), n)) {
         return reply(StatusCode::UNAUTHORIZED, &json!({"status": {"error": "Must provide an API key"}}));
     }
     if path == "/metrics" {
@@ -199,6 +202,19 @@ async fn main() {
         app.db.names().len(),
         start.elapsed()
     );
-    let router = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
-    axum::serve(listener, router).with_graceful_shutdown(stop()).await.expect("server failed");
+    let grpc_app = app.clone();
+    let router =
+        axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app.clone());
+    let rest = axum::serve(listener, router).with_graceful_shutdown(stop());
+    let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
+    let grpc_listener = tokio::net::TcpListener::bind(&grpc_address).await.unwrap_or_else(|e| {
+        eprintln!("cannot listen on {grpc_address}: {e}");
+        std::process::exit(2);
+    });
+    let key = grpc_app.key.clone();
+    let allowed = move |h: &dyn Fn(&str) -> Option<String>| authorised(key.as_deref(), h);
+    let grpc = grpc::serve(grpc_app.db.clone(), grpc_listener, grpc_app.limit, allowed, stop());
+    let (rest, grpc) = tokio::join!(rest, grpc);
+    rest.expect("server failed");
+    grpc.expect("gRPC server failed");
 }

@@ -1,6 +1,6 @@
 [package]
 name = "grauri"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vector database designed for network file systems"
@@ -9,12 +9,21 @@ description = "Vector database designed for network file systems"
 axum = { version = "0.8", features = ["multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 parking_lot = "0.12"
+prost = "0.14"
+prost-types = "0.14"
 percent-encoding = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
 uuid = { version = "1", features = ["v4"] }
 crc32fast = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[build-dependencies]
+protox = "0.9"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"

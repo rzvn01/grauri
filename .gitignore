@@ -1,1 +1,4 @@
 /target
+/tests/clients/rust/target
+node_modules
+__pycache__

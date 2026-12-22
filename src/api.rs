@@ -1,6 +1,7 @@
 //! HTTP routes, compatible with the REST interface of Qdrant.
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
-use crate::db::{Collection, Db, Selector, Update};
+use crate::db::{Collection, Db, Mode, Selector, Update};
+use crate::filter::Filter;
 use crate::query::{self, Shape};
 use crate::snapshot;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
@@ -69,14 +70,15 @@ fn names_of(v: &Value) -> ApiResult<Vec<String>> {
 }
 
 fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
-    if v.get("update_filter").is_some_and(|x| !x.is_null()) {
-        return Err(bad("`update_filter` is not supported"));
-    }
-    if !matches!(v["update_mode"].as_str(), None | Some("upsert")) {
-        return Err(bad("only the update mode `upsert` is supported"));
-    }
+    let only = Filter::parse(v.get("update_filter"))?;
+    let mode = match v["update_mode"].as_str() {
+        None | Some("upsert") => Mode::Upsert,
+        Some("insert_only") => Mode::InsertOnly,
+        Some("update_only") => Mode::UpdateOnly,
+        Some(m) => return Err(bad(format!("unknown update mode `{m}`"))),
+    };
     Ok(match kind {
-        "upsert" => Update::Upsert(points_of(v)?),
+        "upsert" => Update::Upsert { points: points_of(v)?, mode, only },
         "delete" => Update::Delete(Selector::parse(v)?),
         "set_payload" | "overwrite_payload" => Update::SetPayload {
             payload: payload_of(&v["payload"])?,
@@ -89,7 +91,7 @@ fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
         "update_vectors" => {
             let list = v["points"].as_array().ok_or_else(|| bad("`points` is required"))?;
             let one = |p: &Value| Ok((PointId::parse(&p["id"])?, vectors_of(&p["vector"])?));
-            Update::SetVectors(list.iter().map(one).collect::<ApiResult<_>>()?)
+            Update::SetVectors(list.iter().map(one).collect::<ApiResult<_>>()?, only)
         }
         "delete_vectors" => Update::DeleteVectors(names_of(&v["vector"])?, Selector::parse(v)?),
         _ => return Err(bad(format!("unknown update operation `{kind}`"))),
@@ -98,7 +100,7 @@ fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
 
 fn info(c: &Collection) -> Value {
     let inner = c.inner.read();
-    let g = &c.config;
+    let g = &*c.config.read();
     let or = |v: &Value, d: Value| if v.is_null() { d } else { v.clone() };
     let schema: Map<String, Value> = inner
         .schema
@@ -153,6 +155,15 @@ pub fn handle(
         ("GET", ["collections", c]) => info(&*db.get(c)?),
         ("PUT", ["collections", c]) => {
             db.create(c, body)?;
+            json!(true)
+        }
+        ("PATCH", ["collections", c]) => {
+            if ["vectors", "sparse_vectors"].iter().any(|k| !body[*k].is_null()) {
+                return Err(bad("changing the vectors of a collection is not supported"));
+            }
+            let keep = ["hnsw_config", "quantization_config", "metadata"];
+            let new = keep.iter().map(|k| (k.to_string(), body[*k].clone())).collect();
+            db.change_settings(c, &Value::Object(new))?;
             json!(true)
         }
         ("DELETE", ["collections", c]) => json!(db.delete(c)?),

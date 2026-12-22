@@ -1,0 +1,11 @@
+[package]
+name = "client-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+qdrant-client = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[workspace]

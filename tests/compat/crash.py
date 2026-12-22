@@ -10,7 +10,7 @@ from qdrant_client import QdrantClient, models as m
 
 BIN, DIR, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 PORT, T = 7444, 4
-env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}")
+env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}", GRAURI_GRPC_ADDRESS=f"127.0.0.1:{PORT + 1}")
 acked, sent, rounds, end = [0] * T, [0] * T, 0, time.time() + SECONDS
 # Deletes that were sent, and those that were also acknowledged.
 tried, gone = [set() for _ in range(T)], [set() for _ in range(T)]

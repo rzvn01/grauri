@@ -6,6 +6,7 @@ pub mod engine;
 pub mod filter;
 mod frame;
 mod fsio;
+pub mod grpc;
 mod hnsw;
 mod query;
 pub mod snapshot;

@@ -6,8 +6,11 @@ import os, random, sys, uuid, warnings
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
-A = QdrantClient(url=sys.argv[1], prefer_grpc=False, timeout=60)
-B = QdrantClient(url=sys.argv[2], prefer_grpc=False, timeout=60, api_key=os.environ.get("GRAURI_API_KEY"))
+# With GRPC=1 both are asked over gRPC, on the port after the REST port.
+G = bool(os.environ.get("GRPC"))
+A, B = (QdrantClient(url=u, prefer_grpc=G, grpc_port=int(u.rsplit(":", 1)[1]) + 1, timeout=60, api_key=k)
+        for u, k in ((sys.argv[1], None), (sys.argv[2], os.environ.get("GRAURI_API_KEY"))))
+CODES = {"NOT_FOUND": 404, "INVALID_ARGUMENT": 400, "ALREADY_EXISTS": 409}
 R = random.Random(7)
 N, DIM = 1500, 24
 passed, failed = 0, []
@@ -55,7 +58,8 @@ def run(c, f):
     try:
         return ties(plain(f(c)))
     except Exception as e:
-        return {"error": getattr(e, "status_code", type(e).__name__)}
+        code = e.code().name if hasattr(e, "code") else None
+        return {"error": CODES.get(code, code) or getattr(e, "status_code", type(e).__name__)}
 
 
 def same(name, f):
@@ -140,6 +144,10 @@ filters = {
     "radius": F(must=[fc("where", geo_radius=m.GeoRadius(center=m.GeoPoint(lat=50, lon=15), radius=300000))]),
     "nested": F(must=[m.NestedCondition(nested=m.Nested(key="items", filter=F(must=[fc("size", range=m.Range(gt=6)), fc("color", match=m.MatchValue(value="red"))])))]),
     "array path": F(must=[fc("items[].size", match=m.MatchValue(value=9))]),
+    "prefix": F(must=[fc("text", match=m.MatchPrefix(prefix="ro"))]),
+    "polygon": F(must=[fc("where", geo_polygon=m.GeoPolygon(
+        exterior=m.GeoLineString(points=[m.GeoPoint(lat=a, lon=o) for a, o in ((46, 8), (54, 10), (52, 25), (47, 22), (46, 8))]),
+        interiors=[m.GeoLineString(points=[m.GeoPoint(lat=a, lon=o) for a, o in ((49, 13), (51, 14), (50, 18), (49, 13))])]))]),
     "deep": F(must=[fc("deep.a.b", match=m.MatchValue(value=3))]),
     "not": F(must_not=[fc("city", match=m.MatchValue(value="Cluj")), fc("ok", match=m.MatchValue(value=True))]),
     "should": F(should=[fc("city", match=m.MatchValue(value="Ulm")), fc("price", range=m.Range(gt=90))]),
@@ -213,6 +221,13 @@ same("batch update", lambda c: [r.status for r in c.batch_update_points("docs", 
     m.DeleteOperation(delete=m.PointIdsList(points=[19])),
     m.SetPayloadOperation(set_payload=m.SetPayload(payload={"b": 1}, points=[21])),
     m.UpsertOperation(upsert=m.PointsList(points=[m.PointStruct(id=19, vector={"dense": v1}, payload={"back": 1})]))], wait=True)])
+VS = [vec() for _ in range(7)]
+new = [m.PointStruct(id=i, vector={"dense": VS[k]}, payload={"mode": k}) for k, i in enumerate((20, 90001))]
+same("insert only", lambda c: c.upsert("docs", new, wait=True, update_mode=m.UpdateMode.INSERT_ONLY))
+new2 = [m.PointStruct(id=i, vector={"dense": VS[k + 2]}, payload={"mode": k + 5}) for k, i in enumerate((22, 90002))]
+same("update only", lambda c: c.upsert("docs", new2, wait=True, update_mode=m.UpdateMode.UPDATE_ONLY))
+same("update filter", lambda c: c.upsert("docs", [m.PointStruct(id=i, vector={"dense": VS[k + 4]}, payload={"f": 1}) for k, i in enumerate((23, 24, 26))], wait=True, update_filter=F(must=[fc("ok", match=m.MatchValue(value=True))])))
+same("after modes", lambda c: c.retrieve("docs", [20, 90001, 22, 90002, 23, 24, 26], with_vectors=True))
 same("after changes", lambda c: c.retrieve("docs", list(range(1, 22)) + [points[5].id], with_vectors=True))
 for c in (A, B):
     c.delete_collection("copy")

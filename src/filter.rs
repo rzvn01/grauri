@@ -30,6 +30,9 @@ enum Test {
     Any(Vec<Value>),
     Except(Vec<Value>),
     Text { text: String, any: bool, phrase: bool },
+    Prefix(String),
+    Substring(String),
+    Polygon(Vec<Vec<(f64, f64)>>),
     Range([Option<f64>; 4]),
     Dates([Option<f64>; 4]),
     Count([Option<f64>; 4]),
@@ -141,7 +144,7 @@ impl Cond {
             return Ok(Cond::Sub(Filter::parse_one(v)?));
         }
         let key = key_of(v)?;
-        let tests = ["match", "range", "values_count", "geo_bounding_box", "geo_radius"];
+        let tests = ["match", "range", "values_count", "geo_bounding_box", "geo_radius", "geo_polygon"];
         only(obj, &[&["key"], &tests[..]].concat(), "condition")?;
         let mut given = tests.iter().filter_map(|t| Some((*t, obj.get(*t).filter(|x| !x.is_null())?)));
         let (kind, x) = given.next().ok_or_else(|| bad(format!("condition on `{key}` has no test")))?;
@@ -215,6 +218,10 @@ impl Test {
                     "text" => text(false, false)?,
                     "text_any" => text(true, false)?,
                     "phrase" => text(false, true)?,
+                    "prefix" => Test::Prefix(v.as_str().ok_or_else(|| bad("match needs a text"))?.into()),
+                    "substring" => {
+                        Test::Substring(v.as_str().ok_or_else(|| bad("match needs a text"))?.into())
+                    }
                     _ => return Err(bad(format!("match: `{k}` is not supported"))),
                 }
             }
@@ -227,6 +234,21 @@ impl Test {
                 }
             }
             "values_count" => Test::Count(bounds(x, Value::as_f64)?),
+            "geo_polygon" => {
+                let ring = |r: &Value| -> ApiResult<Vec<(f64, f64)>> {
+                    let p: Vec<_> =
+                        r["points"].as_array().into_iter().flatten().map(point).collect::<ApiResult<_>>()?;
+                    if p.len() < 4 || p.first() != p.last() {
+                        return Err(bad("a polygon ring needs at least 4 points and must be closed"));
+                    }
+                    Ok(p)
+                };
+                let mut rings = vec![ring(&x["exterior"])?];
+                for r in x["interiors"].as_array().into_iter().flatten() {
+                    rings.push(ring(r)?);
+                }
+                Test::Polygon(rings)
+            }
             "geo_bounding_box" => {
                 let (top, left) = point(&x["top_left"])?;
                 let (bottom, right) = point(&x["bottom_right"])?;
@@ -266,6 +288,11 @@ impl Test {
                 _ if *any => text.split_whitespace().any(|t| s.contains(t)),
                 _ => s.contains(text.as_str()),
             }),
+            Test::Prefix(t) => v.as_str().is_some_and(|s| s.starts_with(t.as_str())),
+            Test::Substring(t) => v.as_str().is_some_and(|s| s.contains(t.as_str())),
+            Test::Polygon(rings) => {
+                geo(v).is_some_and(|p| within(&rings[0], p) && !rings[1..].iter().any(|r| within(r, p)))
+            }
             Test::Range(b) => v.as_f64().is_some_and(|x| inside(b, x)),
             Test::Dates(b) => v.as_str().and_then(parse_date).is_some_and(|x| inside(b, x)),
             Test::Box { left, right, top, bottom } => geo(v).is_some_and(|(lat, lon)| {
@@ -279,6 +306,15 @@ impl Test {
             Test::Count(_) => false,
         })
     }
+}
+
+/// Even-odd rule on plain coordinates.
+fn within(ring: &[(f64, f64)], (lat, lon): (f64, f64)) -> bool {
+    let crosses = |w: &&[(f64, f64)]| {
+        let ((a, x), (b, y)) = (w[0], w[1]);
+        (a > lat) != (b > lat) && lon < (y - x) * (lat - a) / (b - a) + x
+    };
+    ring.windows(2).filter(crosses).count() % 2 == 1
 }
 
 fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
