@@ -17,7 +17,7 @@ fn bad(m: impl Into<String>) -> ApiError {
 fn vectors_of(v: &Value) -> ApiResult<Vec<(String, Vector)>> {
     match v {
         Value::Null => Ok(Vec::new()),
-        Value::Object(o) if !o.contains_key("indices") => {
+        Value::Object(o) if !o.contains_key("indices") && !crate::text::is_document(v) => {
             o.iter().map(|(n, v)| Ok((n.clone(), Vector::parse(v)?))).collect()
         }
         v => Ok(vec![(String::new(), Vector::parse(v)?)]),
@@ -105,7 +105,13 @@ fn info(c: &Collection) -> Value {
     let schema: Map<String, Value> = inner
         .schema()
         .iter()
-        .map(|(k, t)| (k.clone(), json!({"data_type": t, "points": inner.len()})))
+        .map(|(k, f)| {
+            let mut v = json!({"data_type": f.kind, "points": inner.len()});
+            if f.spec.is_object() {
+                v["params"] = f.spec.clone();
+            }
+            (k.clone(), v)
+        })
         .collect();
     let mut params = json!({
         "vectors": or(&g["vectors"], json!({})), "shard_number": 1, "replication_factor": 1,
@@ -172,7 +178,8 @@ pub fn handle(
         ("PUT", ["collections", c, "index"]) => {
             let field = body["field_name"].as_str().ok_or_else(|| bad("`field_name` is required"))?;
             let s = &body["field_schema"];
-            done(db.set_schema(c, field, Some(s.as_str().or(s["type"].as_str()).unwrap_or("keyword")))?)
+            let keyword = json!("keyword");
+            done(db.set_schema(c, field, Some(if s.is_null() { &keyword } else { s }))?)
         }
         ("DELETE", ["collections", c, "index", field]) => done(db.set_schema(c, field, None)?),
         ("PUT", ["collections", c, "points"]) => done(db.update(c, update_of("upsert", &body)?)?),

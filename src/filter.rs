@@ -1,6 +1,7 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
-use crate::index::{FieldIndex, Found};
+use crate::index::{Field, FieldIndex, Found};
+use crate::text::Analyzer;
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -41,10 +42,13 @@ pub enum Test {
     Radius { lat: f64, lon: f64, meters: f64 },
 }
 
+/// Indexes and settings by payload path.
+pub struct Indexes(pub HashMap<String, FieldIndex>, pub HashMap<String, Field>);
+
 pub struct Ctx<'a> {
     pub id: PointId,
     pub has_vector: &'a dyn Fn(&str) -> bool,
-    pub schema: &'a HashMap<String, String>,
+    pub schema: &'a HashMap<String, Field>,
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -74,6 +78,10 @@ pub fn parse_date(s: &str) -> Option<f64> {
 }
 
 impl Filter {
+    pub fn parse_condition(v: &Value) -> ApiResult<Filter> {
+        Ok(Filter { must: vec![Cond::parse(v)?], ..Filter::default() })
+    }
+
     pub fn parse(v: Option<&Value>) -> ApiResult<Option<Filter>> {
         match v {
             None | Some(Value::Null) => Ok(None),
@@ -119,7 +127,7 @@ impl Filter {
 
 impl Filter {
     /// Slots that may match, from the payload indexes.
-    pub fn find<'a>(&self, indexes: &'a HashMap<String, FieldIndex>, limit: usize) -> Found<'a> {
+    pub fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
         let any = |list: &[Cond]| {
             list.iter()
                 .map(|c| c.find(indexes, limit))
@@ -133,9 +141,11 @@ impl Filter {
 }
 
 impl Cond {
-    fn find<'a>(&self, indexes: &'a HashMap<String, FieldIndex>, limit: usize) -> Found<'a> {
+    fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
         match self {
-            Cond::Field(key, test) => indexes.get(key).map_or(Found::Unknown, |i| i.find(test, limit)),
+            Cond::Field(key, test) => indexes.0.get(key).map_or(Found::Unknown, |i| {
+                i.find(test, limit, indexes.1.get(key).and_then(|f| f.analyzer.as_ref()))
+            }),
             Cond::Sub(f) => f.find(indexes, limit),
             _ => Found::Unknown,
         }
@@ -180,7 +190,9 @@ impl Cond {
 
     fn matches(&self, p: &Payload, c: &Ctx) -> bool {
         match self {
-            Cond::Field(key, test) => test.matches(&values_at(p, key), c.schema.get(key).map(|s| s.as_str())),
+            Cond::Field(key, test) => {
+                test.matches(&values_at(p, key), c.schema.get(key).and_then(|f| f.analyzer.as_ref()))
+            }
             Cond::IsEmpty(key) => values_at(p, key).iter().all(|v| match v {
                 Value::Null => true,
                 Value::Array(a) => a.is_empty(),
@@ -286,7 +298,7 @@ impl Test {
         })
     }
 
-    fn matches(&self, found: &[&Value], schema: Option<&str>) -> bool {
+    fn matches(&self, found: &[&Value], analyzer: Option<&Analyzer>) -> bool {
         if let Test::Count(b) = self {
             let count = |v: &&Value| match v {
                 Value::Null => 0.0,
@@ -298,9 +310,9 @@ impl Test {
         found.iter().flat_map(|v| flat(v)).any(|v| match self {
             Test::Any(list) => list.iter().any(|x| same(x, v)),
             Test::Except(list) => !v.is_null() && !list.iter().any(|x| same(x, v)),
-            Test::Text { text, any, phrase } => v.as_str().is_some_and(|s| match schema {
-                Some("text") => {
-                    let (have, want) = (tokens(s), tokens(text));
+            Test::Text { text, any, phrase } => v.as_str().is_some_and(|s| match analyzer {
+                Some(a) => {
+                    let (have, want) = (a.terms(s, false), a.terms(text, true));
                     if *phrase {
                         want.is_empty() || have.windows(want.len()).any(|w| w == want)
                     } else if *any {
@@ -341,15 +353,11 @@ fn within(ring: &[(f64, f64)], (lat, lon): (f64, f64)) -> bool {
     ring.windows(2).filter(crosses).count() % 2 == 1
 }
 
-fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
     let half = |d: f64| (d / 2.0).sin().powi(2);
     let a = half(p2 - p1) + p1.cos() * p2.cos() * half((lon2 - lon1).to_radians());
     2.0 * 6_371_008.8 * a.sqrt().min(1.0).asin()
-}
-
-pub fn tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
 }
 
 fn same(a: &Value, b: &Value) -> bool {

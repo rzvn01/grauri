@@ -2,9 +2,9 @@
 use crate::codes::{self, Code};
 use crate::column::Column;
 use crate::distance::Distance;
-use crate::filter::{Ctx, Filter, Payload};
+use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
-use crate::index::{FieldIndex, Found};
+use crate::index::{Field, FieldIndex, Found};
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -40,6 +40,7 @@ struct Sparse {
     /// Live points per term; the lists may still name deleted ones.
     counts: HashMap<u32, usize>,
     vectors: Vec<Option<(Vec<u32>, Vec<f32>)>>,
+    /// Live points with at least one term.
     live: usize,
 }
 
@@ -59,8 +60,7 @@ pub struct Inner {
     dense: BTreeMap<String, Column>,
     sparse: BTreeMap<String, Sparse>,
     multi: BTreeMap<String, Multi>,
-    schema: HashMap<String, String>,
-    indexes: HashMap<String, FieldIndex>,
+    indexes: Indexes,
 }
 
 pub enum Change {
@@ -106,8 +106,7 @@ impl Inner {
                 .iter()
                 .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
                 .collect(),
-            schema: HashMap::new(),
-            indexes: HashMap::new(),
+            indexes: Indexes(HashMap::new(), HashMap::new()),
         }
     }
 
@@ -188,33 +187,70 @@ impl Inner {
     }
 
     fn replace_payload(&mut self, slot: u32, p: Point) {
-        self.indexes.iter_mut().for_each(|(path, i)| i.add(slot, &p.payload, path));
+        self.unindex(slot);
+        self.index(slot, &p.payload);
         self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
     }
 
-    pub fn schema(&self) -> &HashMap<String, String> {
-        &self.schema
+    fn index(&mut self, slot: u32, payload: &Payload) {
+        let Indexes(indexes, fields) = &mut self.indexes;
+        indexes.iter_mut().for_each(|(path, i)| i.add(slot, payload, path, &fields[path]));
     }
 
-    pub fn set_schema(&mut self, field: &str, kind: Option<&str>) -> Option<String> {
-        self.indexes.remove(field);
-        let Some(kind) = kind else { return self.schema.remove(field) };
-        let mut index = FieldIndex::new(kind);
+    fn unindex(&mut self, slot: u32) {
+        let Indexes(indexes, fields) = &mut self.indexes;
+        if let Some(s) = &self.slots[slot as usize] {
+            indexes.iter_mut().for_each(|(path, i)| i.remove(slot, &s.payload, path, &fields[path]));
+        }
+    }
+
+    pub fn schema(&self) -> &HashMap<String, Field> {
+        &self.indexes.1
+    }
+
+    /// Returns the settings that were replaced.
+    pub fn set_schema(&mut self, path: &str, field: Option<Field>) -> Option<Field> {
+        self.indexes.0.remove(path);
+        let Some(field) = field else { return self.indexes.1.remove(path) };
+        let mut index = FieldIndex::new(&field);
         for (slot, s) in self.slots.iter().enumerate() {
             if let Some(s) = s {
-                index.add(slot as u32, &s.payload, field);
+                index.add(slot as u32, &s.payload, path, &field);
             }
         }
-        self.indexes.insert(field.to_string(), index);
-        self.schema.insert(field.to_string(), kind.to_string())
+        self.indexes.0.insert(path.to_string(), index);
+        self.indexes.1.insert(path.to_string(), field)
+    }
+
+    /// Best `k` points by BM25 over a text field.
+    pub fn text_scores(
+        &self,
+        path: &str,
+        q: &str,
+        k: f32,
+        b: f32,
+        take: usize,
+        allowed: &Allowed,
+    ) -> ApiResult<Vec<(u32, f32)>> {
+        let index = self.indexes.0.get(path).and_then(|i| i.scores.as_ref());
+        let analyzer = self.indexes.1.get(path).and_then(|f| f.analyzer.as_ref());
+        let (Some(scores), Some(a)) = (index, analyzer) else {
+            let msg = format!("a `text` query needs a text index with `scoring` on `{path}`");
+            return Err(ApiError::BadRequest(msg));
+        };
+        let mut top = Top::new(take);
+        let found = scores.search(&a.terms(q, true), k, b, &|s| self.is_allowed(s, allowed));
+        found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
+        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
     }
 
     fn kill(&mut self, slot: u32) {
+        self.unindex(slot);
         self.slots[slot as usize] = None;
         self.multi.values_mut().for_each(|x| x.vectors[slot as usize] = None);
         for s in self.sparse.values_mut() {
             if let Some((terms, _)) = s.vectors[slot as usize].take() {
-                s.live -= 1;
+                s.live -= !terms.is_empty() as usize;
                 for t in terms {
                     *s.counts.get_mut(&t).unwrap() -= 1;
                 }
@@ -237,7 +273,7 @@ impl Inner {
                 _ => None,
             };
             if let Some((terms, values)) = &v {
-                s.live += 1;
+                s.live += !terms.is_empty() as usize;
                 for (t, x) in terms.iter().zip(values) {
                     s.lists.entry(*t).or_default().push((slot, *x));
                     *s.counts.entry(*t).or_default() += 1;
@@ -251,7 +287,7 @@ impl Inner {
                 _ => None,
             });
         }
-        self.indexes.iter_mut().for_each(|(path, i)| i.add(slot, &p.payload, path));
+        self.index(slot, &p.payload);
         self.ids.insert(p.id, slot);
         self.slots.push(Some(Slot { id: p.id, payload: p.payload }));
     }
@@ -266,8 +302,8 @@ impl Inner {
         let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).chain(multi).collect();
         let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
         let mut fresh = Inner::new(&dense, &sparse);
-        for (field, kind) in &self.schema {
-            fresh.set_schema(field, Some(kind));
+        for (path, field) in self.indexes.1.drain() {
+            fresh.set_schema(&path, Some(field));
         }
         for &slot in self.ids.values() {
             fresh.append(self.point(slot));
@@ -316,7 +352,7 @@ impl Inner {
                     || self.multi.get(name).is_some_and(|x| x.vectors[slot as usize].is_some())
             }
         };
-        let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.schema };
+        let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.indexes.1 };
         f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
     }
 
@@ -333,10 +369,16 @@ impl Inner {
 
     /// Share of points that pass, estimated from an even sample.
     fn share(&self, f: &[&Filter]) -> f64 {
-        let step = (self.slots.len() / 1000).max(1);
-        let sample = (0..self.slots.len() as u32).step_by(step).filter(|s| self.slots[*s as usize].is_some());
+        // Pseudo-random slots: a fixed step would hit the same group every time in
+        // regular data.
+        let total = self.slots.len() as u64;
+        let sample = (0..1000u64).map(|i| {
+            let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 20) % total.max(1)
+        });
         let (mut n, mut hits) = (0.0, 0.0);
-        for s in sample {
+        for s in sample.map(|s| s as u32).filter(|s| self.slots.get(*s as usize).is_some_and(Option::is_some))
+        {
             n += 1.0;
             hits += self.matches(s, Some(f)) as u8 as f64;
         }

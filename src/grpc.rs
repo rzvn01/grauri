@@ -1,6 +1,7 @@
 //! gRPC interface. Every call is translated into the request the REST interface
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
+use crate::access::{only_reads_grpc, Access, Keys};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
@@ -188,6 +189,10 @@ fn to_id(v: &Json) -> Option<PointId> {
 
 // ---------- vectors ----------
 
+fn document(d: Document) -> Json {
+    json!({"text": d.text, "model": d.model, "options": from_map(d.options)})
+}
+
 fn multi(m: MultiDenseVector) -> Json {
     json!(m.vectors.into_iter().map(|v| v.data).collect::<Vec<_>>())
 }
@@ -198,7 +203,8 @@ fn from_vector(v: Vector) -> Result<Json, Status> {
         Some(Dense(d)) => json!(d.data),
         Some(Sparse(s)) => json!({"indices": s.indices, "values": s.values}),
         Some(MultiDense(m)) => multi(m),
-        Some(_) => return unsupported("inference on the server"),
+        Some(Document(d)) => document(d),
+        Some(_) => return unsupported("inference for images and objects"),
         // Older clients.
         None => match (v.indices, v.vectors_count) {
             (Some(i), _) => json!({"indices": i.data, "values": v.data}),
@@ -260,7 +266,8 @@ fn from_input(v: Option<VectorInput>) -> Result<Json, Status> {
         Dense(d) => Ok(json!(d.data)),
         Sparse(s) => Ok(json!({"indices": s.indices, "values": s.values})),
         MultiDense(m) => Ok(multi(m)),
-        _ => unsupported("inference on the server"),
+        Document(d) => Ok(document(d)),
+        _ => unsupported("inference for images and objects"),
     }
 }
 
@@ -450,11 +457,87 @@ fn from_query(q: Option<Query>) -> Result<Json, Status> {
         }
         Rrf(r) => json!({"rrf": {"k": r.k, "weights": r.weights}}),
         Dbsf(d) if d.weights.is_empty() => json!({"fusion": "dbsf"}),
-        Dbsf(_) => return unsupported("weights for dbsf"),
-        Formula(_) => return unsupported("the query type `formula`"),
+        Dbsf(d) => json!({"dbsf": {"weights": d.weights}}),
+        Formula(f) => {
+            json!({"formula": expression(f.expression.map(Box::new))?, "defaults": from_map(f.defaults)})
+        }
         RelevanceFeedback(_) => return unsupported("the query type `relevance_feedback`"),
-        Text(_) => return unsupported("the query type `text`"),
+        Text(t) => {
+            let text_query::Scoring::Bm25(p) =
+                t.scoring.unwrap_or(text_query::Scoring::Bm25(Bm25Params::default()));
+            json!({"text": {"query": t.query, "scoring": {"bm25": {"k": p.k, "b": p.b}}}})
+        }
     })
+}
+
+fn expression(e: Option<Box<Expression>>) -> Result<Json, Status> {
+    use expression::Variant::*;
+    let one = |e: Option<Box<Expression>>| expression(e);
+    let many = |l: Vec<Expression>| {
+        l.into_iter().map(|e| expression(Some(Box::new(e)))).collect::<Result<Vec<_>, _>>()
+    };
+    let decay = |d: Box<DecayParamsExpression>| {
+        let target = d.target.map(|t| expression(Some(t))).transpose()?;
+        Ok::<_, Status>(
+            json!({"x": expression(d.x)?, "target": target, "scale": d.scale, "midpoint": d.midpoint}),
+        )
+    };
+    Ok(match e.and_then(|e| e.variant).ok_or_else(|| bad("expression is empty"))? {
+        Constant(x) => json!(x),
+        Variable(x) => json!(x),
+        Condition(c) => conditions(vec![c])?.remove(0),
+        GeoDistance(g) => json!({"geo_distance": {"origin": point(g.origin), "to": g.to}}),
+        Datetime(x) => json!({"datetime": x}),
+        DatetimeKey(x) => json!({"datetime_key": x}),
+        Mult(m) => json!({"mult": many(m.mult)?}),
+        Sum(m) => json!({"sum": many(m.sum)?}),
+        Max(m) => json!({"max": many(m.max)?}),
+        Min(m) => json!({"min": many(m.min)?}),
+        Div(d) => {
+            json!({"div": {"left": one(d.left)?, "right": one(d.right)?, "by_zero_default": d.by_zero_default}})
+        }
+        Pow(p) => json!({"pow": {"base": one(p.base)?, "exponent": one(p.exponent)?}}),
+        Neg(x) => json!({"neg": one(Some(x))?}),
+        Abs(x) => json!({"abs": one(Some(x))?}),
+        Sqrt(x) => json!({"sqrt": one(Some(x))?}),
+        Exp(x) => json!({"exp": one(Some(x))?}),
+        Log10(x) => json!({"log10": one(Some(x))?}),
+        Ln(x) => json!({"ln": one(Some(x))?}),
+        Acosh(x) => json!({"acosh": one(Some(x))?}),
+        ExpDecay(d) => json!({"exp_decay": decay(d)?}),
+        GaussDecay(d) => json!({"gauss_decay": decay(d)?}),
+        LinDecay(d) => json!({"lin_decay": decay(d)?}),
+    })
+}
+
+fn text_index(p: TextIndexParams) -> Json {
+    let names = ["word", "prefix", "whitespace", "word", "multilingual", "code"];
+    let mut out = json!({"type": "text", "tokenizer": names.get(p.tokenizer as usize).unwrap_or(&"word")});
+    let mut set = |k: &str, v: Json| {
+        if !v.is_null() {
+            out[k] = v;
+        }
+    };
+    set("lowercase", json!(p.lowercase));
+    set("min_token_len", json!(p.min_token_len));
+    set("max_token_len", json!(p.max_token_len));
+    set("ascii_folding", json!(p.ascii_folding));
+    set("phrase_matching", json!(p.phrase_matching));
+    set("stopwords", json!(p.stopwords.map(|s| json!({"languages": s.languages, "custom": s.custom}))));
+    set(
+        "stemmer",
+        match p.stemmer.and_then(|s| s.stemming_params) {
+            Some(stemming_algorithm::StemmingParams::Snowball(s)) => {
+                json!({"type": "snowball", "language": s.language})
+            }
+            Some(stemming_algorithm::StemmingParams::Disabled(_)) => json!({"type": "none"}),
+            None => Json::Null,
+        },
+    );
+    if p.scoring.is_some() {
+        set("scoring", json!({"type": "bm25"}));
+    }
+    out
 }
 
 fn no_lookup(l: Option<LookupLocation>) -> Result<(), Status> {
@@ -992,7 +1075,11 @@ impl points_server::Points for Service {
         let r = r.into_inner();
         let kinds = ["keyword", "integer", "float", "geo", "text", "bool", "datetime", "uuid"];
         let kind = r.field_type.and_then(|t| kinds.get(t as usize)).unwrap_or(&"keyword");
-        let body = json!({"field_name": r.field_name, "field_schema": kind});
+        let schema = match r.field_index_params.and_then(|p| p.index_params) {
+            Some(payload_index_params::IndexParams::TextIndexParams(p)) => text_index(p),
+            _ => json!(kind),
+        };
+        let body = json!({"field_name": r.field_name, "field_schema": schema});
         self.points("PUT", &r.collection_name, &["index"], r.wait, body).await
     }
 
@@ -1227,33 +1314,33 @@ impl qdrant_server::Qdrant for Service {
     }
 }
 
-/// Serves until `stop` resolves. `allowed` decides about the request headers.
-pub async fn serve(
-    db: Arc<Db>,
-    listener: tokio::net::TcpListener,
-    limit: usize,
-    allowed: impl Fn(&dyn Fn(&str) -> Option<String>) -> bool + Clone + Send + Sync + 'static,
-    stop: impl std::future::Future<Output = ()>,
-) -> Result<(), tonic::transport::Error> {
-    let check = move |r: Request<()>| {
-        let header = |n: &str| Some(r.metadata().get(n)?.to_str().ok()?.to_string());
-        if allowed(&header) {
-            Ok(r)
-        } else {
-            Err(Status::unauthenticated("Must provide an API key"))
-        }
-    };
+/// All services as one router. Keys are checked before a request is read.
+pub fn router(db: Arc<Db>, limit: usize, keys: Keys) -> axum::Router {
     let s = Service { db };
-    let max = usize::MAX;
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
-        .max_encoding_message_size(max);
-    use tonic::service::interceptor::InterceptedService as Guard;
-    tonic::transport::Server::builder()
-        .add_service(qdrant_server::QdrantServer::new(s.clone()))
-        .add_service(Guard::new(collections_server::CollectionsServer::new(s.clone()), check.clone()))
-        .add_service(Guard::new(points, check.clone()))
-        .add_service(Guard::new(snapshots_server::SnapshotsServer::new(s), check))
-        .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), stop)
-        .await
+        .max_encoding_message_size(usize::MAX);
+    let check = move |r: axum::extract::Request, next: axum::middleware::Next| {
+        let path = r.uri().path();
+        let open = path.ends_with("/HealthCheck");
+        let refused = match keys.check(r.headers()) {
+            Access::Full => None,
+            _ if open => None,
+            Access::ReadOnly if only_reads_grpc(path) => None,
+            Access::ReadOnly => Some(Status::permission_denied("this API key can only read")),
+            Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
+        };
+        async move {
+            match refused {
+                Some(status) => status.into_http(),
+                None => next.run(r).await,
+            }
+        }
+    };
+    tonic::service::Routes::new(qdrant_server::QdrantServer::new(s.clone()))
+        .add_service(collections_server::CollectionsServer::new(s.clone()))
+        .add_service(points)
+        .add_service(snapshots_server::SnapshotsServer::new(s))
+        .into_axum_router()
+        .layer(axum::middleware::from_fn(check))
 }

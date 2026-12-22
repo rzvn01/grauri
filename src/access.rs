@@ -1,0 +1,219 @@
+//! API keys and encrypted connections.
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
+
+#[derive(Clone, Default)]
+pub struct Keys {
+    pub full: Option<String>,
+    pub read_only: Option<String>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Access {
+    Full,
+    ReadOnly,
+    Denied,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+impl Keys {
+    pub fn check(&self, headers: &axum::http::HeaderMap) -> Access {
+        let Some(full) = &self.full else { return Access::Full };
+        let text = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+        let given = text("api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "));
+        match (given, &self.read_only) {
+            (Some(g), _) if same(g, full) => Access::Full,
+            (Some(g), Some(r)) if same(g, r) => Access::ReadOnly,
+            _ => Access::Denied,
+        }
+    }
+}
+
+/// Requests a read-only key may send.
+pub fn only_reads(method: &str, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, &parts[..]) {
+        ("GET", _) => true,
+        ("POST", ["collections", _, "points"] | ["collections", _, "facet"]) => true,
+        ("POST", ["collections", _, "points", what, ..]) => {
+            ["scroll", "count", "search", "query", "recommend", "discover"].contains(what)
+        }
+        _ => false,
+    }
+}
+
+/// The same for `/package.Service/Method`.
+pub fn only_reads_grpc(path: &str) -> bool {
+    let method = path.rsplit('/').next().unwrap_or("");
+    let reads = [
+        "Get",
+        "List",
+        "CollectionExists",
+        "Search",
+        "Scroll",
+        "Recommend",
+        "Discover",
+        "Count",
+        "Query",
+        "Facet",
+    ];
+    reads.iter().any(|r| method.starts_with(r)) || method == "HealthCheck"
+}
+
+type Loaded = Arc<ServerConfig>;
+
+/// Certificate and key files. They are read again when they change.
+#[derive(Clone)]
+pub struct Tls {
+    files: [PathBuf; 2],
+    now: Arc<RwLock<(Loaded, Option<SystemTime>)>>,
+}
+
+#[allow(deprecated)] // `ring` builds everywhere; its successor needs a C toolchain with CMake.
+fn load(files: &[PathBuf; 2]) -> Result<Loaded, String> {
+    let fail = |f: &PathBuf, e: &dyn std::fmt::Display| format!("{}: {e}", f.display());
+    let certs = CertificateDer::pem_file_iter(&files[0]).map_err(|e| fail(&files[0], &e))?;
+    let certs = certs.collect::<Result<Vec<_>, _>>().map_err(|e| fail(&files[0], &e))?;
+    let key = PrivateKeyDer::from_pem_file(&files[1]).map_err(|e| fail(&files[1], &e))?;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
+    let mut config = builder
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| fail(&files[0], &e))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+fn changed(files: &[PathBuf; 2]) -> Option<SystemTime> {
+    files.iter().filter_map(|f| std::fs::metadata(f).ok()?.modified().ok()).max()
+}
+
+impl Tls {
+    pub fn new(cert: PathBuf, key: PathBuf) -> Result<Tls, String> {
+        let files = [cert, key];
+        let first = (load(&files)?, changed(&files));
+        Ok(Tls { files, now: Arc::new(RwLock::new(first)) })
+    }
+
+    /// Keeps the old certificate while the new files are incomplete.
+    pub async fn renew(self, every: Duration) {
+        loop {
+            tokio::time::sleep(every).await;
+            let seen = changed(&self.files);
+            if seen != self.now.read().unwrap().1 {
+                match load(&self.files) {
+                    Ok(c) => {
+                        *self.now.write().unwrap() = (c, seen);
+                        println!("certificate reloaded");
+                    }
+                    Err(e) => eprintln!("certificate not reloaded: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// Accepts connections and completes each handshake on its own, so that a slow
+/// client does not hold up others.
+pub struct Secure {
+    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    address: SocketAddr,
+}
+
+impl Secure {
+    pub fn new(listener: TcpListener, tls: Tls) -> std::io::Result<Secure> {
+        let address = listener.local_addr()?;
+        let (tx, ready) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, from)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let config = tls.now.read().unwrap().0.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let shake = TlsAcceptor::from(config).accept(stream);
+                    if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), shake).await {
+                        let _ = tx.send((s, from)).await;
+                    }
+                });
+            }
+        });
+        Ok(Secure { ready, address })
+    }
+}
+
+impl axum::serve::Listener for Secure {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.ready.recv().await {
+            Some(c) => c,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_key_cannot_change_anything() {
+        for (m, p) in [
+            ("PUT", "/collections/a"),
+            ("DELETE", "/collections/a"),
+            ("PATCH", "/collections/a"),
+            ("PUT", "/collections/a/points"),
+            ("POST", "/collections/a/points/delete"),
+            ("POST", "/collections/aliases"),
+            ("POST", "/collections/a/points/payload"),
+            ("POST", "/collections/a/points/payload/clear"),
+            ("POST", "/collections/a/points/batch"),
+            ("POST", "/collections/a/points/vectors/delete"),
+            ("POST", "/collections/a/snapshots"),
+            ("POST", "/collections/a/snapshots/upload"),
+            ("PUT", "/collections/a/index"),
+            ("PUT", "/collections/points/points"),
+        ] {
+            assert!(!only_reads(m, p), "{m} {p}");
+        }
+        assert!(
+            only_reads("POST", "/collections/a/points/query/batch")
+                && only_reads("POST", "/collections/a/points")
+        );
+        for m in [
+            "Upsert",
+            "Delete",
+            "UpdateBatch",
+            "SetPayload",
+            "CreateFieldIndex",
+            "Create",
+            "UpdateAliases",
+            "ClearPayload",
+        ] {
+            assert!(!only_reads_grpc(&format!("/qdrant.Points/{m}")), "{m}");
+        }
+        assert!(only_reads_grpc("/qdrant.Points/QueryBatch") && only_reads_grpc("/qdrant.Collections/List"));
+    }
+}

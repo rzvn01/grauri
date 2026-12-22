@@ -1,3 +1,4 @@
+pub mod access;
 pub mod api;
 mod codes;
 pub mod collection;
@@ -6,6 +7,7 @@ pub mod db;
 mod distance;
 pub mod engine;
 pub mod filter;
+mod formula;
 mod frame;
 mod fsio;
 pub mod grpc;
@@ -13,6 +15,7 @@ mod hnsw;
 mod index;
 mod query;
 pub mod snapshot;
+mod text;
 pub mod types;
 
 pub use engine::{Engine, Error, Op, Options, Result};

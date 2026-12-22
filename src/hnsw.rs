@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+const ENTRIES: usize = 16;
+
 /// Similarity with a total order; larger is closer.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Hit(pub f32, pub u32);
@@ -71,7 +73,7 @@ impl Hnsw {
     pub fn insert(&self, id: u32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
         let level = self.nodes[id as usize].level;
         *self.nodes[id as usize].links.write() = vec![Vec::new(); level + 1];
-        let (mut at, top) = {
+        let (at, top) = {
             let mut entry = self.entry.write();
             match *entry {
                 None => {
@@ -82,13 +84,16 @@ impl Hnsw {
             }
         };
         let near = |other: u32| sim(id, other);
+        let mut starts = vec![at];
         for layer in (level + 1..=top).rev() {
-            at = self.greedy(at, layer, &near);
+            starts = self.closer(&starts, layer, &near);
         }
         for layer in (0..=level.min(top)).rev() {
-            let found = self.search_layer(at, layer, self.ef_construct, &near, &|n| n != id);
-            let Some(best) = found.first() else { continue };
-            at = best.1;
+            let found = self.search_layer(&starts, layer, self.ef_construct, &near, &|n| n != id);
+            if found.is_empty() {
+                continue;
+            }
+            starts = found.iter().map(|h| h.1).collect();
             let chosen = self.select(&found, self.m, sim);
             {
                 let mut links = self.nodes[id as usize].links.write();
@@ -139,23 +144,16 @@ impl Hnsw {
         chosen
     }
 
-    fn greedy(&self, start: u32, layer: usize, near: &impl Fn(u32) -> f32) -> u32 {
-        let mut best = Hit(near(start), start);
-        loop {
-            let links = self.nodes[best.1 as usize].links.read();
-            let next = links.get(layer).and_then(|l| l.iter().map(|&n| Hit(near(n), n)).max());
-            drop(links);
-            match next {
-                Some(n) if n.0 > best.0 => best = n,
-                _ => return best.1,
-            }
-        }
+    /// A few good entry points for the layer below. A single one can end in the
+    /// wrong cluster.
+    fn closer(&self, starts: &[u32], layer: usize, near: &impl Fn(u32) -> f32) -> Vec<u32> {
+        self.search_layer(starts, layer, ENTRIES, near, &|_| true).into_iter().map(|h| h.1).collect()
     }
 
     /// Best `ef` accepted nodes, closest first. Rejected nodes are still walked.
     fn search_layer(
         &self,
-        start: u32,
+        starts: &[u32],
         layer: usize,
         ef: usize,
         near: &impl Fn(u32) -> f32,
@@ -168,12 +166,19 @@ impl Hnsw {
                 seen.fill(0);
                 *stamp = 1;
             }
-            let first = Hit(near(start), start);
-            seen[start as usize] = *stamp;
-            let mut open = BinaryHeap::from([first]);
+            let mut open = BinaryHeap::new();
             let mut best: BinaryHeap<Reverse<Hit>> = BinaryHeap::new();
-            if accept(start) {
-                best.push(Reverse(first));
+            for &s in starts {
+                if std::mem::replace(&mut seen[s as usize], *stamp) != *stamp {
+                    let hit = Hit(near(s), s);
+                    open.push(hit);
+                    if accept(s) {
+                        best.push(Reverse(hit));
+                    }
+                }
+            }
+            while best.len() > ef {
+                best.pop();
             }
             let mut around = Vec::new();
             while let Some(h) = open.pop() {
@@ -207,12 +212,13 @@ impl Hnsw {
     }
 
     pub fn search(&self, ef: usize, near: &impl Fn(u32) -> f32, accept: &impl Fn(u32) -> bool) -> Vec<Hit> {
-        let Some((mut at, top)) = *self.entry.read() else {
+        let Some((at, top)) = *self.entry.read() else {
             return Vec::new();
         };
+        let mut starts = vec![at];
         for layer in (1..=top).rev() {
-            at = self.greedy(at, layer, near);
+            starts = self.closer(&starts, layer, near);
         }
-        self.search_layer(at, 0, ef, near, accept)
+        self.search_layer(&starts, 0, ef, near, accept)
     }
 }

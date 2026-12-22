@@ -1,7 +1,9 @@
 use axum::body::{to_bytes, Body};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::serve::ListenerExt;
+use grauri::access::{only_reads, Access, Keys, Secure, Tls};
 use grauri::types::ApiError;
 use grauri::{api, db::Db, grpc, snapshot, Error};
 use serde_json::{json, Value};
@@ -15,7 +17,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 struct App {
     db: Arc<Db>,
-    key: Option<String>,
+    keys: Keys,
     limit: usize,
     requests: AtomicU64,
     failures: AtomicU64,
@@ -23,20 +25,6 @@ struct App {
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-
-fn authorised(key: Option<&str>, header: &dyn Fn(&str) -> Option<String>) -> bool {
-    let Some(key) = key else { return true };
-    let bearer = || Some(header("authorization")?.strip_prefix("Bearer ")?.to_string());
-    header("api-key").or_else(bearer).is_some_and(|g| same(g.as_bytes(), key.as_bytes()))
-}
-
-fn header_of(h: &HeaderMap, name: &str) -> Option<String> {
-    Some(h.get(name)?.to_str().ok()?.to_string())
 }
 
 fn reply(code: StatusCode, body: &Value) -> Response {
@@ -58,8 +46,15 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         _ => {}
     }
-    if !authorised(app.key.as_deref(), &|n| header_of(req.headers(), n)) {
-        return reply(StatusCode::UNAUTHORIZED, &json!({"status": {"error": "Must provide an API key"}}));
+    match app.keys.check(req.headers()) {
+        Access::Full => {}
+        Access::ReadOnly if only_reads(req.method().as_str(), &path) => {}
+        Access::ReadOnly => {
+            return reply(StatusCode::FORBIDDEN, &json!({"status": {"error": "this API key can only read"}}));
+        }
+        Access::Denied => {
+            return reply(StatusCode::UNAUTHORIZED, &json!({"status": {"error": "Must provide an API key"}}));
+        }
     }
     if path == "/metrics" {
         return metrics(&app).into_response();
@@ -180,8 +175,45 @@ async fn stop() {
     }
 }
 
+fn fail(message: impl std::fmt::Display, code: i32) -> ! {
+    eprintln!("{message}");
+    std::process::exit(code)
+}
+
+/// Serves one address until the process is told to stop.
+async fn listen(address: &str, router: axum::Router, tls: Option<Tls>) {
+    let listener = tokio::net::TcpListener::bind(address).await;
+    let listener = listener.unwrap_or_else(|e| fail(format!("cannot listen on {address}: {e}"), 2));
+    let served = match tls {
+        Some(tls) => {
+            let secure = Secure::new(listener, tls).expect("listener has an address");
+            axum::serve(secure, router).with_graceful_shutdown(stop()).await
+        }
+        None => {
+            // Without this, small answers wait 40 ms for the client.
+            let quick = listener.tap_io(|s| drop(s.set_nodelay(true)));
+            axum::serve(quick, router).with_graceful_shutdown(stop()).await
+        }
+    };
+    served.expect("server failed");
+}
+
 #[tokio::main]
 async fn main() {
+    let keys = Keys { full: env("GRAURI_API_KEY"), read_only: env("GRAURI_READ_ONLY_API_KEY") };
+    if keys.read_only.is_some() && (keys.full.is_none() || keys.full == keys.read_only) {
+        fail("GRAURI_READ_ONLY_API_KEY needs a different GRAURI_API_KEY", 2);
+    }
+    let tls = match (env("GRAURI_TLS_CERT"), env("GRAURI_TLS_KEY")) {
+        (None, None) => None,
+        (Some(c), Some(k)) => Some(Tls::new(c.into(), k.into()).unwrap_or_else(|e| fail(e, 2))),
+        _ => fail("GRAURI_TLS_CERT and GRAURI_TLS_KEY must be set together", 2),
+    };
+    let limit = match env("GRAURI_MAX_BODY_MB").map(|v| v.parse::<usize>()) {
+        None => 64,
+        Some(Ok(n)) if (1..=4096).contains(&n) => n,
+        Some(_) => fail("GRAURI_MAX_BODY_MB must be a number from 1 to 4096", 2),
+    } << 20;
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();
@@ -189,36 +221,23 @@ async fn main() {
         eprintln!("cannot open {dir}: {e}");
         std::process::exit(3);
     });
-    let limit = env("GRAURI_MAX_BODY_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
     let app = Arc::new(App {
         db,
-        key: env("GRAURI_API_KEY"),
+        keys: keys.clone(),
         limit,
         requests: AtomicU64::new(0),
         failures: AtomicU64::new(0),
-    });
-    let listener = tokio::net::TcpListener::bind(&address).await.unwrap_or_else(|e| {
-        eprintln!("cannot listen on {address}: {e}");
-        std::process::exit(2);
     });
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",
         app.db.names().len(),
         start.elapsed()
     );
-    let grpc_app = app.clone();
-    let router =
-        axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app.clone());
-    let rest = axum::serve(listener, router).with_graceful_shutdown(stop());
     let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
-    let grpc_listener = tokio::net::TcpListener::bind(&grpc_address).await.unwrap_or_else(|e| {
-        eprintln!("cannot listen on {grpc_address}: {e}");
-        std::process::exit(2);
-    });
-    let key = grpc_app.key.clone();
-    let allowed = move |h: &dyn Fn(&str) -> Option<String>| authorised(key.as_deref(), h);
-    let grpc = grpc::serve(grpc_app.db.clone(), grpc_listener, grpc_app.limit, allowed, stop());
-    let (rest, grpc) = tokio::join!(rest, grpc);
-    rest.expect("server failed");
-    grpc.expect("gRPC server failed");
+    let grpc = grpc::router(app.db.clone(), limit, keys);
+    let rest = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
+    if let Some(tls) = tls.clone() {
+        tokio::spawn(tls.renew(std::time::Duration::from_secs(60)));
+    }
+    tokio::join!(listen(&address, rest, tls.clone()), listen(&grpc_address, grpc, tls));
 }

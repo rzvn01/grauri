@@ -3,3 +3,6 @@ Grauri
 The files in proto/ come from Qdrant (https://github.com/qdrant/qdrant),
 version 1.20.3, copyright Qdrant Solutions GmbH, licensed under the Apache
 License, Version 2.0. health.proto is a shortened copy of qdrant.proto.
+
+src/stopwords.tsv is built from the stop word lists in the same version of
+Qdrant (lib/segment/src/index/field_index/full_text_index/stop_words).

@@ -1,6 +1,8 @@
 //! Payload indexes. They only suggest candidates: entries of changed or deleted
 //! points stay behind, so every candidate is checked against its real payload.
-use crate::filter::{parse_date, tokens, values_at, Payload, Test};
+use crate::filter::{parse_date, values_at, Payload, Test};
+use crate::text::{Analyzer, Scores};
+use crate::types::ApiResult;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -27,8 +29,37 @@ impl Ord for Num {
     }
 }
 
+/// Settings of an indexed payload field.
+pub struct Field {
+    pub kind: String,
+    /// As the client sent them.
+    pub spec: Value,
+    pub analyzer: Option<Analyzer>,
+    pub scored: bool,
+}
+
+impl Field {
+    pub fn new(spec: &Value) -> ApiResult<Field> {
+        let kind = spec.as_str().or(spec["type"].as_str()).unwrap_or("keyword").to_string();
+        let analyzer = if kind == "text" { Some(Analyzer::new(spec, None)?) } else { None };
+        let scored = spec["scoring"].is_object() || spec["scoring"] == Value::Bool(true);
+        Ok(Field { kind, spec: spec.clone(), analyzer, scored })
+    }
+}
+
+pub fn field_terms(payload: &Payload, path: &str, a: &Analyzer) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in values_at(payload, path) {
+        for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
+            out.extend(v.as_str().map(|s| a.terms(s, false)).unwrap_or_default());
+        }
+    }
+    out
+}
+
 pub struct FieldIndex {
     kind: String,
+    pub scores: Option<Scores>,
     exact: HashMap<Key, Vec<u32>>,
     order: BTreeMap<Num, Vec<u32>>,
 }
@@ -88,11 +119,31 @@ fn whole(v: &Value) -> Option<i64> {
 }
 
 impl FieldIndex {
-    pub fn new(kind: &str) -> FieldIndex {
-        FieldIndex { kind: kind.to_string(), exact: HashMap::new(), order: BTreeMap::new() }
+    pub fn new(field: &Field) -> FieldIndex {
+        let scores = field.scored.then(Scores::default);
+        FieldIndex { kind: field.kind.clone(), scores, exact: HashMap::new(), order: BTreeMap::new() }
     }
 
-    pub fn add(&mut self, slot: u32, payload: &Payload, path: &str) {
+    pub fn remove(&mut self, slot: u32, payload: &Payload, path: &str, field: &Field) {
+        if let (Some(s), Some(a)) = (&mut self.scores, &field.analyzer) {
+            s.remove(slot, &field_terms(payload, path, a));
+        }
+    }
+
+    pub fn add(&mut self, slot: u32, payload: &Payload, path: &str, field: &Field) {
+        if let Some(a) = &field.analyzer {
+            let terms = field_terms(payload, path, a);
+            if let Some(s) = &mut self.scores {
+                s.add(slot, &terms);
+            }
+            for t in terms {
+                let list = self.exact.entry(Key::Text(t.into())).or_default();
+                if list.last() != Some(&slot) {
+                    list.push(slot);
+                }
+            }
+            return;
+        }
         for v in values_at(payload, path) {
             for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
                 self.add_value(slot, v);
@@ -115,17 +166,8 @@ impl FieldIndex {
         if let Some(x) = number {
             push(self.order.entry(Num(x)).or_default());
         }
-        match (self.kind.as_str(), v) {
-            ("text", Value::String(s)) => {
-                for t in tokens(s) {
-                    push(self.exact.entry(Key::Text(t.into())).or_default());
-                }
-            }
-            _ => {
-                if let Some(k) = self.key(v) {
-                    push(self.exact.entry(k).or_default());
-                }
-            }
+        if let Some(k) = self.key(v) {
+            push(self.exact.entry(k).or_default());
         }
     }
 
@@ -146,7 +188,7 @@ impl FieldIndex {
         Found::of(self.order.range(range).map(|(_, l)| l.as_slice()), limit)
     }
 
-    pub fn find(&self, test: &Test, limit: usize) -> Found<'_> {
+    pub fn find(&self, test: &Test, limit: usize, analyzer: Option<&Analyzer>) -> Found<'_> {
         let list = |k: Key| self.exact.get(&k).map_or(&[][..], |l| l);
         let bounds = |b: &[Option<f64>; 4]| {
             // Zero has two representations; include both.
@@ -160,7 +202,8 @@ impl FieldIndex {
                 keys.map_or(Found::Unknown, |k| Found::of(k.into_iter().map(list), limit))
             }
             (Test::Text { text, any, .. }, "text") => {
-                let lists = tokens(text).into_iter().map(|t| list(Key::Text(t.into())));
+                let terms = analyzer.map(|a| a.terms(text, true)).unwrap_or_default();
+                let lists = terms.into_iter().map(|t| list(Key::Text(t.into())));
                 if *any {
                     return Found::of(lists, limit);
                 }

@@ -3,6 +3,7 @@ use crate::collection::{self, Change, Inner, Params};
 use crate::engine::{Engine, Error, Op, Options};
 use crate::filter::Filter;
 use crate::frame;
+use crate::index::Field;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
@@ -82,7 +83,7 @@ impl Collection {
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
         let mut inner = Inner::new(&dense, &sparse);
         for (k, v) in meta["schema"].as_object().into_iter().flatten() {
-            inner.set_schema(k, Some(v.as_str().unwrap_or("keyword")));
+            inner.set_schema(k, Some(Field::new(v)?));
         }
         Ok(Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
@@ -95,7 +96,8 @@ impl Collection {
 
     fn meta(&self) -> Vec<u8> {
         let inner = self.inner.read();
-        let schema = inner.schema();
+        let schema: Map<String, Value> =
+            inner.schema().iter().map(|(k, f)| (k.clone(), f.spec.clone())).collect();
         serde_json::to_vec(&json!({"number": self.number, "config": *self.config.read(), "schema": schema}))
             .unwrap()
     }
@@ -473,15 +475,16 @@ impl Db {
         Ok(())
     }
 
-    /// `kind` is None to remove the entry.
-    pub fn set_schema(&self, name: &str, field: &str, kind: Option<&str>) -> ApiResult<u64> {
+    /// `spec` is None to remove the entry.
+    pub fn set_schema(&self, name: &str, field: &str, spec: Option<&Value>) -> ApiResult<u64> {
+        let new = spec.map(Field::new).transpose()?;
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
-        let old = c.inner.write().set_schema(field, kind);
+        let old = c.inner.write().set_schema(field, new);
         let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
-            c.inner.write().set_schema(field, old.as_deref());
+            c.inner.write().set_schema(field, old);
             return Err(e.into());
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))

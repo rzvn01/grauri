@@ -89,6 +89,9 @@ impl Vector {
             }
             return Ok(Vector::Multi(size, rows.concat()));
         }
+        if crate::text::is_document(v) {
+            return crate::text::embed(v, false);
+        }
         if v.is_array() {
             return Ok(Vector::Dense(floats(v)?));
         }

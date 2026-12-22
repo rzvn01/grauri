@@ -243,6 +243,59 @@ c = A, B
 for x in c:
     x.delete_collection("copy")
 
+LINES = ["The quick brown foxes are jumping over the lazy dogs", "Robots don't sleep, robots work", "A robot's arm: fast & precise!",
+         "Der schnelle Roboter arbeitet", "running runs runner ran", "e-mail user@example.com now", "", "the and of", "Belt belt BELT motor",
+         "Sensors measure heat; sensor reading 42.5 degrees", "naïve café déjà vu", "robot arm motor belt sensor " * 5]
+BM = "qdrant/bm25"
+for c in (A, B):
+    c.delete_collection("texts")
+same("create texts", lambda c: c.create_collection("texts", vectors_config={"d": m.VectorParams(size=4, distance=D.DOT)}, sparse_vectors_config={
+    "s": m.SparseVectorParams(modifier=m.Modifier.IDF), "de": m.SparseVectorParams(), "own": m.SparseVectorParams()}))
+for f, k in (("t", {"scoring": True}), ("stem", {"scoring": m.TextScoringParams(type="bm25") if hasattr(m, "TextScoringParams") else True, "stemmer": m.SnowballParams(type="snowball", language="english"), "stopwords": "english"}),
+             ("pre", {"tokenizer": "prefix", "min_token_len": 2, "max_token_len": 5}), ("ws", {"tokenizer": "whitespace", "lowercase": False})):
+    same("text index " + f, lambda c: c.create_payload_index("texts", f, field_schema=m.TextIndexParams(type="text", **k), wait=True))
+tv = [vec(4) for _ in range(60)]
+trows = lambda: [m.PointStruct(id=i, payload={**{f: LINES[i % 12] + (" extra" * (i // 12)) for f in ("t", "stem", "pre", "ws")}, "n": i, "at": f"2026-01-{1 + i % 28:02}T00:00:00Z", "where": {"lat": 40 + i / 10, "lon": 20}, "opt": {} if i % 2 else {"x": i}},
+    vector={"d": tv[i], "s": m.Document(text=LINES[i % 12] + " extra" * (i // 12), model=BM), "de": m.Document(text=LINES[i % 12], model=BM, options={"language": "german"}),
+            "own": m.Document(text=LINES[i % 12], model=BM, options={"k": 2.0, "b": 0.3, "avg_len": 10, "stemmer": {"type": "none"}, "stopwords": {"custom": ["robot"]}})}) for i in range(60)]
+same("upsert texts", lambda c: c.upsert("texts", trows(), wait=True))
+same("bm25 vectors", lambda c: c.retrieve("texts", list(range(24)), with_vectors=True))
+E = lambda **k: k
+for q in ("robot arm", "sensors measuring", "the lazy dog", "belt", "extra robots", "schnelle Roboter", "nothing here", "42 degrees", "café"):
+    for v, o in (("s", None), ("de", {"language": "german"})):
+        same(f"bm25 {v} {q}", lambda c: c.query_points("texts", query=m.Document(text=q, model=BM, options=o), using=v, limit=60))
+    for f in ("t", "stem"):
+        same(f"text {f} {q}", lambda c: c.query_points("texts", query=m.TextQuery(text=q), using=f, limit=60))
+        same(f"text {f} filter {q}", lambda c: c.query_points("texts", query=m.TextQuery(text=q), using=f, limit=60, query_filter=F(must=[fc("n", range=m.Range(lt=30))])))
+    for f in ("t", "stem", "pre", "ws"):
+        same(f"match {f} {q}", lambda c: c.count("texts", count_filter=F(must=[fc(f, match=m.MatchText(text=q))])))
+for q in ("rob", "Robot", "sens", "bel mot"):
+    for f in ("pre", "ws"):
+        same(f"match {f} {q}", lambda c: c.count("texts", count_filter=F(must=[fc(f, match=m.MatchText(text=q))])))
+same("text without scoring", lambda c: c.query_points("texts", query=m.TextQuery(text="robot"), using="pre"))
+same("unknown model", lambda c: c.query_points("texts", query=m.Document(text="x", model="nope/nope"), using="s"))
+q1, q2 = vec(4), vec(4)
+pre2 = [m.Prefetch(query=q1, using="d", limit=20), m.Prefetch(query=q2, using="d", limit=20)]
+geo = m.GeoDistance(geo_distance=m.GeoDistanceParams(origin=m.GeoPoint(lat=44, lon=21), to="where"))
+formulas = {
+    "score": m.SumExpression(sum=["$score", m.MultExpression(mult=[0.5, "$score[1]"])]),
+    "condition": m.SumExpression(sum=["$score", m.MultExpression(mult=[2.0, fc("n", range=m.Range(gte=20))])]),
+    "math": m.DivExpression(div=m.DivParams(left=m.LnExpression(ln=m.SumExpression(sum=[1.0, "n"])), right=m.SqrtExpression(sqrt=m.SumExpression(sum=["n", 4.0])))),
+    "pow": m.PowExpression(pow=m.PowParams(base=m.AbsExpression(abs="$score"), exponent=0.5)),
+    "neg exp": m.NegExpression(neg=m.ExpExpression(exp=m.MultExpression(mult=["$score", 0.1]))),
+    "geo": m.NegExpression(neg=geo), "geo decay": m.GaussDecayExpression(gauss_decay=m.DecayParamsExpression(x=geo, scale=100000)),
+    "date decay": m.ExpDecayExpression(exp_decay=m.DecayParamsExpression(x=m.DatetimeKeyExpression(datetime_key="at"), target=m.DatetimeExpression(datetime="2026-01-10T00:00:00Z"), scale=86400, midpoint=0.7)),
+    "lin decay": m.LinDecayExpression(lin_decay=m.DecayParamsExpression(x="n", target=30, scale=20, midpoint=0.2)),
+    "missing": m.SumExpression(sum=["$score", "opt.x"]), "bad": m.LnExpression(ln=m.NegExpression(neg=1.0)),
+    "by zero": m.DivExpression(div=m.DivParams(left=1.0, right=m.MultExpression(mult=["n", 0.0]), by_zero_default=7.0)),
+}
+for n, f in formulas.items():
+    same("formula " + n, lambda c: c.query_points("texts", prefetch=pre2, query=m.FormulaQuery(formula=f), limit=40))
+same("formula defaults", lambda c: c.query_points("texts", prefetch=pre2, query=m.FormulaQuery(formula=formulas["missing"], defaults={"opt.x": 5}), limit=40))
+same("dbsf weights", lambda c: c.query_points("texts", prefetch=pre2, query=m.DbsfQuery(dbsf=m.Dbsf(weights=[2.0, 0.5])), limit=40))
+same("text index info", lambda c: sorted((k, v.data_type) for k, v in c.get_collection("texts").payload_schema.items()))
+for c in (A, B):
+    c.delete_collection("texts")
 MV = m.VectorParams(size=8, distance=D.COSINE, multivector_config=m.MultiVectorConfig(comparator=m.MultiVectorComparator.MAX_SIM))
 same("create multi", lambda c: (c.delete_collection("multi"), c.create_collection("multi", vectors_config={"late": MV, "dense": m.VectorParams(size=DIM, distance=D.COSINE)}))[1])
 rows = [m.PointStruct(id=i, vector={"late": [vec(8) for _ in range(R.randint(1, 6))], "dense": vec()}, payload={"n": i}) for i in range(300)]

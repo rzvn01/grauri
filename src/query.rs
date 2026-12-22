@@ -1,6 +1,8 @@
 //! Read requests: search, hybrid queries, scrolling, groups and facets.
 use crate::collection::{average, Inner, SearchParams};
 use crate::filter::{parse_date, values_at, Filter};
+use crate::formula::{Expr, Row};
+use crate::text;
 use crate::types::{ApiError, ApiResult, PointId, Vector};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -123,7 +125,7 @@ fn resolve(inner: &Inner, v: &Value, using: &str, without: &mut HashSet<u32>) ->
             .vector(slot, using)
             .ok_or_else(|| bad(format!("point {} has no vector `{using}`", id.json())));
     }
-    let q = Vector::parse(v)?;
+    let q = if text::is_document(v) { text::embed(v, true)? } else { Vector::parse(v)? };
     inner.fit(using, q)
 }
 
@@ -184,16 +186,17 @@ fn fuse_rrf(lists: &[Scored], k: f32, weights: &[f32]) -> Scored {
     sum.into_iter().collect()
 }
 
-fn fuse_dbsf(lists: &[Scored]) -> Scored {
+fn fuse_dbsf(lists: &[Scored], weights: &[f32]) -> Scored {
     let mut sum: HashMap<u32, f32> = HashMap::new();
-    for l in lists {
+    for (i, l) in lists.iter().enumerate() {
+        let w = weights.get(i).copied().unwrap_or(1.0);
         let n = l.len() as f64;
         let mean = l.iter().map(|x| x.1 as f64).sum::<f64>() / n;
         let var = l.iter().map(|x| (x.1 as f64 - mean).powi(2)).sum::<f64>() / (n - 1.0);
         let (low, high) = (mean - 3.0 * var.sqrt(), mean + 3.0 * var.sqrt());
         for (s, x) in l {
             let v = if l.len() < 2 || high == low { 0.5 } else { (*x as f64 - low) / (high - low) };
-            *sum.entry(*s).or_default() += v as f32;
+            *sum.entry(*s).or_default() += v as f32 * w;
         }
     }
     sum.into_iter().collect()
@@ -306,12 +309,22 @@ impl<'a> Request<'a> {
                 1 => lists.remove(0),
                 _ => return Err(bad("a query is required to combine several prefetches")),
             },
-            Value::Object(o) if o.contains_key("fusion") || o.contains_key("rrf") => {
+            Value::Object(o) if ["fusion", "rrf", "dbsf"].iter().any(|k| o.contains_key(*k)) => {
                 if parts.is_empty() {
                     return Err(bad("fusion needs at least one prefetch"));
                 }
-                match o.get("fusion").and_then(Value::as_str) {
-                    Some("dbsf") => fuse_dbsf(&lists),
+                let kind = if o.contains_key("dbsf") {
+                    Some("dbsf")
+                } else {
+                    o.get("fusion").and_then(Value::as_str)
+                };
+                match kind {
+                    Some("dbsf") => {
+                        let w = o.get("dbsf").map(|r| &r["weights"]).and_then(Value::as_array);
+                        let w: Vec<f32> =
+                            w.into_iter().flatten().filter_map(|x| Some(x.as_f64()? as f32)).collect();
+                        fuse_dbsf(&lists, &w)
+                    }
                     Some("rrf") | None => {
                         let k = o.get("rrf").and_then(|r| r["k"].as_f64()).unwrap_or(2.0) as f32;
                         let w = o.get("rrf").map(|r| &r["weights"]).and_then(Value::as_array);
@@ -328,6 +341,40 @@ impl<'a> Request<'a> {
                     rows.into_iter().map(|r| r.0).filter(|s| among.as_ref().is_none_or(|a| a.contains(s)));
                 let mut seen = HashSet::new();
                 return Ok(rows.filter(|s| seen.insert(*s)).take(take).map(|s| (s, 0.0)).collect());
+            }
+            Value::Object(o) if o.contains_key("formula") => {
+                let expr = Expr::parse(&o["formula"])?;
+                let defaults = o
+                    .get("defaults")
+                    .filter(|d| d.is_object())
+                    .cloned()
+                    .unwrap_or_else(crate::formula::no_defaults);
+                let Some(among) = &among else { return Err(bad("a formula needs at least one prefetch")) };
+                let by_slot: Vec<HashMap<u32, f32>> =
+                    lists.iter().map(|l| l.iter().copied().collect()).collect();
+                let mut out = Vec::new();
+                for &s in among.iter().filter(|s| inner.matches(**s, all)) {
+                    let row = Row {
+                        payload: inner.payload(s),
+                        scores: &|i| by_slot.get(i)?.get(&s).copied(),
+                        matches: &|f| inner.matches(s, Some(&[f])),
+                        defaults: &defaults,
+                    };
+                    out.push((s, expr.score(&row)?));
+                }
+                out
+            }
+            Value::Object(o) if o.contains_key("text") && !text::is_document(query) => {
+                let t = &o["text"];
+                let words = t.as_str().or(t["query"].as_str()).ok_or_else(|| bad("`text` needs a query"))?;
+                let given = &t["scoring"]["bm25"];
+                let number = |k: &str, default: f64| given[k].as_f64().unwrap_or(default) as f32;
+                let (k, b) = (number("k", 1.2), number("b", 0.75));
+                if !(k >= 0.0 && (0.0..=1.0).contains(&b)) {
+                    return Err(bad("`k` must not be negative and `b` must be between 0 and 1"));
+                }
+                let allowed = inner.allowed(all, &without, among.as_ref());
+                inner.text_scores(&self.using, words, k, b, take, &allowed)?
             }
             Value::Object(o) if o.contains_key("sample") => {
                 let mut slots: Vec<u32> = inner.scan(None, all).collect();
@@ -422,7 +469,7 @@ impl<'a> Request<'a> {
                     }
                 });
             }
-            Value::Object(o) if !o.contains_key("indices") => {
+            Value::Object(o) if !o.contains_key("indices") && !text::is_document(query) => {
                 let kind = o.keys().next().cloned().unwrap_or_default();
                 return Err(bad(format!("query type `{kind}` is not supported")));
             }
@@ -444,7 +491,8 @@ impl<'a> Request<'a> {
                 }
             }
         };
-        let fused = query.get("fusion").is_some() || query.get("rrf").is_some();
+        let fused = ["fusion", "rrf", "dbsf", "formula", "text"].iter().any(|k| query.get(k).is_some())
+            && !text::is_document(query);
         if fused {
             hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| inner.id(a.0).cmp(&inner.id(b.0))));
         }
