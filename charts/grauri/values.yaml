@@ -14,6 +14,8 @@ imagePullSecrets: []
 existingSecret: ""
 # Set to false only where nothing else can reach the service.
 auth: true
+# Also accept signed tokens (JWT) with rights for single collections.
+tokens: false
 storage:
   size: 10Gi
   # Empty uses the default class of the cluster. NFS and block storage both work.
@@ -64,6 +66,7 @@ resources:
   requests:
     cpu: 250m
     memory: 1Gi
+  # Every pod holds all data: one million vectors with 384 dimensions need 2.8 GB, or 1.5 GB quantized.
   limits:
     cpu: "2"
     memory: 2Gi

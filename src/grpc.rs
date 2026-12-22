@@ -1,7 +1,7 @@
 //! gRPC interface. Every call is translated into the request the REST interface
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
-use crate::access::{only_reads_grpc, Access, Keys};
+use crate::access::{only_reads_grpc, Access, Keys, WHO};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
@@ -53,9 +53,10 @@ impl Service {
         let db = self.db.clone();
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
         let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
+        let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
         let work = move || {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            api::handle(&db, method, &path, &args, body)
+            api::handle(&db, &who, method, &path, &args, body)
         };
         let result =
             tokio::task::spawn_blocking(work).await.map_err(|_| Status::internal("internal error"))?;
@@ -66,6 +67,8 @@ impl Service {
             Err(ApiError::Query(f)) if f.code == "bad_request" => Err(Status::invalid_argument(f.message)),
             Err(ApiError::Query(f)) => Err(Status::not_found(f.message)),
             Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
+            Err(ApiError::Unauthorized(m)) => Err(Status::unauthenticated(m)),
+            Err(ApiError::Forbidden(m)) => Err(Status::permission_denied(m)),
             Err(ApiError::Outside(m)) => Err(Status::unavailable(m)),
             Err(ApiError::Standby) => Err(elsewhere("no")),
             Err(ApiError::Storage(Error::Fenced | Error::Stopped(_))) if self.db.ha.is_some() => {
@@ -1461,17 +1464,20 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
     let check = move |r: axum::extract::Request, next: axum::middleware::Next| {
         let path = r.uri().path();
         let open = path.ends_with("/HealthCheck");
-        let refused = match keys.check(r.headers()) {
-            Access::Full => None,
+        let who = keys.check(r.headers());
+        let refused = match &who {
             _ if open => None,
-            Access::ReadOnly if only_reads_grpc(path) => None,
-            Access::ReadOnly => Some(Status::permission_denied("this API key can only read")),
+            Access::ReadOnly if !only_reads_grpc(path) => {
+                Some(Status::permission_denied("this API key can only read"))
+            }
+            Access::Invalid(why) => Some(Status::permission_denied(why.clone())),
             Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
+            _ => None,
         };
         async move {
             let answer = match refused {
                 Some(status) => return status.into_http(),
-                None => next.run(r).await,
+                None => WHO.scope(who, next.run(r)).await,
             };
             // Errors come as a header; a stream that starts well has none.
             count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));

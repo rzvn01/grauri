@@ -15,7 +15,7 @@ At start, an instance claims the directory with a new manifest version, writes i
 
 All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file.
 
-After a failed write or sync, the process accepts no more writes until it is restarted, because the state of the file is unknown. Searches keep working. This also happens when the disk is full: free some space, then restart.
+After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. With several instances, one of them reads the data again and takes the lead without a restart. This also happens when the disk is full: free some space first, a single instance does not start without it.
 
 ## High availability
 
@@ -29,7 +29,7 @@ Several instances use the same directory. One leads, the others are standbys.
 
 Reads on a standby can be slightly behind. After a write, the instance that passed on its answer does not show older data: until its own copy has caught up, it sends reads to the leader. Add `consistency=all` to a REST request to have the leader answer.
 
-While the lead changes, writes wait for up to 20 seconds and are sent again. Creating, changing or deleting a collection is not repeated if the connection broke in between; the client gets an error and has to check.
+While the lead changes, writes wait for up to 20 seconds and are sent again. Requests that create, change or delete collections, aliases, indexes, snapshots or backups are not repeated if the connection broke in between; the client gets an error and has to check.
 
 Measured on Kubernetes with NFS storage and clients that wrote and searched all the time:
 
@@ -42,8 +42,8 @@ All instances depend on the one volume. High availability does not replace backu
 
 ## Running it
 
-- With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over and the first one stops with exit code 4.
-- Exit code 3 means that the data could not be opened, 2 that a setting is wrong.
+- With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
+- Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment; until the index is built again after a start, they compare more vectors and take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
 - `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
@@ -59,7 +59,7 @@ Vectors, the index and payloads are in memory. Measured with one million points 
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
-A quantized collection keeps one byte per dimension in memory. Its original vectors are copied to the cache directory at start, so the data directory needs about twice the space unless `GRAURI_CACHE` is somewhere else.
+A quantized collection keeps one byte per dimension in memory. Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else.
 
 ## Speed
 

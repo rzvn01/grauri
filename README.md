@@ -13,7 +13,7 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 - Filters on payload fields, grouping, facets, recommendations, MMR and score formulas
 - One byte per dimension in memory for large collections, with originals on disk
 - Scheduled backups to S3 that upload only new data
-- TLS, a second API key that can only read, snapshots and Prometheus metrics
+- TLS, a second API key that can only read, tokens with rights for single collections, snapshots and Prometheus metrics
 
 Every pod holds all data in memory; collections are not split across pods. There is no web dashboard.
 

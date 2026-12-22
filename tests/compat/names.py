@@ -78,6 +78,11 @@ for step in range(12):
     assert state(follow, strict=True) == state(lead), f"standby after step {step}"
 time.sleep(1)
 assert state(follow) == state(lead), "standby by itself"
+# Names that look like the paths of health checks.
+for name in ("quiz", "healthz", "metrics"):
+    follow.create_collection(name, vectors_config=m.VectorParams(size=2, distance=m.Distance.DOT))
+    assert lead.collection_exists(name), name
+    follow.delete_collection(name)
 print("names: a standby follows every change", flush=True)
 
 # The field `read_consistency` of gRPC sends a read to the leader.

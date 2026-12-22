@@ -1,5 +1,5 @@
 //! Sends writes to the leader. Runs in front of both interfaces.
-use crate::access::{only_reads, only_reads_grpc, Access, Keys};
+use crate::access::{only_reads, only_reads_grpc, Keys};
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
 use axum::body::{to_bytes, Body, Bytes};
@@ -105,12 +105,13 @@ impl Relay {
 
     pub async fn handle(self, r: Request, next: Next) -> Response {
         let path = r.uri().path();
-        let own = path == "/" || path == "/metrics" || path.ends_with("z") || path.ends_with("/HealthCheck");
+        let own =
+            ["/", "/metrics", "/healthz", "/livez", "/readyz", "/qdrant.Qdrant/HealthCheck"].contains(&path);
         let mut local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;
         local &= !ask;
-        if own || local || self.keys.check(r.headers()) == Access::Denied {
+        if own || local || self.keys.check(r.headers()).refused() {
             return next.run(r).await;
         }
         let forwarded = r.headers().contains_key(FORWARDED);

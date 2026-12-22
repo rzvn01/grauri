@@ -17,6 +17,7 @@
     },
     "imagePullSecrets": {"type": "array", "items": {"type": "object"}},
     "existingSecret": {"type": "string"},
+    "tokens": {"type": "boolean"},
     "auth": {"type": "boolean"},
     "storage": {
       "type": "object",

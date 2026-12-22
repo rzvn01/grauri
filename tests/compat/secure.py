@@ -27,7 +27,7 @@ def refused(f):
     return "allowed"
 
 
-for wrong in ({"GRAURI_API_KEY": ""}, {"GRAURI_READ_ONLY_API_KEY": "full"}, {"GRAURI_TLS_CERT": "/none"}, {"GRAURI_TLS_CERT": "/none", "GRAURI_TLS_KEY": "/none"}, {"GRAURI_MAX_BODY_MB": "x"}):
+for wrong in ({"GRAURI_API_KEY": ""}, {"GRAURI_READ_ONLY_API_KEY": "full"}, {"GRAURI_TLS_CERT": "/none"}, {"GRAURI_TLS_CERT": "/none", "GRAURI_TLS_KEY": "/none"}, {"GRAURI_MAX_BODY_MB": "x"}, {"GRAURI_TOKENS": "yes"}, {"GRAURI_TOKENS": "true", "GRAURI_API_KEY": "", "GRAURI_READ_ONLY_API_KEY": ""}):
     p = run(**wrong)
     assert p.wait(10) == 2, wrong
 make("first")

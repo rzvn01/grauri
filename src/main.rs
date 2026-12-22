@@ -3,7 +3,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
-use grauri::access::{only_reads, Access, Keys, Secure, Tls};
+use grauri::access::{Keys, Secure, Tls};
 use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{Relay, RETRY};
@@ -67,22 +67,31 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         _ => {}
     }
-    match app.keys.check(req.headers()) {
-        Access::Full => {}
-        Access::ReadOnly if only_reads(req.method().as_str(), &path) => {}
-        Access::ReadOnly => {
-            return reply(StatusCode::FORBIDDEN, &json!({"status": {"error": "this API key can only read"}}));
-        }
-        Access::Denied => {
-            return reply(StatusCode::UNAUTHORIZED, &json!({"status": {"error": "Must provide an API key"}}));
-        }
-    }
-    if path == "/metrics" {
-        return metrics(&app).into_response();
+    let who = app.keys.check(req.headers());
+    let refuse = |e: ApiError| {
+        let (code, m) = match e {
+            ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
+            ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            e => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")),
+        };
+        reply(code, &json!({"status": {"error": m}}))
+    };
+    // Strangers are turned away before anything is read or done for them.
+    if who.refused() {
+        return who.allow(&app.db, "", &[], &Value::Null).map_or_else(refuse, |_| unreachable!());
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
-    if path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload")) {
+    let file = path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload"));
+    if file || path == "/metrics" {
+        let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        if let Err(e) = who.allow(&app.db, &method, &parts, &Value::Null) {
+            return refuse(e);
+        }
+        if !file {
+            return metrics(&app).into_response();
+        }
         return snapshot_file(app, req, &path, start).await;
     }
     let args: Vec<(String, String)> = req
@@ -106,7 +115,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         };
         let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        api::handle(&work.db, &method, &parts, &args, body)
+        api::handle(&work.db, &who, &method, &parts, &args, body)
     });
     let (code, msg) = match result.await {
         Ok(Ok(v)) => {
@@ -119,6 +128,8 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         Ok(Err(ApiError::Query(f))) => (StatusCode::NOT_FOUND, format!("Not found: {}", f.message)),
         Ok(Err(ApiError::Conflict(m))) => (StatusCode::CONFLICT, m),
         Ok(Err(ApiError::Outside(m))) => (StatusCode::BAD_GATEWAY, m),
+        Ok(Err(ApiError::Unauthorized(m))) => (StatusCode::UNAUTHORIZED, m),
+        Ok(Err(ApiError::Forbidden(m))) => (StatusCode::FORBIDDEN, m),
         Ok(Err(ApiError::Standby)) => return elsewhere("no"),
         Ok(Err(ApiError::Storage(Error::Fenced | Error::Stopped(_)))) if app.db.ha.is_some() => {
             return elsewhere("maybe");
@@ -178,6 +189,8 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
                 | ApiError::Conflict(m)
                 | ApiError::NotFound(m)
                 | ApiError::Outside(m)
+                | ApiError::Unauthorized(m)
+                | ApiError::Forbidden(m)
                 | ApiError::Query(Fault { message: m, .. }),
             )) => error(StatusCode::BAD_REQUEST, m),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
@@ -260,7 +273,15 @@ async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Optio
 
 #[tokio::main]
 async fn main() {
-    let keys = Keys { full: env("GRAURI_API_KEY"), read_only: env("GRAURI_READ_ONLY_API_KEY") };
+    let tokens = match env("GRAURI_TOKENS").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => fail("GRAURI_TOKENS must be true or false", 2),
+    };
+    let keys = Keys { full: env("GRAURI_API_KEY"), read_only: env("GRAURI_READ_ONLY_API_KEY"), tokens };
+    if tokens && keys.full.is_none() {
+        fail("GRAURI_TOKENS needs a GRAURI_API_KEY", 2);
+    }
     if keys.read_only.is_some() && (keys.full.is_none() || keys.full == keys.read_only) {
         fail("GRAURI_READ_ONLY_API_KEY needs a different GRAURI_API_KEY", 2);
     }

@@ -1,4 +1,7 @@
 //! API keys and encrypted connections.
+use crate::db::Db;
+use crate::token::{self, Token};
+use crate::types::{ApiError, ApiResult};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -14,13 +17,48 @@ use tokio_rustls::TlsAcceptor;
 pub struct Keys {
     pub full: Option<String>,
     pub read_only: Option<String>,
+    /// Tokens signed with the full key are accepted.
+    pub tokens: bool,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Clone)]
 pub enum Access {
     Full,
     ReadOnly,
+    Token(Arc<Token>),
+    /// A token that is not valid, and why.
+    Invalid(String),
     Denied,
+}
+
+tokio::task_local! {
+    /// Rights of the gRPC request that this task answers.
+    pub static WHO: Access;
+}
+
+impl Access {
+    /// Neither a key nor a token that is accepted.
+    pub fn refused(&self) -> bool {
+        matches!(self, Access::Invalid(_) | Access::Denied)
+    }
+
+    /// Checks one request, wherever it came from. See `Token::allow`.
+    pub fn allow(
+        &self,
+        db: &Db,
+        method: &str,
+        path: &[&str],
+        body: &serde_json::Value,
+    ) -> ApiResult<Option<Vec<&str>>> {
+        match self {
+            Access::Full => Ok(None),
+            Access::ReadOnly if only_reads(method, &path.join("/")) => Ok(None),
+            Access::ReadOnly => Err(ApiError::Forbidden("this API key can only read".into())),
+            Access::Token(t) => t.allow(db, method, path, body),
+            Access::Invalid(why) => Err(ApiError::Forbidden(why.clone())),
+            Access::Denied => Err(ApiError::Unauthorized("Must provide an API key".into())),
+        }
+    }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -35,6 +73,11 @@ impl Keys {
         match (given, &self.read_only) {
             (Some(g), _) if same(g, full) => Access::Full,
             (Some(g), Some(r)) if same(g, r) => Access::ReadOnly,
+            (Some(g), _) if self.tokens && token::looks_like(g) => match Token::read(g, full) {
+                Ok(t) => Access::Token(Arc::new(t)),
+                Err(why) if why.is_empty() => Access::Denied,
+                Err(why) => Access::Invalid(why),
+            },
             _ => Access::Denied,
         }
     }

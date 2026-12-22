@@ -84,6 +84,8 @@ spec:
                   name: {{ include "grauri.secret" . }}
                   key: read-only-api-key
                   optional: true
+            - name: GRAURI_TOKENS
+              value: {{ .Values.tokens | quote }}
             {{- end }}
             {{- with .Values.backup }}
             {{- if .url }}

@@ -1,4 +1,5 @@
 //! HTTP routes, compatible with the REST interface of Qdrant.
+use crate::access::Access;
 use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{Collection, Db, Mode, Selector, Update};
@@ -138,13 +139,33 @@ fn backup(db: &Db) -> ApiResult<&Backup> {
     db.backup.get().map(|b| &**b).ok_or_else(|| bad("backups are not set up; see GRAURI_BACKUP_URL"))
 }
 
+/// Answers a request if `who` may send it.
 pub fn handle(
     db: &Db,
+    who: &Access,
     method: &str,
     path: &[&str],
     args: &[(String, String)],
     body: Value,
 ) -> ApiResult<Value> {
+    let visible = who.allow(db, method, path, &body)?;
+    if !body["shard_key"].is_null() {
+        return Err(bad("`shard_key` is not supported"));
+    }
+    let mut answer = route(db, method, path, args, body)?;
+    if let Some(names) = visible {
+        let known = |v: &Value| v.as_str().is_some_and(|n| names.contains(&n));
+        if let Some(all) = answer["collections"].as_array_mut() {
+            all.retain(|c| known(&c["name"]));
+        }
+        if let Some(all) = answer["aliases"].as_array_mut() {
+            all.retain(|a| known(&a["alias_name"]) && known(&a["collection_name"]));
+        }
+    }
+    Ok(answer)
+}
+
+fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: Value) -> ApiResult<Value> {
     let arg = |k: &str| args.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let done = |n: u64| {
         let status = if arg("wait") == Some("true") { "completed" } else { "acknowledged" };

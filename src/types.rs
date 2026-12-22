@@ -8,6 +8,8 @@ pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    Unauthorized(String),
+    Forbidden(String),
     Storage(engine::Error),
     /// Something a query refers to is missing or does not suit it. In a batch, only
     /// this query fails if the client wants that.

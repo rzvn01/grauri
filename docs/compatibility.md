@@ -18,6 +18,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Fusion | RRF with `k` and weights, DBSF with weights |
 | Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector, slice |
 | Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
+| Access | API key, read-only key, and tokens (JWT) with the same claims |
 | Text to vector | The model `qdrant/bm25`, computed by the server |
 
 ## Not supported
@@ -36,5 +37,6 @@ These requests get an error that names the feature:
 - Every quantization method is stored as int8. The data types `uint8` and `float16` are stored as `float32`.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
+- A token without `access` that has a claim Grauri does not know is refused. Qdrant gives it full access.
 - After a named vector is removed, its values stay in the files until the point is written again. Memory is free at once.
 - `version` in search results is always 0.

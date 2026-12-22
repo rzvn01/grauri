@@ -21,6 +21,7 @@ pub mod relay;
 pub mod s3;
 pub mod snapshot;
 mod text;
+pub mod token;
 pub mod types;
 
 pub use engine::{Engine, Error, Op, Options, Result};
