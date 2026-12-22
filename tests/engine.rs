@@ -1,0 +1,130 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use vecstore::{Engine, Error, Op, Options};
+
+fn put(k: &str, v: &str) -> Op {
+    Op::Put(k.into(), v.into())
+}
+
+fn open(dir: &tempfile::TempDir) -> Result<Engine, Error> {
+    Engine::open(dir.path(), Options::default())
+}
+
+fn files(dir: &tempfile::TempDir, kind: &str) -> Vec<PathBuf> {
+    let mut v: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(kind))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn survives_reopen_with_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..12 {
+        let e = open(&dir).unwrap();
+        e.write(vec![put("gone", "x"), put(&format!("k{round}"), "v")])
+            .unwrap();
+        e.flush().unwrap();
+        e.write(vec![Op::Delete("gone".into())]).unwrap();
+    }
+    let e = open(&dir).unwrap();
+    assert_eq!(e.len(), 12);
+    assert_eq!(e.get(b"gone"), None);
+    assert!(files(&dir, "seg-").len() <= 8);
+    assert!(files(&dir, "manifest-").len() <= 10);
+}
+
+#[test]
+fn concurrent_writers_all_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Arc::new(open(&dir).unwrap());
+    let hs: Vec<_> = (0..16)
+        .map(|t| {
+            let e = e.clone();
+            std::thread::spawn(move || {
+                (0..50).for_each(|i| e.write(vec![put(&format!("{t}/{i}"), "v")]).unwrap())
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    drop(e);
+    assert_eq!(open(&dir).unwrap().len(), 800);
+}
+
+#[test]
+fn second_owner_fences_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = open(&dir).unwrap();
+    old.write(vec![put("a", "1")]).unwrap();
+    let new = open(&dir).unwrap();
+    assert_eq!(new.get(b"a"), Some(b"1".to_vec()));
+    assert!(matches!(
+        old.write(vec![put("b", "lost")]),
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(old.flush(), Err(Error::Fenced)));
+    assert_eq!(old.get(b"b"), None);
+    new.write(vec![put("c", "2")]).unwrap();
+    drop((old, new));
+    let e = open(&dir).unwrap();
+    assert_eq!((e.get(b"b"), e.get(b"c")), (None, Some(b"2".to_vec())));
+}
+
+#[test]
+fn torn_log_tail_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir).unwrap();
+    e.write(vec![put("a", "1")]).unwrap();
+    e.write(vec![put("b", "2")]).unwrap();
+    drop(e);
+    let log = files(&dir, "log-").pop().unwrap();
+    let bytes = fs::read(&log).unwrap();
+    fs::write(&log, &bytes[..bytes.len() - 1]).unwrap();
+    let e = open(&dir).unwrap();
+    assert_eq!((e.get(b"a"), e.get(b"b")), (Some(b"1".to_vec()), None));
+}
+
+#[test]
+fn damage_to_acknowledged_log_data_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir).unwrap();
+    e.write(vec![put("a", "1")]).unwrap();
+    e.write(vec![put("b", "2")]).unwrap();
+    drop(e);
+    let log = files(&dir, "log-").pop().unwrap();
+    let mut bytes = fs::read(&log).unwrap();
+    bytes[25] ^= 1;
+    fs::write(&log, bytes).unwrap();
+    assert!(matches!(open(&dir), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn every_damaged_segment_byte_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir).unwrap();
+    e.write(vec![put("a", "1"), put("b", "2")]).unwrap();
+    e.flush().unwrap();
+    drop(e);
+    let seg = files(&dir, "seg-").pop().unwrap();
+    let good = fs::read(&seg).unwrap();
+    for i in 0..good.len() {
+        let mut bad = good.clone();
+        bad[i] ^= 0x10;
+        fs::write(&seg, bad).unwrap();
+        assert!(
+            matches!(open(&dir), Err(Error::Corrupt(_))),
+            "byte {i} not detected"
+        );
+        fs::write(&seg, &good[..i]).unwrap();
+        assert!(
+            matches!(open(&dir), Err(Error::Corrupt(_))),
+            "cut at {i} not detected"
+        );
+    }
+    fs::write(&seg, &good).unwrap();
+    assert_eq!(open(&dir).unwrap().len(), 2);
+}
