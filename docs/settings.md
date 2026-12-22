@@ -35,7 +35,7 @@ These settings of a collection have an effect. Other settings of Qdrant are acce
 
 | Setting | Effect |
 | --- | --- |
-| `quantization_config`, or `on_disk: true` on a vector | One byte per dimension stays in memory, originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
+| `quantization_config`, or `on_disk: true` on a vector | Short codes stay in memory (8 bits per dimension for `scalar`, down to 1 for `binary`), originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
 | `hnsw_config.m`, `hnsw_config.ef_construct` | Size and quality of the index. Defaults 16 and 100. `m: 0` turns the index off, for example during a large import; a later change builds it. With `m: 0`, `payload_m` is used as `m` |
 | `hnsw_config.full_scan_threshold` | Vector data up to this many KiB is compared completely instead of using the index. Default 65536 |
 | `params.hnsw_ef` in a search | Higher finds more of the true neighbours and takes longer. Default: `ef_construct`, but at least 200 |

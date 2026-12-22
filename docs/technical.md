@@ -59,7 +59,7 @@ Vectors, the index and payloads are in memory. Measured with one million points 
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
-A quantized collection keeps one byte per dimension in memory. Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else.
+A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else.
 
 ## Speed
 
@@ -163,3 +163,7 @@ client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
 ```
 
 BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors, one request at a time; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
+
+## Dashboard
+
+`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, and handles snapshots and backups. It asks for the API key or a token and can do what that key allows. It loads nothing from other servers.

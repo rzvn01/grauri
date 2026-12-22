@@ -189,6 +189,7 @@ impl Model {
 
 struct Models {
     dir: PathBuf,
+    names: Vec<String>,
     /// Loaded when they are first used.
     loaded: Mutex<BTreeMap<String, Arc<Model>>>,
     /// One computation at a time already uses all processors.
@@ -216,8 +217,16 @@ pub fn set_directory(dir: PathBuf) -> std::io::Result<Vec<String>> {
         }
     }
     names.sort();
-    let _ = MODELS.set(Models { dir, loaded: Mutex::default(), busy: Mutex::new(()) });
+    let _ = MODELS.set(Models { dir, names: names.clone(), loaded: Mutex::default(), busy: Mutex::new(()) });
     Ok(names)
+}
+
+/// Names and vector sizes.
+pub fn list() -> Value {
+    let Some(models) = MODELS.get() else { return json!([]) };
+    let size =
+        |n: &String| read(&models.dir.join(n).join("config.json")).map(|c| c["hidden_size"].clone()).ok();
+    models.names.iter().map(|n| json!({"name": n, "size": size(n)})).collect()
 }
 
 impl Models {

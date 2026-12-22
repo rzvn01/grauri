@@ -180,6 +180,9 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["collections"]) => {
             json!({"collections": db.names().iter().map(|n| json!({"name": n})).collect::<Vec<_>>()})
         }
+        ("GET", ["info"]) => json!({
+            "version": env!("CARGO_PKG_VERSION"), "models": crate::models::list(), "backups": db.backup.get().is_some(),
+            "leader": db.ha.as_ref().map(|ha| ha.state().leading)}),
         ("GET", ["aliases"]) => aliases(db, None),
         ("POST", ["collections", "aliases"]) => {
             db.change_aliases(&body["actions"])?;

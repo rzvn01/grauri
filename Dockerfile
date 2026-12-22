@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto proto
 COPY src src
+COPY web web
 RUN cargo build --release --locked --bin grauri
 
 FROM scratch

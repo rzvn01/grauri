@@ -50,6 +50,31 @@ fn elsewhere(tried: &'static str) -> Response {
     r
 }
 
+/// The dashboard. It uses the REST interface with the key of the person.
+fn page(path: &str) -> Response {
+    let (kind, text) = match path.rsplit('.').next() {
+        Some("js") => ("text/javascript; charset=utf-8", include_str!("../web/app.js")),
+        Some("css") => ("text/css; charset=utf-8", include_str!("../web/app.css")),
+        Some("svg") => ("image/svg+xml", include_str!("../web/mark.svg")),
+        // Addresses in the page are relative, so that it also works below a path.
+        _ if path.ends_with('/') => {
+            return (StatusCode::SEE_OTHER, [(header::LOCATION, "../dashboard")]).into_response()
+        }
+        _ => ("text/html; charset=utf-8", include_str!("../web/index.html")),
+    };
+    let rules =
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    let head = [
+        (header::CONTENT_TYPE, kind),
+        (header::CONTENT_SECURITY_POLICY, rules),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    (head, text).into_response()
+}
+
 fn decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
@@ -65,6 +90,9 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         "/" => {
             let v = json!({"title": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
             return reply(StatusCode::OK, &v);
+        }
+        "/dashboard" | "/dashboard/" | "/dashboard/app.js" | "/dashboard/app.css" | "/dashboard/mark.svg" => {
+            return page(&path);
         }
         _ => {}
     }
