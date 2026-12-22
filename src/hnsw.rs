@@ -70,7 +70,8 @@ impl Hnsw {
         }
     }
 
-    pub fn insert(&self, id: u32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
+    /// `near` compares the new node with others, `sim` any two nodes.
+    pub fn insert(&self, id: u32, near: &impl Fn(u32) -> f32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
         let level = self.nodes[id as usize].level;
         *self.nodes[id as usize].links.write() = vec![Vec::new(); level + 1];
         let (at, top) = {
@@ -83,13 +84,12 @@ impl Hnsw {
                 Some(e) => e,
             }
         };
-        let near = |other: u32| sim(id, other);
         let mut starts = vec![at];
         for layer in (level + 1..=top).rev() {
-            starts = self.closer(&starts, layer, &near);
+            starts = self.closer(&starts, layer, near);
         }
         for layer in (0..=level.min(top)).rev() {
-            let found = self.search_layer(&starts, layer, self.ef_construct, &near, &|n| n != id);
+            let found = self.search_layer(&starts, layer, self.ef_construct, near, &|n| n != id);
             if found.is_empty() {
                 continue;
             }

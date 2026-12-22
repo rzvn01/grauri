@@ -5,9 +5,9 @@ import json, urllib.error, urllib.request, uuid
 from common import *
 
 T = "g" if G else "r"  # Both interfaces can be tested at the same time.
-DOCS, SIDE, ONE, CODE, MULTI = (T + x for x in ("-docs", "-side", "-one", "-code", "-multi"))
+DOCS, SIDE, ONE, CODE, MULTI, TYPES = (T + x for x in ("-docs", "-side", "-one", "-code", "-multi", "-types"))
 for c in (A, B):
-    for n in (DOCS, SIDE, ONE, CODE, MULTI):
+    for n in (DOCS, SIDE, ONE, CODE, MULTI, TYPES):
         c.delete_collection(n)
 N = 400
 UID = [str(uuid.UUID(int=i * 7919 + 1)) for i in range(N)]
@@ -187,7 +187,35 @@ for step, f in (("filled", None), ("removed", drop("new")), ("added again", add(
     same(f"search new when {step}", lambda c: c.query_points(ONE, query=qn[:4 if step == "filled" else 3], using="new", limit=9))
     same(f"names when {step}", state)
 same("no such collection", lambda c: c.create_vector_name("nope", vector_name="x", vector_name_config=dense()))
+# Data types: rounding, what is returned, and the scores.
+for kind in ("uint8", "float16"):
+    for d in (D.COSINE, D.EUCLID, D.DOT, D.MANHATTAN):
+        what = f"{kind} {d.value}"
+        same("create " + what, lambda c: (c.delete_collection(TYPES), c.create_collection(TYPES, vectors_config={"v": m.VectorParams(size=8, distance=d, datatype=kind),
+            "m": m.VectorParams(size=4, distance=d, datatype=kind, multivector_config=m.MultiVectorConfig(comparator=m.MultiVectorComparator.MAX_SIM))}))[1])
+        number = (lambda: R.choice([R.randint(0, 255), R.uniform(0, 255), R.uniform(-40, 300)])) if kind == "uint8" else (lambda: R.gauss(0, 3))
+        row = lambda n: [number() for _ in range(n)]
+        some = [m.PointStruct(id=i, vector={"v": row(8), "m": [row(4) for _ in range(1 + i % 3)]}) for i in range(120)] + [m.PointStruct(id=500, vector={"v": [0.0] * 8, "m": [[1.0, 0, 0, 0]]})]
+        same("upsert " + what, lambda c: c.upsert(TYPES, some, wait=True))
+        same("stored " + what, lambda c: c.retrieve(TYPES, list(range(12)) + [500], with_vectors=True))
+        for k in range(4):
+            q, qs = row(8), [row(4) for _ in range(2)]
+            same(f"search {what} {k}", lambda c: c.query_points(TYPES, query=q, using="v", limit=20))
+            same(f"search multi {what} {k}", lambda c: c.query_points(TYPES, query=qs, using="m", limit=20))
+            same(f"search by id {what} {k}", lambda c: c.query_points(TYPES, query=k, using="v", limit=20))
+        same("recommend " + what, lambda c: c.query_points(TYPES, query=reco(positive=[1, 2], negative=[3]), using="v", limit=12))
+        same("best " + what, lambda c: c.query_points(TYPES, query=reco("best_score", positive=[1, 2], negative=[3]), using="v", limit=12))
+    same("setting " + kind, lambda c: c.get_collection(TYPES).config.params.vectors)
+same("turbo sizes", lambda c: (c.delete_collection(TYPES), c.create_collection(TYPES, vectors_config=m.VectorParams(size=8, distance=D.DOT)))[1])
+same("fill", lambda c: c.upsert(TYPES, [m.PointStruct(id=i, vector=[float(i % 7 - 3 + k + i * 0.03) for k in range(8)]) for i in range(50)], wait=True))
+exact = m.SearchParams(exact=True)
+for name, q in (("binary", m.BinaryQuantization(binary=m.BinaryQuantizationConfig())), ("product", m.ProductQuantization(product=m.ProductQuantizationConfig(compression="x16"))), ("scalar", m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type="int8"))), ("off", m.Disabled.DISABLED)):
+    same("change to " + name, lambda c: c.update_collection(TYPES, quantization_config=q))
+    same("search after " + name, lambda c: c.query_points(TYPES, query=[1.0, 2, 3, 4, 5, 6, 7, 8], limit=5, search_params=exact))
+same("change one vector", lambda c: c.update_collection(TYPES, vectors_config={"": m.VectorParamsDiff(hnsw_config=m.HnswConfigDiff(m=24), quantization_config=m.BinaryQuantization(binary=m.BinaryQuantizationConfig()))}))
+same("setting of one vector", lambda c: (lambda v: (v.size, v.hnsw_config.m))(c.get_collection(TYPES).config.params.vectors))
+same("change unknown vector", lambda c: c.update_collection(TYPES, vectors_config={"nope": m.VectorParamsDiff(on_disk=True)}))
 for c in (A, B):
-    for n in (DOCS, SIDE, ONE, CODE, MULTI):
+    for n in (DOCS, SIDE, ONE, CODE, MULTI, TYPES):
         c.delete_collection(n)
 finish()

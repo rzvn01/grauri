@@ -11,6 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 http-body-util = "0.1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+half = "2"
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"

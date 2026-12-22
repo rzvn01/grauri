@@ -8,8 +8,9 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 
 | Area | Details |
 | --- | --- |
-| Collections | Create, change settings, delete, aliases, exists, info |
+| Collections | Create, change settings (also of single vectors), delete, aliases, exists, info |
 | Vectors | Dense (Cosine, Dot, Euclid, Manhattan), named, sparse with IDF, multi-vectors with MaxSim; named vectors can be added and removed later |
+| Data types and quantization | `float32`, `float16`, `uint8`; scalar, product, binary and turbo |
 | Points | Upsert (also insert only, update only and with a filter), delete, retrieve, scroll, count, facets, batches |
 | Payload | Set, overwrite, delete keys, clear; indexes for keyword, integer, float, bool, datetime, uuid, geo and text |
 | Queries | Nearest, recommend (all strategies), discover, context, order by, random sample, MMR, formula, relevance feedback, `text` (BM25), prefetch at any depth; examples from another collection (`lookup_from`), IDF statistics of a part of the points (`idf`), batches in which a query can fail alone (`on_error`) |
@@ -34,7 +35,8 @@ These requests get an error that names the feature:
 - Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data, scroll through the points and upsert them.
 - Writes are always durable when the answer arrives, also without `wait=true`.
 - `consistency` in the query of a REST request, as gRPC metadata, or `read_consistency` in a gRPC message, with any value: the leader answers.
-- Every quantization method is stored as int8. The data types `uint8` and `float16` are stored as `float32`.
+- All quantization methods use the same kind of codes, with 8, 4, 2 or 1 bits per dimension: scalar 8, binary 1 or 2, turbo 1 to 8, product the size that was asked for, at most x32. With the distance Manhattan, always 8. Searches compare the best candidates again with the original vectors unless `rescore` is `false`.
+- `on_disk` for vectors keeps 8 bits per dimension in memory.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
 - A token without `access` that has a claim Grauri does not know is refused. Qdrant gives it full access.

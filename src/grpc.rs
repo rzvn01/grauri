@@ -809,17 +809,39 @@ fn hnsw(h: Option<HnswConfigDiff>) -> Json {
     })
 }
 
-fn quantization(q: Option<QuantizationConfig>) -> Result<Json, Status> {
+fn product(p: ProductQuantization) -> Json {
+    let names = ["x4", "x8", "x16", "x32", "x64"];
+    json!({"product": {"compression": names.get(p.compression as usize).unwrap_or(&"x16")}})
+}
+
+fn binary(b: BinaryQuantization) -> Json {
+    let names = ["one_bit", "two_bits", "one_and_half_bits"];
+    json!({"binary": {"encoding": b.encoding.and_then(|e| names.get(e as usize))}})
+}
+
+fn turbo(t: TurboQuantization) -> Json {
+    let names = ["bits1", "bits1_5", "bits2", "bits4", "bits8"];
+    json!({"turbo": {"bits": t.bits.and_then(|b| names.get(b as usize))}})
+}
+
+fn quantization(q: Option<QuantizationConfig>) -> Json {
     use quantization_config::Quantization::*;
-    Ok(match q.and_then(|q| q.quantization) {
-        None => Json::Null,
-        Some(Scalar(s)) => json!({"scalar": {"type": "int8", "quantile": s.quantile}}),
-        Some(Product(p)) => {
-            let names = ["x4", "x8", "x16", "x32", "x64"];
-            json!({"product": {"compression": names.get(p.compression as usize).unwrap_or(&"x16")}})
-        }
-        Some(Binary(_)) => json!({"binary": {}}),
-        Some(Turboquant(_)) => return unsupported("turbo quantization"),
+    q.and_then(|q| q.quantization).map_or(Json::Null, |q| match q {
+        Scalar(s) => json!({"scalar": {"type": "int8", "quantile": s.quantile}}),
+        Product(p) => product(p),
+        Binary(b) => binary(b),
+        Turboquant(t) => turbo(t),
+    })
+}
+
+fn new_quantization(q: Option<QuantizationConfigDiff>) -> Json {
+    use quantization_config_diff::Quantization::*;
+    q.and_then(|q| q.quantization).map_or(Json::Null, |q| match q {
+        Scalar(s) => json!({"scalar": {"type": "int8", "quantile": s.quantile}}),
+        Product(p) => product(p),
+        Binary(b) => binary(b),
+        Turboquant(t) => turbo(t),
+        Disabled(_) => json!("Disabled"),
     })
 }
 
@@ -834,7 +856,7 @@ fn vector_params(p: VectorParams) -> Result<Json, Status> {
         }
     };
     set("hnsw_config", hnsw(p.hnsw_config));
-    set("quantization_config", quantization(p.quantization_config)?);
+    set("quantization_config", quantization(p.quantization_config));
     set("on_disk", json!(p.on_disk));
     set("datatype", json!(p.datatype.and_then(|d| DATATYPES.get(d as usize))));
     set("multivector_config", p.multivector_config.map_or(Json::Null, |_| json!({"comparator": "max_sim"})));
@@ -861,7 +883,7 @@ fn create_body(c: CreateCollection) -> Result<Json, Status> {
     }
     let more = [
         ("hnsw_config", hnsw(c.hnsw_config)),
-        ("quantization_config", quantization(c.quantization_config)?),
+        ("quantization_config", quantization(c.quantization_config)),
         ("shard_number", json!(c.shard_number)),
         ("replication_factor", json!(c.replication_factor)),
         ("write_consistency_factor", json!(c.write_consistency_factor)),
@@ -1029,10 +1051,23 @@ impl collections_server::Collections for Service {
 
     async fn update(&self, r: Request<UpdateCollection>) -> Reply<CollectionOperationResponse> {
         let r = r.into_inner();
-        if r.vectors_config.is_some() || r.sparse_vectors_config.is_some() {
-            return unsupported("changing the vectors of a collection");
-        }
-        let mut body = json!({"hnsw_config": hnsw(r.hnsw_config)});
+        let one = |p: VectorParamsDiff| {
+            json!({"hnsw_config": hnsw(p.hnsw_config), "on_disk": p.on_disk,
+                "quantization_config": new_quantization(p.quantization_config)})
+        };
+        let vectors = match r.vectors_config.and_then(|v| v.config) {
+            None => Json::Null,
+            Some(vectors_config_diff::Config::Params(p)) => json!({"": one(p)}),
+            Some(vectors_config_diff::Config::ParamsMap(m)) => {
+                m.map.into_iter().map(|(k, v)| (k, one(v))).collect::<Map<_, _>>().into()
+            }
+        };
+        let sparse = r.sparse_vectors_config.map(|s| {
+            let one = |v: SparseVectorParams| json!({"modifier": v.modifier.filter(|m| *m != 0)});
+            s.map.into_iter().map(|(k, v)| (k, one(v))).collect::<Map<_, _>>()
+        });
+        let mut body = json!({"hnsw_config": hnsw(r.hnsw_config), "vectors": vectors, "sparse_vectors": sparse,
+            "quantization_config": new_quantization(r.quantization_config)});
         if !r.metadata.is_empty() {
             body["metadata"] = from_map(r.metadata);
         }

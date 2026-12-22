@@ -3,6 +3,8 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Distance {
     Cosine,
+    /// The same for vectors that cannot be normalised, such as whole numbers.
+    CosineRaw,
     Dot,
     Euclid,
     Manhattan,
@@ -31,6 +33,14 @@ impl Distance {
     pub fn sim(self, a: &[f32], b: &[f32]) -> f32 {
         match self {
             Distance::Cosine | Distance::Dot => dot(a, b),
+            Distance::CosineRaw => {
+                let lengths = (dot(a, a) * dot(b, b)).sqrt();
+                if lengths > 0.0 {
+                    dot(a, b) / lengths
+                } else {
+                    0.0
+                }
+            }
             Distance::Euclid => -l2(a, b),
             Distance::Manhattan => -a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>(),
         }
@@ -38,7 +48,7 @@ impl Distance {
 
     pub fn score(self, sim: f32) -> f32 {
         match self {
-            Distance::Cosine | Distance::Dot => sim,
+            Distance::Cosine | Distance::CosineRaw | Distance::Dot => sim,
             Distance::Euclid => (-sim).max(0.0).sqrt(),
             Distance::Manhattan => -sim,
         }
@@ -47,7 +57,7 @@ impl Distance {
     /// The similarity behind a score; the inverse of `score`.
     pub fn unscore(self, score: f32) -> f32 {
         match self {
-            Distance::Cosine | Distance::Dot => score,
+            Distance::Cosine | Distance::CosineRaw | Distance::Dot => score,
             Distance::Euclid => -score * score,
             Distance::Manhattan => -score,
         }

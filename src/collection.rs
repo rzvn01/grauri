@@ -1,5 +1,4 @@
 //! In-memory view of one collection. All durable state lives in the engine.
-use crate::codes::{self, Code};
 use crate::column::Column;
 use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Indexes, Payload};
@@ -19,6 +18,26 @@ const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
 const SEARCH_EF: usize = 200;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Type {
+    Full,
+    Half,
+    Bytes,
+}
+
+impl Params {
+    /// Brings a vector into the form in which it is stored and compared.
+    fn prepare(&self, v: &mut [f32]) {
+        self.distance.prepare(v);
+        match self.kind {
+            Type::Full => {}
+            Type::Half => v.iter_mut().for_each(|x| *x = half::f16::from_f32(*x).to_f32()),
+            // Cuts off fractions; values outside of 0 to 255 become the nearest limit.
+            Type::Bytes => v.iter_mut().for_each(|x| *x = *x as u8 as f32),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Params {
     pub size: usize,
@@ -29,8 +48,11 @@ pub struct Params {
     pub full_scan: usize,
     /// Points hold several vectors, compared by the sum of best matches.
     pub multi: bool,
-    /// Search on one byte per dimension, originals in a cache file.
-    pub quantized: bool,
+    /// Search on codes with 8, 4, 2 or 1 bits per dimension, originals in a cache
+    /// file. Zero searches the originals.
+    pub bits: u8,
+    /// How numbers are rounded and kept in memory.
+    pub kind: Type,
     pub cache: PathBuf,
 }
 
@@ -160,7 +182,7 @@ impl Inner {
                 Vector::Multi(size, v) => {
                     let p = &self.multi.get(name).ok_or_else(|| unknown(name))?.params;
                     check(p.size, *size)?;
-                    v.chunks_mut(p.size).for_each(|row| p.distance.prepare(row));
+                    v.chunks_mut(p.size).for_each(|row| p.prepare(row));
                 }
                 Vector::Sparse(..) if self.sparse.contains_key(name) => {}
                 Vector::Sparse(..) => return Err(unknown(name)),
@@ -175,7 +197,7 @@ impl Inner {
 
     fn prepare_dense(&self, name: &str, v: &mut [f32]) -> ApiResult<()> {
         self.check_size(name, v)?;
-        self.dense[name].params.distance.prepare(v);
+        self.dense[name].params.prepare(v);
         Ok(())
     }
 
@@ -206,7 +228,7 @@ impl Inner {
             },
             Change::Put(p) => {
                 if let Some(&slot) = self.ids.get(&p.id) {
-                    let cheap = !self.dense.values().any(|d| d.params.quantized);
+                    let cheap = !self.dense.values().any(|d| d.params.bits > 0);
                     if cheap && self.vectors(slot) == p.vectors {
                         return self.replace_payload(slot, p);
                     }
@@ -533,25 +555,29 @@ impl Inner {
                 self.prepare_dense(name, &mut q)?;
                 let d = &self.dense[name];
                 let metric = d.params.distance;
-                let quick = d.params.quantized && !p.exact;
+                let quick = d.params.bits > 0 && !p.exact;
                 let rescore = quick && !p.raw_codes;
                 let pool = if rescore {
-                    let more = p.oversampling.unwrap_or(2.0).clamp(1.0, 100.0);
-                    ((k as f64 * more) as usize).max(k + 20)
+                    // The coarser the codes, the more candidates are compared again.
+                    let (more, least) = match d.params.bits {
+                        8 => (2.0, 20),
+                        4 => (2.0, 20),
+                        2 => (3.0, 40),
+                        _ => (6.0, 100),
+                    };
+                    let more = p.oversampling.unwrap_or(more).clamp(1.0, 100.0);
+                    ((k as f64 * more) as usize).max(k + least)
                 } else {
                     k
                 };
                 let mut top = Top::new(pool);
                 if quick {
-                    let mut bytes = Vec::new();
-                    let (scale, norm) = codes::encode(&q, &mut bytes);
-                    let q = Code { bytes: &bytes, scale, norm };
-                    self.walk(d, pool, allowed, p, &|s| codes::sim(metric, q, d.code(s)), &mut top);
-                } else if d.params.quantized {
+                    self.walk(d, pool, allowed, p, &d.compare(&q), &mut top);
+                } else if d.params.bits > 0 {
                     let slots = self.candidates(allowed, 0).filter(|s| d.present[*s as usize]);
                     d.each(slots, |s, row| top.add(Hit(metric.sim(&q, row), s)));
                 } else {
-                    self.walk(d, pool, allowed, p, &|s| metric.sim(&q, &d.at(s)), &mut top);
+                    self.walk(d, pool, allowed, p, &d.compare(&q), &mut top);
                 }
                 let mut hits = top.finish();
                 if rescore {
@@ -656,7 +682,9 @@ impl Inner {
         for (name, d) in &mut self.dense {
             let Some(p) = new.get(name) else { continue };
             d.params.full_scan = p.full_scan;
-            if (p.m, p.ef_construct) != (d.params.m, d.params.ef_construct) {
+            if p.bits != d.params.bits {
+                *d = d.rebuilt(Params { cache: d.params.cache.clone(), ..p.clone() });
+            } else if (p.m, p.ef_construct) != (d.params.m, d.params.ef_construct) {
                 (d.params.m, d.params.ef_construct) = (p.m, p.ef_construct);
                 d.graph = crate::hnsw::Hnsw::new(p.m, p.ef_construct);
                 d.indexed = 0;
@@ -693,7 +721,8 @@ impl Inner {
                     break;
                 }
                 if d.present[i] && self.slots[i].is_some() {
-                    d.graph.insert(i as u32, &sim);
+                    let own = d.at(i as u32);
+                    d.graph.insert(i as u32, &d.compare(&own), &sim);
                 }
             };
             // The first nodes would not see each other when added in parallel.
@@ -804,9 +833,37 @@ pub fn average(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
     p.iter().zip(mean(negative)).map(|(p, n)| p + p - n).collect()
 }
 
-fn wants_less_memory(v: &Value, whole: &Value) -> bool {
-    let set = |v: &Value| v["quantization_config"].is_object();
-    set(v) || set(whole) || v["on_disk"] == json!(true)
+/// Bits per dimension for searches. All methods use the same kind of codes, in the
+/// size that was asked for.
+fn bits_of(v: &Value, whole: &Value) -> ApiResult<u8> {
+    let bad = |m: String| ApiError::BadRequest(m);
+    let own = [v, whole].into_iter().map(|v| &v["quantization_config"]).find(|q| q.is_object());
+    let turbo = |t: &Value| match t.as_str() {
+        Some("turbo4") => 4,
+        Some("turbo8" | "turbo16") => 8,
+        _ => 0,
+    };
+    let Some(q) = own else {
+        return Ok(if v["on_disk"] == json!(true) { 8 } else { turbo(&v["datatype"]) });
+    };
+    let (kind, given) = q
+        .as_object()
+        .and_then(|o| o.iter().find(|(_, v)| !v.is_null()))
+        .ok_or_else(|| bad("`quantization_config` needs `scalar`, `product`, `binary` or `turbo`".into()))?;
+    let pick = |key: &str, default: &str, all: &[(&str, u8)]| {
+        let name = given[key].as_str().unwrap_or(default);
+        let found = all.iter().find(|x| x.0 == name).map(|x| x.1);
+        found.ok_or_else(|| bad(format!("unknown `{key}` `{name}` for the quantization `{kind}`")))
+    };
+    match kind.as_str() {
+        "scalar" => pick("type", "", &[("int8", 8)]),
+        "product" => pick("compression", "", &[("x4", 8), ("x8", 4), ("x16", 2), ("x32", 1), ("x64", 1)]),
+        "binary" => pick("encoding", "one_bit", &[("one_bit", 1), ("one_and_half_bits", 2), ("two_bits", 2)]),
+        "turbo" => {
+            pick("bits", "bits4", &[("bits1", 1), ("bits1_5", 2), ("bits2", 2), ("bits4", 4), ("bits8", 8)])
+        }
+        _ => Err(bad(format!("quantization `{kind}` is not supported"))),
+    }
 }
 
 pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
@@ -819,7 +876,11 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
         |k: &str, default: u64| v["hnsw_config"][k].as_u64().or(hnsw[k].as_u64()).unwrap_or(default) as usize;
     Ok(Params {
         size: size.ok_or_else(|| bad("vector size must be between 1 and 65536".into()))? as usize,
-        distance: Distance::parse(name).ok_or_else(|| bad(format!("unknown distance `{name}`")))?,
+        distance: match Distance::parse(name) {
+            Some(Distance::Cosine) if v["datatype"] == json!("uint8") => Distance::CosineRaw,
+            Some(d) => d,
+            None => return Err(bad(format!("unknown distance `{name}`"))),
+        },
         // Zero turns the index off, or leaves it to `payload_m`. One index serves both here.
         m: match own("m", 16) {
             0 => own("payload_m", 0).min(128),
@@ -828,7 +889,20 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
         ef_construct: own("ef_construct", 100).clamp(4, 4096),
         full_scan: own("full_scan_threshold", FULL_SCAN_KB).saturating_mul(1024),
         multi,
-        quantized: !multi && wants_less_memory(v, whole),
+        bits: match bits_of(v, whole)? {
+            _ if multi => 0,
+            // These take one byte already.
+            8 if v["datatype"] == json!("uint8") && v["on_disk"] != json!(true) => 0,
+            // Sums of differences do not survive a rotation.
+            1..8 if name == "Manhattan" => 8,
+            bits => bits,
+        },
+        kind: match v["datatype"].as_str() {
+            None | Some("float32" | "turbo4" | "turbo8" | "turbo16") => Type::Full,
+            Some("float16") => Type::Half,
+            Some("uint8") => Type::Bytes,
+            Some(t) => return Err(bad(format!("unknown datatype `{t}`"))),
+        },
         cache: PathBuf::new(),
     })
 }
@@ -837,14 +911,23 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
 pub fn ignored_settings(config: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut check = |at: &str, v: &Value| {
-        if v["quantization_config"].is_object() && !v["quantization_config"]["scalar"].is_object() {
-            out.push(format!("{at}quantization_config: scalar int8 is used instead"));
+        let q = &v["quantization_config"];
+        if q["product"].is_object() {
+            out.push(format!(
+                "{at}quantization_config: codes of the size that product quantization would have"
+            ));
+        }
+        if q["product"]["compression"] == json!("x64") {
+            out.push(format!("{at}quantization_config: x32 is the strongest compression"));
+        }
+        if q["binary"]["encoding"] == json!("one_and_half_bits") || q["turbo"]["bits"] == json!("bits1_5") {
+            out.push(format!("{at}quantization_config: 2 bits are used instead of 1.5"));
         }
         if v["on_disk"] == json!(true) {
-            out.push(format!("{at}on_disk: originals are on disk, one byte per dimension stays in memory"));
+            out.push(format!("{at}on_disk: originals are on disk, short codes stay in memory"));
         }
-        if !v["datatype"].is_null() && v["datatype"] != json!("float32") {
-            out.push(format!("{at}datatype has no effect: originals are stored as float32"));
+        if v["datatype"].as_str().is_some_and(|t| t.starts_with("turbo")) {
+            out.push(format!("{at}datatype: originals are kept as float32, searches use codes of that size"));
         }
     };
     check("", config);

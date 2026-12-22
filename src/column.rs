@@ -1,8 +1,8 @@
-//! Vectors of one name, stored by slot. Quantized columns keep one byte per
-//! dimension in memory and move the originals to a cache file. That file is
+//! Vectors of one name, stored by slot. Quantized columns keep short codes in
+//! memory and move the originals to a cache file. That file is
 //! rebuilt at every start, so it needs no syncing and no recovery.
-use crate::codes::{self, Code};
-use crate::collection::Params;
+use crate::codes::{Code, Coder, Query};
+use crate::collection::{Params, Type};
 use crate::hnsw::Hnsw;
 use std::borrow::Cow;
 use std::fs::File;
@@ -13,6 +13,8 @@ const CHUNK: usize = 1024;
 
 enum Rows {
     Memory(Vec<f32>),
+    Half(Vec<half::f16>),
+    Bytes(Vec<u8>),
     Cached,
     /// No slot of the chunk has a vector.
     Absent,
@@ -21,8 +23,10 @@ enum Rows {
 pub struct Column {
     pub params: Params,
     rows: Vec<Rows>,
-    bytes: Vec<Vec<i8>>,
-    scales: Vec<(f32, f32)>,
+    /// None if the originals are searched.
+    coder: Option<Coder>,
+    bytes: Vec<Vec<u8>>,
+    scales: Vec<(f32, f32, f32)>,
     pub present: Vec<bool>,
     pub graph: Hnsw,
     pub indexed: usize,
@@ -47,6 +51,9 @@ impl Column {
     pub fn new(params: Params) -> Column {
         let graph = Hnsw::new(params.m, params.ef_construct);
         Column {
+            coder: (params.bits > 0).then(|| {
+                Coder::new(params.size, params.bits, if params.kind == Type::Bytes { 127.5 } else { 0.0 })
+            }),
             params,
             rows: Vec::new(),
             bytes: Vec::new(),
@@ -63,9 +70,13 @@ impl Column {
         let size = self.params.size;
         if self.present.len().is_multiple_of(CHUNK) {
             self.move_to_cache();
-            self.rows.push(Rows::Memory(Vec::with_capacity(CHUNK * size)));
-            if self.params.quantized {
-                self.bytes.push(Vec::with_capacity(CHUNK * size));
+            self.rows.push(match self.params.kind {
+                Type::Half if self.coder.is_none() => Rows::Half(Vec::with_capacity(CHUNK * size)),
+                Type::Bytes if self.coder.is_none() => Rows::Bytes(Vec::with_capacity(CHUNK * size)),
+                _ => Rows::Memory(Vec::with_capacity(CHUNK * size)),
+            });
+            if let Some(c) = &self.coder {
+                self.bytes.push(Vec::with_capacity(CHUNK * c.width()));
             }
         }
         let zeros;
@@ -76,11 +87,14 @@ impl Column {
                 &zeros
             }
         };
-        if let Some(Rows::Memory(last)) = self.rows.last_mut() {
-            last.extend_from_slice(row);
+        match self.rows.last_mut() {
+            Some(Rows::Memory(last)) => last.extend_from_slice(row),
+            Some(Rows::Half(last)) => last.extend(row.iter().map(|x| half::f16::from_f32(*x))),
+            Some(Rows::Bytes(last)) => last.extend(row.iter().map(|x| *x as u8)),
+            _ => {}
         }
-        if let Some(last) = self.bytes.last_mut() {
-            self.scales.push(codes::encode(row, last));
+        if let (Some(c), Some(last)) = (&self.coder, self.bytes.last_mut()) {
+            self.scales.push(c.encode(row, last));
         }
         self.present.push(v.is_some());
     }
@@ -90,9 +104,9 @@ impl Column {
         let mut c = Column::new(params);
         for _ in 0..slots / CHUNK {
             c.rows.push(Rows::Absent);
-            if c.params.quantized {
+            if c.coder.is_some() {
                 c.bytes.push(Vec::new());
-                c.scales.resize(c.scales.len() + CHUNK, (0.0, 0.0));
+                c.scales.resize(c.scales.len() + CHUNK, (0.0, 0.0, 0.0));
             }
         }
         c.present.resize(slots / CHUNK * CHUNK, false);
@@ -100,9 +114,19 @@ impl Column {
         c
     }
 
+    /// The same vectors under other settings.
+    pub fn rebuilt(&self, params: Params) -> Column {
+        let mut c = Column::new(params);
+        for slot in 0..self.present.len() {
+            let row = self.present[slot].then(|| self.at(slot as u32));
+            c.push(row.as_deref());
+        }
+        c
+    }
+
     /// Writes the newest full chunk to the cache file.
     fn move_to_cache(&mut self) {
-        if !self.params.quantized || self.cache_failed {
+        if self.coder.is_none() || self.cache_failed {
             return;
         }
         let at = self.rows.len().wrapping_sub(1);
@@ -139,6 +163,12 @@ impl Column {
         let (slot, size) = (slot as usize, self.params.size);
         match &self.rows[slot / CHUNK] {
             Rows::Memory(rows) => Cow::Borrowed(&rows[slot % CHUNK * size..][..size]),
+            Rows::Half(rows) => {
+                Cow::Owned(rows[slot % CHUNK * size..][..size].iter().map(|x| x.to_f32()).collect())
+            }
+            Rows::Bytes(rows) => {
+                Cow::Owned(rows[slot % CHUNK * size..][..size].iter().map(|x| *x as f32).collect())
+            }
             Rows::Cached => Cow::Owned(self.read(slot, 1)),
             Rows::Absent => Cow::Owned(vec![0.0; size]),
         }
@@ -183,18 +213,50 @@ impl Column {
         }
     }
 
-    pub fn code(&self, slot: u32) -> Code<'_> {
-        let (slot, size) = (slot as usize, self.params.size);
-        let (scale, norm) = self.scales[slot];
-        Code { bytes: &self.bytes[slot / CHUNK][slot % CHUNK * size..][..size], scale, norm }
+    fn code(&self, slot: u32) -> Code<'_> {
+        let (slot, width) = (slot as usize, self.coder.as_ref().map_or(0, Coder::width));
+        let (scale, norm, sum) = self.scales[slot];
+        Code { bytes: &self.bytes[slot / CHUNK][slot % CHUNK * width..][..width], scale, norm, sum }
+    }
+
+    /// Similarity of a vector with an original in memory, without a copy where
+    /// possible.
+    fn plain(&self, q: &[f32], slot: u32) -> f32 {
+        thread_local! {
+            static ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (at, size, metric) = (slot as usize, self.params.size, self.params.distance);
+        let range = at % CHUNK * size..(at % CHUNK + 1) * size;
+        match &self.rows[at / CHUNK] {
+            Rows::Memory(rows) => metric.sim(q, &rows[range]),
+            Rows::Half(rows) => ROW.with_borrow_mut(|row| {
+                row.resize(size, 0.0);
+                half::slice::HalfFloatSliceExt::convert_to_f32_slice(&rows[range], row);
+                metric.sim(q, row)
+            }),
+            Rows::Bytes(rows) => ROW.with_borrow_mut(|row| {
+                row.clear();
+                row.extend(rows[range].iter().map(|x| *x as f32));
+                metric.sim(q, row)
+            }),
+            _ => metric.sim(q, &self.at(slot)),
+        }
+    }
+
+    /// Compares a vector with stored ones: with their codes if there are any.
+    pub fn compare<'a>(&'a self, q: &'a [f32]) -> impl Fn(u32) -> f32 + 'a {
+        let code: Option<(&Coder, Query)> = self.coder.as_ref().map(|c| (c, c.query(q)));
+        move |s| match &code {
+            Some((c, q)) => c.near(self.params.distance, q, self.code(s)),
+            None => self.plain(q, s),
+        }
     }
 
     /// Similarity of two stored vectors as the index sees it.
     pub fn sim(&self, a: u32, b: u32) -> f32 {
-        let metric = self.params.distance;
-        if self.params.quantized {
-            return codes::sim(metric, self.code(a), self.code(b));
+        match &self.coder {
+            Some(c) => c.sim(self.params.distance, self.code(a), self.code(b)),
+            None => self.plain(&self.at(a), b),
         }
-        metric.sim(&self.at(a), &self.at(b))
     }
 }

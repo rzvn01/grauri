@@ -131,7 +131,8 @@ fn info(c: &Collection) -> Value {
                 "ef_construct": or(&g["hnsw_config"]["ef_construct"], json!(100)), "full_scan_threshold": or(&g["hnsw_config"]["full_scan_threshold"], json!(FULL_SCAN_KB))},
             "optimizer_config": {"deleted_threshold": 0.5, "vacuum_min_vector_number": 5000,
                 "default_segment_number": 1, "flush_interval_sec": 0},
-            "wal_config": {"wal_capacity_mb": 64, "wal_segments_ahead": 0}},
+            "wal_config": {"wal_capacity_mb": 64, "wal_segments_ahead": 0},
+            "quantization_config": g["quantization_config"]},
         "payload_schema": schema})
 }
 
@@ -186,10 +187,11 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             json!(true)
         }
         ("PATCH", ["collections", c]) => {
-            if ["vectors", "sparse_vectors"].iter().any(|k| !body[*k].is_null()) {
-                return Err(bad("changing the vectors of a collection is not supported"));
+            let sparse = body["sparse_vectors"].as_object().into_iter().flatten();
+            if sparse.into_iter().any(|(_, v)| !v["modifier"].is_null()) {
+                return Err(bad("changing the `modifier` of a sparse vector is not supported"));
             }
-            let keep = ["hnsw_config", "quantization_config", "metadata"];
+            let keep = ["hnsw_config", "quantization_config", "metadata", "vectors"];
             let new = keep.iter().map(|k| (k.to_string(), body[*k].clone())).collect();
             db.change_settings(c, &Value::Object(new))?;
             json!(true)

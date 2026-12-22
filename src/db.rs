@@ -267,6 +267,17 @@ impl Collection {
     }
 }
 
+/// Index settings are merged, others replaced.
+fn change_setting(config: &mut Value, key: &str, new: &Value) {
+    match (key, config[key].as_object_mut(), new) {
+        ("hnsw_config" | "metadata", Some(have), Value::Object(new)) => {
+            have.extend(new.clone().into_iter().filter(|(_, v)| !v.is_null()))
+        }
+        ("quantization_config", _, Value::String(s)) if s == "Disabled" => config[key] = Value::Null,
+        _ => config[key] = new.clone(),
+    }
+}
+
 fn versions_of(meta: &Value) -> BTreeMap<String, u64> {
     let all = meta["versions"].as_object().into_iter().flatten();
     all.filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect()
@@ -761,19 +772,30 @@ impl Db {
         Ok(())
     }
 
-    /// Stores new settings. The index is built again if they concern it.
+    /// Stores new settings. Searches wait while vectors get other codes. The index is built again if they concern it.
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let old = c.config.read().clone();
         let mut config = old.clone();
-        for (k, v) in new.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
-            match (config[k].as_object_mut(), v) {
-                (Some(have), Value::Object(v)) => {
-                    have.extend(v.clone().into_iter().filter(|(_, v)| !v.is_null()))
+        for (k, v) in new.as_object().into_iter().flatten().filter(|(k, v)| !v.is_null() && *k != "vectors") {
+            change_setting(&mut config, k, v);
+        }
+        let single = config["vectors"].get("size").is_some_and(|s| !s.is_object());
+        for (vector, new) in new["vectors"].as_object().into_iter().flatten() {
+            let one = if single && vector.is_empty() {
+                Some(&mut config["vectors"])
+            } else {
+                config["vectors"].get_mut(vector).filter(|_| !single)
+            };
+            let one = one.ok_or_else(|| {
+                bad(format!("Wrong input: Vector params for {vector} are not specified in config"))
+            })?;
+            for k in ["hnsw_config", "quantization_config", "on_disk"] {
+                if !new[k].is_null() {
+                    change_setting(one, k, &new[k]);
                 }
-                _ => config[k] = v.clone(),
             }
         }
         let (dense, _) = parse_config(&config)?;
