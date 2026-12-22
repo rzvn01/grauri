@@ -5,7 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
 use grauri::access::{only_reads, Access, Keys, Secure, Tls};
 use grauri::ha::{Ha, Settings};
-use grauri::relay::{mark, Relay, RETRY};
+use grauri::relay::{Relay, RETRY};
 use grauri::types::ApiError;
 use grauri::{api, db::Db, grpc, snapshot, Error};
 use serde_json::{json, Value};
@@ -81,7 +81,6 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
-    let writes = !only_reads(&method, &path);
     if path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload")) {
         return snapshot_file(app, req, &path, start).await;
     }
@@ -111,11 +110,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (code, msg) = match result.await {
         Ok(Ok(v)) => {
             let time = start.elapsed().as_secs_f64();
-            let mut answer = reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
-            if let Some(at) = app.db.position().filter(|_| writes && app.db.ha.is_some()) {
-                mark(answer.headers_mut(), &at);
-            }
-            return answer;
+            return reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
         }
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),

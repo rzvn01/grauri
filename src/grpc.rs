@@ -5,7 +5,7 @@ use crate::access::{only_reads_grpc, Access, Keys};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
-use crate::relay::{mark, Relay};
+use crate::relay::Relay;
 use crate::types::ApiError;
 use serde_json::{json, Map, Value as Json};
 use std::collections::HashMap;
@@ -1330,7 +1330,6 @@ impl qdrant_server::Qdrant for Service {
 /// All services as one router. Keys are checked before a request is read.
 pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
     let relay = db.ha.clone().map(|ha| Relay::new(ha, keys.clone(), true));
-    let source = db.clone();
     let s = Service { db };
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
@@ -1345,17 +1344,12 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             Access::ReadOnly => Some(Status::permission_denied("this API key can only read")),
             Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
         };
-        let source = source.clone();
         async move {
-            let writes = !only_reads_grpc(r.uri().path());
-            let mut answer = match refused {
+            let answer = match refused {
                 Some(status) => return status.into_http(),
                 None => next.run(r).await,
             };
             // Errors come as a header; a stream that starts well has none.
-            if let Some(at) = source.position().filter(|_| writes && source.ha.is_some()) {
-                mark(answer.headers_mut(), &at);
-            }
             count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));
             answer
         }

@@ -45,7 +45,7 @@ pub struct Relay {
 enum Sent {
     Answer(Response),
     /// The leader was not reached.
-    NotSent,
+    Unreached,
     /// The connection broke or another instance leads now.
     Unknown,
 }
@@ -118,11 +118,16 @@ impl Relay {
             let state = self.ha.state();
             let elsewhere = !state.leading;
             let sent = if state.leading {
-                let answer = next.clone().run(build()).await;
+                // The term is taken first: the instance may stop leading meanwhile.
+                let term = self.ha.term();
+                let mut answer = next.clone().run(build()).await;
                 // An answer that needed no write is only right while leading.
-                let ha = self.ha.clone();
-                match tokio::task::spawn_blocking(move || ha.confirm()).await {
-                    Ok(true) => Sent::Answer(answer),
+                let confirm = move || term.and_then(|t| t.confirm());
+                match tokio::task::spawn_blocking(confirm).await {
+                    Ok(Some(at)) => {
+                        mark(answer.headers_mut(), &at);
+                        Sent::Answer(answer)
+                    }
                     _ if forwarded => return self.refuse("this instance does not lead", Some("maybe")),
                     _ => Sent::Unknown,
                 }
@@ -131,7 +136,7 @@ impl Relay {
             } else if let Some(leader) = &state.leader {
                 self.forward(leader, build()).await
             } else {
-                Sent::NotSent
+                Sent::Unreached
             };
             match sent {
                 Sent::Answer(mut a) => match text(a.headers(), RETRY).as_deref() {
@@ -152,7 +157,7 @@ impl Relay {
                     Some(_) => {}
                 },
                 Sent::Unknown if !repeatable => break,
-                Sent::NotSent | Sent::Unknown => {}
+                Sent::Unreached | Sent::Unknown => {}
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
@@ -164,7 +169,7 @@ impl Relay {
         let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };
         self.expected.lock().unwrap().clone_from(&leader.fingerprint);
         let rest = r.uri().path_and_query().map_or("/", |p| p.as_str());
-        let Ok(uri) = format!("{scheme}://{address}{rest}").parse::<Uri>() else { return Sent::NotSent };
+        let Ok(uri) = format!("{scheme}://{address}{rest}").parse::<Uri>() else { return Sent::Unreached };
         *r.uri_mut() = uri;
         for h in ["host", "connection", "transfer-encoding", "content-length"] {
             r.headers_mut().remove(h);
@@ -172,14 +177,14 @@ impl Relay {
         *r.version_mut() = if self.grpc { axum::http::Version::HTTP_2 } else { axum::http::Version::HTTP_11 };
         r.headers_mut().insert(FORWARDED, HeaderValue::from_static("1"));
         let (head, body) = r.into_parts();
-        let Ok(body) = to_bytes(body, usize::MAX).await else { return Sent::NotSent };
+        let Ok(body) = to_bytes(body, usize::MAX).await else { return Sent::Unreached };
         let answer = self.client.request(Request::from_parts(head, Full::new(body)));
         tokio::pin!(answer);
         loop {
             tokio::select! {
                 a = &mut answer => return match a {
                     Ok(a) => Sent::Answer(a.map(Body::new)),
-                    Err(e) if e.is_connect() => Sent::NotSent,
+                    Err(e) if e.is_connect() => Sent::Unreached,
                     Err(_) => Sent::Unknown,
                 },
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
@@ -195,7 +200,7 @@ impl Relay {
 }
 
 /// Adds the position to answers of the leader.
-pub fn mark(headers: &mut HeaderMap, at: &Position) {
+fn mark(headers: &mut HeaderMap, at: &Position) {
     if let Ok(v) = HeaderValue::from_str(&format!("{}:{}", at.0, at.1)) {
         headers.insert(AT, v);
     }

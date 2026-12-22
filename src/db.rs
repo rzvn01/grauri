@@ -4,7 +4,7 @@ use crate::engine::{read_manifest, Engine, Error, Op, Options};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
-use crate::ha::{Ha, Position};
+use crate::ha::Ha;
 use crate::index::Field;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
@@ -409,11 +409,6 @@ impl Db {
     fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         Ok(engine.write(ops)?)
-    }
-
-    /// Log position after the newest write, if this instance leads.
-    pub fn position(&self) -> Option<Position> {
-        self.engine.read().as_ref().map(|e| e.status().at())
     }
 
     /// Applies changes that the leader has written.

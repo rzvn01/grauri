@@ -3,7 +3,7 @@
 //! One thread per process decides the role. A standby follows the leader's log
 //! and takes over when the leader stays silent or says that it stops.
 use crate::db::Db;
-use crate::engine::{owned_by, Engine, Error};
+use crate::engine::{owned_by, Engine, Error, Status};
 use crate::follow::{Beat, Follower, Takeover};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -48,10 +48,26 @@ pub struct Ha {
     settings: Settings,
     state: Mutex<State>,
     stop: AtomicBool,
-    /// Directory and token while leading.
-    owner: Mutex<Option<(PathBuf, String)>>,
+    /// The own term as leader, the last one if it is over.
+    term: Mutex<Option<Arc<Term>>>,
     /// SHA-256 of the own certificate, empty without TLS.
     pub fingerprint: Mutex<String>,
+}
+
+/// One period of leading.
+pub struct Term {
+    dir: PathBuf,
+    token: String,
+    status: Arc<Status>,
+}
+
+impl Term {
+    /// Asks the shared directory whether nobody else leads. Gives the position
+    /// of the newest write, also when this instance has just stopped leading.
+    pub fn confirm(&self) -> Option<Position> {
+        let at = self.status.at();
+        owned_by(&self.dir, &self.token).then_some(at)
+    }
 }
 
 enum Next {
@@ -65,7 +81,7 @@ impl Ha {
             settings,
             state: Mutex::default(),
             stop: AtomicBool::new(false),
-            owner: Mutex::default(),
+            term: Mutex::default(),
             fingerprint: Mutex::default(),
         }
     }
@@ -154,10 +170,8 @@ impl Ha {
         db.load_as_leader(false)
     }
 
-    /// Asks the shared directory whether this instance still leads.
-    pub fn confirm(&self) -> bool {
-        let owner = self.owner.lock().clone();
-        owner.is_some_and(|(dir, token)| owned_by(&dir, &token))
+    pub fn term(&self) -> Option<Arc<Term>> {
+        self.term.lock().clone()
     }
 
     fn load(&self, db: &Arc<Db>) -> Result<Follower, Option<Error>> {
@@ -240,7 +254,9 @@ impl Ha {
             db.stop_leading();
             return None;
         }
-        *self.owner.lock() = Some((db.dir().to_path_buf(), engine.token().to_string()));
+        let term =
+            Term { dir: db.dir().to_path_buf(), token: engine.token().to_string(), status: status.clone() };
+        *self.term.lock() = Some(Arc::new(term));
         {
             let mut s = self.state.lock();
             s.leading = true;
