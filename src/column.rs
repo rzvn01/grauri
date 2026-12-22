@@ -1,0 +1,163 @@
+//! Vectors of one name, stored by slot. Quantized columns keep one byte per
+//! dimension in memory and move the originals to a cache file. That file is
+//! rebuilt at every start, so it needs no syncing and no recovery.
+use crate::codes::{self, Code};
+use crate::collection::Params;
+use crate::hnsw::Hnsw;
+use std::borrow::Cow;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+
+const CHUNK: usize = 1024;
+
+enum Rows {
+    Memory(Vec<f32>),
+    Cached,
+}
+
+pub struct Column {
+    pub params: Params,
+    rows: Vec<Rows>,
+    bytes: Vec<Vec<i8>>,
+    scales: Vec<(f32, f32)>,
+    pub present: Vec<bool>,
+    pub graph: Hnsw,
+    pub indexed: usize,
+    cache: Option<(File, PathBuf)>,
+    /// The cache could not be written; originals stay in memory from then on.
+    cache_failed: bool,
+}
+
+impl Drop for Column {
+    fn drop(&mut self) {
+        if let Some((_, path)) = &self.cache {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn floats(raw: &[u8]) -> Vec<f32> {
+    raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+impl Column {
+    pub fn new(params: Params) -> Column {
+        let graph = Hnsw::new(params.m, params.ef_construct);
+        Column {
+            params,
+            rows: Vec::new(),
+            bytes: Vec::new(),
+            scales: Vec::new(),
+            present: Vec::new(),
+            graph,
+            indexed: 0,
+            cache: None,
+            cache_failed: false,
+        }
+    }
+
+    pub fn push(&mut self, v: Option<&[f32]>) {
+        let size = self.params.size;
+        if self.present.len().is_multiple_of(CHUNK) {
+            self.move_to_cache();
+            self.rows.push(Rows::Memory(Vec::with_capacity(CHUNK * size)));
+            if self.params.quantized {
+                self.bytes.push(Vec::with_capacity(CHUNK * size));
+            }
+        }
+        let zeros;
+        let row = match v {
+            Some(v) => v,
+            None => {
+                zeros = vec![0.0; size];
+                &zeros
+            }
+        };
+        if let Some(Rows::Memory(last)) = self.rows.last_mut() {
+            last.extend_from_slice(row);
+        }
+        if let Some(last) = self.bytes.last_mut() {
+            self.scales.push(codes::encode(row, last));
+        }
+        self.present.push(v.is_some());
+    }
+
+    /// Writes the newest full chunk to the cache file.
+    fn move_to_cache(&mut self) {
+        if !self.params.quantized || self.cache_failed {
+            return;
+        }
+        let at = self.rows.len().wrapping_sub(1);
+        let Some(Rows::Memory(rows)) = self.rows.last() else { return };
+        let write = |cache: &mut Option<(File, PathBuf)>| -> std::io::Result<()> {
+            if cache.is_none() {
+                std::fs::create_dir_all(&self.params.cache)?;
+                let path = self.params.cache.join(uuid::Uuid::new_v4().to_string());
+                let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+                *cache = Some((file, path));
+            }
+            let raw: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let (file, _) = cache.as_ref().expect("cache was just opened");
+            file.write_all_at(&raw, (at * CHUNK * self.params.size * 4) as u64)
+        };
+        match write(&mut self.cache) {
+            Ok(()) => self.rows[at] = Rows::Cached,
+            Err(e) => {
+                eprintln!("vector cache: {e}; keeping original vectors in memory");
+                self.cache_failed = true;
+            }
+        }
+    }
+
+    fn read(&self, slot: usize, rows: usize) -> Vec<f32> {
+        let width = self.params.size * 4;
+        let mut raw = vec![0; rows * width];
+        let (file, _) = self.cache.as_ref().expect("cached rows have a file");
+        file.read_exact_at(&mut raw, (slot * width) as u64).expect("vector cache is readable");
+        floats(&raw)
+    }
+
+    pub fn at(&self, slot: u32) -> Cow<'_, [f32]> {
+        let (slot, size) = (slot as usize, self.params.size);
+        match &self.rows[slot / CHUNK] {
+            Rows::Memory(rows) => Cow::Borrowed(&rows[slot % CHUNK * size..][..size]),
+            Rows::Cached => Cow::Owned(self.read(slot, 1)),
+        }
+    }
+
+    /// Calls `f` with the original vectors. `slots` must be ascending, so that
+    /// neighbouring rows are read together.
+    pub fn each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &[f32])) {
+        let mut slots = slots.peekable();
+        let size = self.params.size;
+        while let Some(first) = slots.next() {
+            let chunk = first as usize / CHUNK;
+            let mut group = vec![first];
+            while let Some(s) = slots.next_if(|s| *s as usize / CHUNK == chunk) {
+                group.push(s);
+            }
+            if matches!(self.rows[chunk], Rows::Memory(_)) || group.len() < 32 {
+                group.iter().for_each(|s| f(*s, &self.at(*s)));
+            } else {
+                let rows = self.read(chunk * CHUNK, CHUNK);
+                group.iter().for_each(|s| f(*s, &rows[*s as usize % CHUNK * size..][..size]));
+            }
+        }
+    }
+
+    pub fn code(&self, slot: u32) -> Code<'_> {
+        let (slot, size) = (slot as usize, self.params.size);
+        let (scale, norm) = self.scales[slot];
+        Code { bytes: &self.bytes[slot / CHUNK][slot % CHUNK * size..][..size], scale, norm }
+    }
+
+    /// Similarity of two stored vectors as the index sees it.
+    pub fn sim(&self, a: u32, b: u32) -> f32 {
+        let metric = self.params.distance;
+        if self.params.quantized {
+            return codes::sim(metric, self.code(a), self.code(b));
+        }
+        metric.sim(&self.at(a), &self.at(b))
+    }
+}

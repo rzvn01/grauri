@@ -1,5 +1,6 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
+use crate::index::{FieldIndex, Found};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -26,7 +27,7 @@ enum Cond {
 }
 
 #[derive(Debug)]
-enum Test {
+pub enum Test {
     Any(Vec<Value>),
     Except(Vec<Value>),
     Text { text: String, any: bool, phrase: bool },
@@ -116,7 +117,30 @@ impl Filter {
     }
 }
 
+impl Filter {
+    /// Slots that may match, from the payload indexes.
+    pub fn find<'a>(&self, indexes: &'a HashMap<String, FieldIndex>, limit: usize) -> Found<'a> {
+        let any = |list: &[Cond]| {
+            list.iter()
+                .map(|c| c.find(indexes, limit))
+                .reduce(|a, b| a.either(b, limit))
+                .unwrap_or(Found::Unknown)
+        };
+        let must = self.must.iter().map(|c| c.find(indexes, limit)).fold(Found::Unknown, Found::both);
+        let some = self.min_should.as_ref().filter(|m| m.1 > 0).map_or(Found::Unknown, |m| any(&m.0));
+        must.both(any(&self.should)).both(some)
+    }
+}
+
 impl Cond {
+    fn find<'a>(&self, indexes: &'a HashMap<String, FieldIndex>, limit: usize) -> Found<'a> {
+        match self {
+            Cond::Field(key, test) => indexes.get(key).map_or(Found::Unknown, |i| i.find(test, limit)),
+            Cond::Sub(f) => f.find(indexes, limit),
+            _ => Found::Unknown,
+        }
+    }
+
     fn parse(v: &Value) -> ApiResult<Cond> {
         let obj = v.as_object().ok_or_else(|| bad("condition must be an object"))?;
         let key_of = |v: &Value| {
@@ -324,7 +348,7 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * 6_371_008.8 * a.sqrt().min(1.0).asin()
 }
 
-fn tokens(s: &str) -> Vec<String> {
+pub fn tokens(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
 }
 

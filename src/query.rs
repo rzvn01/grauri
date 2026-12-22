@@ -207,6 +207,8 @@ fn search_params(v: &Value) -> ApiResult<SearchParams> {
             0 => None,
             n => Some(n.min(10_000)),
         },
+        raw_codes: p["quantization"]["rescore"] == json!(false),
+        oversampling: p["quantization"]["oversampling"].as_f64(),
     })
 }
 

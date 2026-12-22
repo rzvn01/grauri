@@ -1,12 +1,18 @@
 //! In-memory view of one collection. All durable state lives in the engine.
+use crate::codes::{self, Code};
+use crate::column::Column;
 use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Payload};
-use crate::hnsw::{Hit, Hnsw};
+use crate::hnsw::Hit;
+use crate::index::{FieldIndex, Found};
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::path::PathBuf;
 
-const CHUNK: usize = 1024;
+/// Up to this many candidates are checked and compared one by one.
+const FEW: usize = 20_000;
 /// Vectors waiting for the index are compared one by one, so a few are fine.
 const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
@@ -22,38 +28,9 @@ pub struct Params {
     pub full_scan: usize,
     /// Points hold several vectors, compared by the sum of best matches.
     pub multi: bool,
-}
-
-struct Dense {
-    params: Params,
-    chunks: Vec<Vec<f32>>,
-    present: Vec<bool>,
-    graph: Hnsw,
-    indexed: usize,
-}
-
-impl Dense {
-    fn new(params: Params) -> Dense {
-        let graph = Hnsw::new(params.m, params.ef_construct);
-        Dense { params, chunks: Vec::new(), present: Vec::new(), graph, indexed: 0 }
-    }
-
-    fn push(&mut self, v: Option<&[f32]>) {
-        if self.present.len().is_multiple_of(CHUNK) {
-            self.chunks.push(Vec::with_capacity(CHUNK * self.params.size));
-        }
-        let last = self.chunks.last_mut().unwrap();
-        match v {
-            Some(v) => last.extend_from_slice(v),
-            None => last.resize(last.len() + self.params.size, 0.0),
-        }
-        self.present.push(v.is_some());
-    }
-
-    fn at(&self, slot: u32) -> &[f32] {
-        let (c, i) = (slot as usize / CHUNK, slot as usize % CHUNK);
-        &self.chunks[c][i * self.params.size..][..self.params.size]
-    }
+    /// Search on one byte per dimension, originals in a cache file.
+    pub quantized: bool,
+    pub cache: PathBuf,
 }
 
 #[derive(Default)]
@@ -79,14 +56,17 @@ struct Slot {
 pub struct Inner {
     ids: BTreeMap<PointId, u32>,
     slots: Vec<Option<Slot>>,
-    dense: BTreeMap<String, Dense>,
+    dense: BTreeMap<String, Column>,
     sparse: BTreeMap<String, Sparse>,
     multi: BTreeMap<String, Multi>,
-    pub schema: HashMap<String, String>,
+    schema: HashMap<String, String>,
+    indexes: HashMap<String, FieldIndex>,
 }
 
 pub enum Change {
     Put(Point),
+    /// The vectors are the ones already stored.
+    Payload(Point),
     Delete(PointId),
 }
 
@@ -94,10 +74,18 @@ pub enum Change {
 pub struct SearchParams {
     pub exact: bool,
     pub ef: Option<usize>,
+    /// Skip re-scoring with the original vectors.
+    pub raw_codes: bool,
+    pub oversampling: Option<f64>,
 }
 
 /// Points a search may return.
-pub struct Allowed(Option<(Vec<bool>, usize)>);
+pub enum Allowed<'a> {
+    /// Exactly these slots, ascending.
+    Few(Vec<u32>),
+    /// Slots are checked when a search reaches them.
+    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>),
+}
 
 impl Inner {
     pub fn new(dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> Inner {
@@ -107,7 +95,7 @@ impl Inner {
             dense: dense
                 .iter()
                 .filter(|(_, p)| !p.multi)
-                .map(|(n, p)| (n.clone(), Dense::new(p.clone())))
+                .map(|(n, p)| (n.clone(), Column::new(p.clone())))
                 .collect(),
             multi: dense
                 .iter()
@@ -119,6 +107,7 @@ impl Inner {
                 .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
                 .collect(),
             schema: HashMap::new(),
+            indexes: HashMap::new(),
         }
     }
 
@@ -180,17 +169,44 @@ impl Inner {
                     self.kill(slot);
                 }
             }
+            Change::Payload(p) => {
+                if let Some(&slot) = self.ids.get(&p.id) {
+                    self.replace_payload(slot, p);
+                }
+            }
             Change::Put(p) => {
                 if let Some(&slot) = self.ids.get(&p.id) {
-                    if self.vectors(slot) == p.vectors {
-                        self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
-                        return;
+                    let cheap = !self.dense.values().any(|d| d.params.quantized);
+                    if cheap && self.vectors(slot) == p.vectors {
+                        return self.replace_payload(slot, p);
                     }
                     self.kill(slot);
                 }
                 self.append(p);
             }
         }
+    }
+
+    fn replace_payload(&mut self, slot: u32, p: Point) {
+        self.indexes.iter_mut().for_each(|(path, i)| i.add(slot, &p.payload, path));
+        self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
+    }
+
+    pub fn schema(&self) -> &HashMap<String, String> {
+        &self.schema
+    }
+
+    pub fn set_schema(&mut self, field: &str, kind: Option<&str>) -> Option<String> {
+        self.indexes.remove(field);
+        let Some(kind) = kind else { return self.schema.remove(field) };
+        let mut index = FieldIndex::new(kind);
+        for (slot, s) in self.slots.iter().enumerate() {
+            if let Some(s) = s {
+                index.add(slot as u32, &s.payload, field);
+            }
+        }
+        self.indexes.insert(field.to_string(), index);
+        self.schema.insert(field.to_string(), kind.to_string())
     }
 
     fn kill(&mut self, slot: u32) {
@@ -235,6 +251,7 @@ impl Inner {
                 _ => None,
             });
         }
+        self.indexes.iter_mut().for_each(|(path, i)| i.add(slot, &p.payload, path));
         self.ids.insert(p.id, slot);
         self.slots.push(Some(Slot { id: p.id, payload: p.payload }));
     }
@@ -249,7 +266,9 @@ impl Inner {
         let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).chain(multi).collect();
         let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
         let mut fresh = Inner::new(&dense, &sparse);
-        fresh.schema = std::mem::take(&mut self.schema);
+        for (field, kind) in &self.schema {
+            fresh.set_schema(field, Some(kind));
+        }
         for &slot in self.ids.values() {
             fresh.append(self.point(slot));
         }
@@ -301,41 +320,90 @@ impl Inner {
         f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
     }
 
+    /// Slots that pass the filters, ascending, if the indexes narrow them down.
+    fn narrow(&self, f: &[&Filter], limit: usize) -> Option<Vec<u32>> {
+        let found = f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
+        let Found::Lists(_, lists) = found else { return None };
+        let mut slots = lists.concat();
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|s| self.matches(*s, Some(f)));
+        Some(slots)
+    }
+
+    /// Share of points that pass, estimated from an even sample.
+    fn share(&self, f: &[&Filter]) -> f64 {
+        let step = (self.slots.len() / 1000).max(1);
+        let sample = (0..self.slots.len() as u32).step_by(step).filter(|s| self.slots[*s as usize].is_some());
+        let (mut n, mut hits) = (0.0, 0.0);
+        for s in sample {
+            n += 1.0;
+            hits += self.matches(s, Some(f)) as u8 as f64;
+        }
+        if n > 0.0 {
+            hits / n
+        } else {
+            0.0
+        }
+    }
+
     /// Matching points in id order.
     pub fn scan<'a>(
         &'a self,
         from: Option<PointId>,
         f: Option<&'a [&'a Filter]>,
-    ) -> impl Iterator<Item = u32> + 'a {
+    ) -> Box<dyn Iterator<Item = u32> + 'a> {
+        if let Some(slots) = f.and_then(|f| self.narrow(f, self.slots.len() / 4)) {
+            let mut ids: Vec<(PointId, u32)> = slots.into_iter().map(|s| (self.id(s), s)).collect();
+            ids.retain(|(id, _)| from.is_none_or(|f| *id >= f));
+            ids.sort_unstable();
+            return Box::new(ids.into_iter().map(|(_, s)| s));
+        }
         let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
-        self.ids
-            .range((start, std::ops::Bound::Unbounded))
-            .map(|(_, s)| *s)
-            .filter(move |s| self.matches(*s, f))
+        let all = self.ids.range((start, std::ops::Bound::Unbounded)).map(|(_, s)| *s);
+        Box::new(all.filter(move |s| self.matches(*s, f)))
     }
 
-    pub fn allowed(
+    pub fn allowed<'a>(
         &self,
-        f: Option<&[&Filter]>,
-        without: &HashSet<u32>,
+        f: Option<&'a [&'a Filter]>,
+        without: &'a HashSet<u32>,
         among: Option<&HashSet<u32>>,
-    ) -> Allowed {
-        if f.is_none() && without.is_empty() && among.is_none() {
-            return Allowed(None);
+    ) -> Allowed<'a> {
+        let keep = |s: &u32| !without.contains(s);
+        if let Some(set) = among {
+            let mut slots: Vec<u32> =
+                set.iter().copied().filter(|s| keep(s) && self.matches(*s, f)).collect();
+            slots.sort_unstable();
+            return Allowed::Few(slots);
         }
-        let mut mask = vec![false; self.slots.len()];
-        let mut count = 0;
-        let mut test = |s: u32| {
-            if !without.contains(&s) && self.matches(s, f) {
-                mask[s as usize] = true;
-                count += 1;
+        let Some(f) = f else { return Allowed::Check(None, without) };
+        if let Some(mut slots) = self.narrow(f, FEW) {
+            slots.retain(keep);
+            return Allowed::Few(slots);
+        }
+        // Walking the graph works well unless hardly any point passes.
+        if self.share(f) < 0.02 {
+            let all = 0..self.slots.len() as u32;
+            return Allowed::Few(all.filter(|s| keep(s) && self.matches(*s, Some(f))).collect());
+        }
+        Allowed::Check(Some(f), without)
+    }
+
+    fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
+        match allowed {
+            Allowed::Few(slots) => slots.binary_search(&s).is_ok(),
+            Allowed::Check(f, without) => !without.contains(&s) && self.matches(s, *f),
+        }
+    }
+
+    fn candidates<'a>(&'a self, allowed: &'a Allowed, from: usize) -> Box<dyn Iterator<Item = u32> + 'a> {
+        match allowed {
+            Allowed::Few(slots) => Box::new(slots.iter().copied()),
+            Allowed::Check(..) => {
+                Box::new((from as u32..self.slots.len() as u32).filter(|s| self.is_allowed(*s, allowed)))
             }
-        };
-        match among {
-            Some(set) => set.iter().for_each(|s| test(*s)),
-            None => (0..self.slots.len() as u32).for_each(test),
         }
-        Allowed(Some((mask, count)))
     }
 
     /// Closest `k` points. The hits carry similarities, see `Distance::score`.
@@ -347,10 +415,6 @@ impl Inner {
         allowed: &Allowed,
         p: SearchParams,
     ) -> ApiResult<Vec<(u32, f32)>> {
-        let ok = |s: u32| match &allowed.0 {
-            Some((mask, _)) => mask[s as usize],
-            None => self.slots[s as usize].is_some(),
-        };
         let mut top = Top::new(k);
         match q {
             Vector::Multi(..) => {
@@ -372,7 +436,7 @@ impl Inner {
                         *w
                     };
                     for (slot, x) in list {
-                        if ok(*slot) {
+                        if self.is_allowed(*slot, allowed) {
                             *scores.entry(*slot).or_default() += w * x;
                         }
                     }
@@ -385,22 +449,59 @@ impl Inner {
                 self.prepare_dense(name, &mut q)?;
                 let d = &self.dense[name];
                 let metric = d.params.distance;
-                let near = |s: u32| metric.sim(&q, d.at(s));
-                let ok = |s: u32| d.present[s as usize] && ok(s);
-                let total = self.slots.len();
-                // With few candidates comparing them all is both faster and exact.
-                let few = allowed.0.as_ref().is_some_and(|(_, n)| *n < 2000 || *n < total / 10);
-                let small = total * d.params.size * 4 <= d.params.full_scan;
-                let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
-                if start > 0 {
-                    let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
-                    d.graph.search(ef, &near, &ok).into_iter().for_each(|h| top.add(h));
+                let quick = d.params.quantized && !p.exact;
+                let rescore = quick && !p.raw_codes;
+                let pool = if rescore {
+                    let more = p.oversampling.unwrap_or(2.0).clamp(1.0, 100.0);
+                    ((k as f64 * more) as usize).max(k + 20)
+                } else {
+                    k
+                };
+                let mut top = Top::new(pool);
+                if quick {
+                    let mut bytes = Vec::new();
+                    let (scale, norm) = codes::encode(&q, &mut bytes);
+                    let q = Code { bytes: &bytes, scale, norm };
+                    self.walk(d, pool, allowed, p, &|s| codes::sim(metric, q, d.code(s)), &mut top);
+                } else if d.params.quantized {
+                    let slots = self.candidates(allowed, 0).filter(|s| d.present[*s as usize]);
+                    d.each(slots, |s, row| top.add(Hit(metric.sim(&q, row), s)));
+                } else {
+                    self.walk(d, pool, allowed, p, &|s| metric.sim(&q, &d.at(s)), &mut top);
                 }
-                for s in (start as u32..total as u32).filter(|s| ok(*s)) {
-                    top.add(Hit(near(s), s));
+                let mut hits = top.finish();
+                if rescore {
+                    let mut slots: Vec<u32> = hits.iter().map(|h| h.1).collect();
+                    slots.sort_unstable();
+                    let mut best = Top::new(k);
+                    d.each(slots.into_iter(), |s, row| best.add(Hit(metric.sim(&q, row), s)));
+                    hits = best.finish();
                 }
-                Ok(top.finish().into_iter().map(|h| (h.1, metric.score(h.0))).collect())
+                Ok(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect())
             }
+        }
+    }
+
+    /// Collects the nearest points from the graph and from vectors outside it.
+    fn walk(
+        &self,
+        d: &Column,
+        k: usize,
+        allowed: &Allowed,
+        p: SearchParams,
+        near: &impl Fn(u32) -> f32,
+        top: &mut Top,
+    ) {
+        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
+        let few = matches!(allowed, Allowed::Few(_));
+        let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
+        if start > 0 {
+            let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
+            let ok = |s: u32| d.present[s as usize] && self.is_allowed(s, allowed);
+            d.graph.search(ef, near, &ok).into_iter().for_each(|h| top.add(h));
+        }
+        for s in self.candidates(allowed, start).filter(|s| d.present[*s as usize]) {
+            top.add(Hit(near(s), s));
         }
     }
 
@@ -415,7 +516,17 @@ impl Inner {
     ) -> ApiResult<Vec<(u32, f32)>> {
         let mut top = Top::new(k);
         let mut sims = vec![0.0; examples.len()];
-        for s in (0..self.slots.len() as u32).filter(|s| self.is_allowed(*s, allowed)) {
+        if let Some(d) = self.dense.get(name) {
+            let slots = self.candidates(allowed, 0).filter(|s| d.present[*s as usize]);
+            d.each(slots, |s, row| {
+                for (sim, e) in sims.iter_mut().zip(examples) {
+                    *sim = self.similarity(name, e, &Raw::Rows(Cow::Borrowed(row)));
+                }
+                top.add(Hit(score(&sims), s));
+            });
+            return Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect());
+        }
+        for s in self.candidates(allowed, 0) {
             let Some(own) = self.vector_ref(name, s)? else { continue };
             for (sim, e) in sims.iter_mut().zip(examples) {
                 *sim = self.similarity(name, e, &own);
@@ -425,20 +536,13 @@ impl Inner {
         Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
     }
 
-    fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
-        match &allowed.0 {
-            Some((mask, _)) => mask[s as usize],
-            None => self.slots[s as usize].is_some(),
-        }
-    }
-
     fn vector_ref(&self, name: &str, slot: u32) -> ApiResult<Option<Raw<'_>>> {
         let i = slot as usize;
         if let Some(d) = self.dense.get(name) {
             return Ok(d.present[i].then(|| Raw::Rows(d.at(slot))));
         }
         if let Some(x) = self.multi.get(name) {
-            return Ok(x.vectors[i].as_deref().map(Raw::Rows));
+            return Ok(x.vectors[i].as_deref().map(|v| Raw::Rows(Cow::Borrowed(v))));
         }
         let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
         Ok(s.vectors[i].as_ref().map(|(t, v)| Raw::Sparse(t, v)))
@@ -484,8 +588,7 @@ impl Inner {
                 continue;
             }
             let next = std::sync::atomic::AtomicUsize::new(d.indexed);
-            let metric = d.params.distance;
-            let sim = |a: u32, b: u32| metric.sim(d.at(a), d.at(b));
+            let sim = |a: u32, b: u32| d.sim(a, b);
             let work = || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= end {
@@ -530,7 +633,7 @@ impl Inner {
 }
 
 enum Raw<'a> {
-    Rows(&'a [f32]),
+    Rows(Cow<'a, [f32]>),
     Sparse(&'a [u32], &'a [f32]),
 }
 
@@ -603,10 +706,16 @@ pub fn average(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
     p.iter().zip(mean(negative)).map(|(p, n)| p + p - n).collect()
 }
 
-pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
+fn wants_less_memory(v: &Value, whole: &Value) -> bool {
+    let set = |v: &Value| v["quantization_config"].is_object();
+    set(v) || set(whole) || v["on_disk"] == json!(true)
+}
+
+pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
     let bad = |m: String| ApiError::BadRequest(m);
     let size = v["size"].as_u64().filter(|s| (1..=65536).contains(s));
     let name = v["distance"].as_str().unwrap_or_default();
+    let hnsw = &whole["hnsw_config"];
     let multi = v.get("multivector_config").is_some_and(|x| !x.is_null());
     if multi && !matches!(name, "Cosine" | "Dot") {
         return Err(bad("multi-vectors need the distance Cosine or Dot".into()));
@@ -623,6 +732,8 @@ pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
         ef_construct: own("ef_construct", 100).clamp(4, 4096),
         full_scan: own("full_scan_threshold", FULL_SCAN_KB).saturating_mul(1024),
         multi,
+        quantized: !multi && wants_less_memory(v, whole),
+        cache: PathBuf::new(),
     })
 }
 
@@ -630,11 +741,14 @@ pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
 pub fn ignored_settings(config: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut check = |at: &str, v: &Value| {
-        for k in ["quantization_config", "on_disk", "datatype", "on_disk_payload"] {
-            let default = k == "on_disk_payload" || v[k] == json!(false) || v[k] == json!("float32");
-            if !v[k].is_null() && !default {
-                out.push(format!("{at}{k} has no effect: vectors are kept in memory as float32"));
-            }
+        if v["quantization_config"].is_object() && !v["quantization_config"]["scalar"].is_object() {
+            out.push(format!("{at}quantization_config: scalar int8 is used instead"));
+        }
+        if v["on_disk"] == json!(true) {
+            out.push(format!("{at}on_disk: originals are on disk, one byte per dimension stays in memory"));
+        }
+        if !v["datatype"].is_null() && v["datatype"] != json!("float32") {
+            out.push(format!("{at}datatype has no effect: originals are stored as float32"));
         }
     };
     check("", config);

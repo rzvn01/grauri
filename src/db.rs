@@ -30,6 +30,7 @@ pub struct Collection {
 pub struct Db {
     engine: Engine,
     pub snapshots: PathBuf,
+    cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
     aliases: RwLock<BTreeMap<String, String>>,
     admin: Mutex<u64>,
@@ -42,13 +43,12 @@ fn bad(m: impl Into<String>) -> ApiError {
 type Names = (BTreeMap<String, Params>, BTreeMap<String, bool>);
 
 fn parse_config(c: &Value) -> ApiResult<Names> {
-    let hnsw = &c["hnsw_config"];
     let mut dense = BTreeMap::new();
     if c["vectors"].get("size").is_some_and(|s| !s.is_object()) {
-        dense.insert(String::new(), collection::parse_params(&c["vectors"], hnsw)?);
+        dense.insert(String::new(), collection::parse_params(&c["vectors"], c)?);
     } else if let Some(named) = c["vectors"].as_object() {
         for (n, v) in named {
-            dense.insert(n.clone(), collection::parse_params(v, hnsw)?);
+            dense.insert(n.clone(), collection::parse_params(v, c)?);
         }
     }
     let mut sparse = BTreeMap::new();
@@ -77,11 +77,12 @@ fn point_key(number: u64, id: PointId) -> Vec<u8> {
 }
 
 impl Collection {
-    fn new(meta: &Value) -> ApiResult<Collection> {
-        let (dense, sparse) = parse_config(&meta["config"])?;
+    fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
+        let (mut dense, sparse) = parse_config(&meta["config"])?;
+        dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
         let mut inner = Inner::new(&dense, &sparse);
         for (k, v) in meta["schema"].as_object().into_iter().flatten() {
-            inner.schema.insert(k.clone(), v.as_str().unwrap_or("keyword").to_string());
+            inner.set_schema(k, Some(v.as_str().unwrap_or("keyword")));
         }
         Ok(Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
@@ -93,7 +94,8 @@ impl Collection {
     }
 
     fn meta(&self) -> Vec<u8> {
-        let schema = &self.inner.read().schema;
+        let inner = self.inner.read();
+        let schema = inner.schema();
         serde_json::to_vec(&json!({"number": self.number, "config": *self.config.read(), "schema": schema}))
             .unwrap()
     }
@@ -177,7 +179,7 @@ impl Update {
             let edited = to.slots(inner).into_iter().map(|s| {
                 let mut p = inner.point(s);
                 f(&mut p);
-                Change::Put(p)
+                Change::Payload(p)
             });
             Ok(edited.collect())
         };
@@ -209,7 +211,12 @@ impl Update {
                 if let Some(n) = names.iter().find(|n| !inner.has_vector_name(n)) {
                     return Err(bad(format!("Wrong input: Not existing vector name error: {n}")));
                 }
-                edit(&to, &|p| p.vectors.retain(|(n, _)| !names.contains(n)))
+                let edited = to.slots(inner).into_iter().map(|s| {
+                    let mut p = inner.point(s);
+                    p.vectors.retain(|(n, _)| !names.contains(n));
+                    Change::Put(p)
+                });
+                Ok(edited.collect())
             }
             Update::SetVectors(list, only) => {
                 let only = only.as_ref().map(|f| vec![f]);
@@ -236,19 +243,23 @@ impl Update {
 
 impl Db {
     pub fn open(dir: &Path) -> Result<Arc<Db>, Error> {
-        let engine = Engine::open(dir, Options::default())?;
+        let cache = std::env::var_os("GRAURI_CACHE").map_or_else(|| dir.join("cache"), PathBuf::from);
+        // Left behind by the last run.
+        for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(old.path());
+        }
         let damaged = |k: &[u8]| Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)));
         let mut collections = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let mut orphans = Vec::new();
         let mut last = 0;
         let mut by_number: BTreeMap<u64, Arc<Collection>> = BTreeMap::new();
-        for (k, v) in engine.take_values() {
+        let engine = Engine::open_with(dir, Options::default(), &mut |k, v| {
             if k == ALIASES {
                 aliases = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
             } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
                 let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
-                let c = Arc::new(Collection::new(&meta).map_err(|_| damaged(&k))?);
+                let c = Arc::new(Collection::new(&meta, &cache).map_err(|_| damaged(&k))?);
                 by_number.insert(c.number, c.clone());
                 collections.insert(String::from_utf8_lossy(name).into_owned(), c);
             } else {
@@ -258,12 +269,13 @@ impl Db {
                     // Left behind by an interrupted restore.
                     orphans.push(Op::Delete(k));
                     last = last.max(number);
-                    continue;
+                    return Ok(());
                 };
                 let p = PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, &v));
                 c.inner.write().apply(Change::Put(p.ok_or_else(|| damaged(&k))?));
             }
-        }
+            Ok(())
+        })?;
         let last = last.max(by_number.keys().last().copied().unwrap_or(0));
         for chunk in orphans.chunks(10_000) {
             engine.write(chunk.to_vec())?;
@@ -271,6 +283,7 @@ impl Db {
         let db = Arc::new(Db {
             engine,
             snapshots: dir.join("snapshots"),
+            cache,
             collections: RwLock::new(collections),
             aliases: RwLock::new(aliases),
             admin: Mutex::new(last),
@@ -302,7 +315,7 @@ impl Db {
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
         }
-        let c = Collection::new(&json!({"number": *last + 1, "config": config, "schema": {}}))?;
+        let c = Collection::new(&json!({"number": *last + 1, "config": config, "schema": {}}), &self.cache)?;
         self.engine.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
@@ -398,7 +411,7 @@ impl Db {
         }
         *number += 1;
         meta["number"] = json!(*number);
-        let c = Collection::new(&meta)?;
+        let c = Collection::new(&meta, &self.cache)?;
         for rows in rows.chunks(500) {
             let mut ops = Vec::new();
             for row in rows {
@@ -465,20 +478,10 @@ impl Db {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
-        let old = {
-            let schema = &mut c.inner.write().schema;
-            match kind {
-                Some(k) => schema.insert(field.into(), k.into()),
-                None => schema.remove(field),
-            }
-        };
+        let old = c.inner.write().set_schema(field, kind);
         let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
-            let schema = &mut c.inner.write().schema;
-            match old {
-                Some(k) => schema.insert(field.into(), k),
-                None => schema.remove(field),
-            };
+            c.inner.write().set_schema(field, old.as_deref());
             return Err(e.into());
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
@@ -499,7 +502,7 @@ impl Db {
         let changes = update.changes(&c.inner.read())?;
         if !changes.is_empty() {
             let ops = changes.iter().map(|x| match x {
-                Change::Put(p) => Op::Put(point_key(c.number, p.id), p.encode()),
+                Change::Put(p) | Change::Payload(p) => Op::Put(point_key(c.number, p.id), p.encode()),
                 Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
             });
             self.engine.write(ops.collect())?;

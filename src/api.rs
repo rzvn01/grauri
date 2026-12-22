@@ -103,7 +103,7 @@ fn info(c: &Collection) -> Value {
     let g = &*c.config.read();
     let or = |v: &Value, d: Value| if v.is_null() { d } else { v.clone() };
     let schema: Map<String, Value> = inner
-        .schema
+        .schema()
         .iter()
         .map(|(k, t)| (k.clone(), json!({"data_type": t, "points": inner.len()})))
         .collect();

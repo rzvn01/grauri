@@ -33,6 +33,11 @@ pub fn encode(out: &mut Vec<u8>, durable: u64, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Payload length in a frame header.
+pub fn payload_len(header: &[u8]) -> Option<usize> {
+    (u32_at(header, 0) == MAGIC).then(|| u32_at(header, 4) as usize)
+}
+
 /// Returns (durable, payload, next offset) when a valid frame starts at `at`.
 pub fn decode(buf: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
     let header = buf.get(at..at.checked_add(HEADER)?)?;

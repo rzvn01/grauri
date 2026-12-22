@@ -399,7 +399,8 @@ fn params(p: Option<SearchParams>) -> Result<Json, Status> {
     if p.idf.is_some() {
         return unsupported("the search parameter `idf`");
     }
-    Ok(json!({"hnsw_ef": p.hnsw_ef, "exact": p.exact, "indexed_only": p.indexed_only}))
+    let q = p.quantization.map(|q| json!({"rescore": q.rescore, "oversampling": q.oversampling}));
+    Ok(json!({"hnsw_ef": p.hnsw_ef, "exact": p.exact, "indexed_only": p.indexed_only, "quantization": q}))
 }
 
 fn order(o: OrderBy) -> Json {

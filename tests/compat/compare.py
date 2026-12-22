@@ -11,6 +11,10 @@ G = bool(os.environ.get("GRPC"))
 A, B = (QdrantClient(url=u, prefer_grpc=G, grpc_port=int(u.rsplit(":", 1)[1]) + 1, timeout=60, api_key=k)
         for u, k in ((sys.argv[1], None), (sys.argv[2], os.environ.get("GRAURI_API_KEY"))))
 CODES = {"NOT_FOUND": 404, "INVALID_ARGUMENT": 400, "ALREADY_EXISTS": 409}
+if os.environ.get("QUANTIZED"):
+    # Only the second server saves memory; the answers must not change.
+    create = B.create_collection
+    B.create_collection = lambda *a, **k: create(*a, **k, quantization_config=m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type="int8")))
 R = random.Random(7)
 N, DIM = 1500, 24
 passed, failed = 0, []

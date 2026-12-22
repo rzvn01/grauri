@@ -105,9 +105,28 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Opens the directory and keeps a copy of all entries for `get`.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
-        let (writer, map) = Writer::open(dir.as_ref(), options)?;
-        let state = Arc::new(RwLock::new(Some(map)));
+        let mut map = Map::new();
+        let writer = Writer::open(dir.as_ref(), options, &mut |k, v| {
+            map.insert(k, v);
+            Ok(())
+        })?;
+        Engine::start(writer, Some(map))
+    }
+
+    /// Opens the directory and hands every entry to `visit`, in key order.
+    pub fn open_with(
+        dir: impl AsRef<Path>,
+        options: Options,
+        visit: &mut dyn FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<Engine> {
+        let writer = Writer::open(dir.as_ref(), options, visit)?;
+        Engine::start(writer, None)
+    }
+
+    fn start(writer: Writer, map: Option<Map>) -> Result<Engine> {
+        let state = Arc::new(RwLock::new(map));
         let (tx, rx) = channel();
         let shared = state.clone();
         let handle =
@@ -172,7 +191,11 @@ struct Writer {
 }
 
 impl Writer {
-    fn open(dir: &Path, options: Options) -> Result<(Writer, Map)> {
+    fn open(
+        dir: &Path,
+        options: Options,
+        visit: &mut dyn FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<Writer> {
         fs::create_dir_all(dir)?;
         let token = new_token()?;
         let claimed = claim(dir, &token)?;
@@ -181,19 +204,18 @@ impl Writer {
         crash_point("owner-written");
 
         // The previous owner can no longer acknowledge anything, so the log is final.
-        let mut map = Map::new();
-        for name in &claimed.segments {
-            apply(&mut map, read_segment(dir, name)?);
-        }
         let mut delta = Delta::new();
         if let Some(name) = &claimed.log {
             for ops in frame::read_log(&fsio::read_fresh(&dir.join(name))?, name)? {
                 for op in &ops {
                     remember(&mut delta, op);
                 }
-                apply(&mut map, ops);
             }
         }
+        merged(dir, &claimed.segments, &delta, &mut |k, v| match v {
+            Some(v) => visit(k, v),
+            None => Ok(()),
+        })?;
 
         let first_log = format!("log-{:020}-{:010}", claimed.epoch, 0);
         let log = fsio::create_new(&dir.join(&first_log))?;
@@ -210,7 +232,7 @@ impl Writer {
         // Serving starts only if this second commit wins as well.
         w.rotate(first_log)?;
         w.remove_leftovers();
-        Ok((w, map))
+        Ok(w)
     }
 
     fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Option<Map>>>) {
@@ -332,22 +354,20 @@ impl Writer {
             let name = self.new_name("seg");
             let from = self.merge_from(&next.segments)?;
             if from < next.segments.len() {
-                let mut merged = Delta::new();
-                for old in &next.segments[from..] {
-                    for op in read_segment(&self.dir, old)? {
-                        remember(&mut merged, &op);
-                    }
-                }
-                merged.extend(self.delta.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let mut out = SegmentWriter::create(&self.dir, &name)?;
                 // Deletions matter only while an older segment can hold the key.
-                if from == 0 {
-                    merged.retain(|_, v| v.is_some());
-                }
-                write_segment(&self.dir, &name, merged.iter().map(|(k, v)| (k, v.as_ref())))?;
+                merged(&self.dir, &next.segments[from..], &self.delta, &mut |k, v| match v {
+                    None if from == 0 => Ok(()),
+                    v => out.add(k, v),
+                })?;
+                out.finish()?;
                 obsolete.extend(next.segments.drain(from..));
             } else {
-                let changes = self.delta.iter().map(|(k, v)| (k, v.as_ref()));
-                write_segment(&self.dir, &name, changes)?;
+                let mut out = SegmentWriter::create(&self.dir, &name)?;
+                for (k, v) in &self.delta {
+                    out.add(k.clone(), v.clone())?;
+                }
+                out.finish()?;
             }
             next.segments.push(name);
         }
@@ -499,55 +519,143 @@ fn new_token() -> Result<String> {
     Ok(format!("{now:016x}{:032x}", u128::from_le_bytes(random)))
 }
 
-fn write_segment<'a>(
-    dir: &Path,
-    name: &str,
-    entries: impl Iterator<Item = (&'a Vec<u8>, Option<&'a Vec<u8>>)>,
-) -> Result<()> {
-    let mut out = io::BufWriter::with_capacity(1 << 20, fsio::create_new(&dir.join(name))?);
-    let mut frames = 0u64;
-    let mut put = |ops: &[Op]| -> Result<()> {
-        let mut buf = Vec::new();
-        frame::encode(&mut buf, 0, &frame::encode_ops(ops)?)?;
-        out.write_all(&buf)?;
-        frames += 1;
-        Ok(())
-    };
-    let mut chunk = Vec::new();
-    for (k, v) in entries {
-        chunk.push(match v {
-            Some(v) => Op::Put(k.clone(), v.clone()),
-            None => Op::Delete(k.clone()),
-        });
-        if ops_size(&chunk[chunk.len() - 1..]) > 1 << 20 || chunk.len() == 256 {
-            put(&chunk)?;
-            chunk.clear();
-        }
-    }
-    if !chunk.is_empty() {
-        put(&chunk)?;
-    }
-    crash_point("segment-half-written");
-    // The footer proves that the segment is complete.
-    let mut footer = Vec::new();
-    frame::encode(&mut footer, frames, b"end")?;
-    out.write_all(&footer)?;
-    out.into_inner().map_err(|e| Error::Io(e.to_string()))?.sync_all()?;
-    Ok(())
+struct SegmentWriter {
+    out: io::BufWriter<File>,
+    chunk: Vec<Op>,
+    size: usize,
+    frames: u64,
 }
 
-fn read_segment(dir: &Path, name: &str) -> Result<Vec<Op>> {
-    let damaged = || Error::Corrupt(name.to_string());
-    let buf = fsio::read_fresh(&dir.join(name))?;
-    let (mut ops, mut at, mut frames) = (Vec::new(), 0, 0u64);
-    loop {
-        let (count, payload, next) = frame::decode(&buf, at).ok_or_else(damaged)?;
-        if next == buf.len() {
-            return if payload == b"end" && count == frames { Ok(ops) } else { Err(damaged()) };
+impl SegmentWriter {
+    fn create(dir: &Path, name: &str) -> Result<SegmentWriter> {
+        let out = io::BufWriter::with_capacity(1 << 20, fsio::create_new(&dir.join(name))?);
+        Ok(SegmentWriter { out, chunk: Vec::new(), size: 0, frames: 0 })
+    }
+
+    /// Keys must be added in ascending order.
+    fn add(&mut self, k: Vec<u8>, v: Option<Vec<u8>>) -> Result<()> {
+        self.chunk.push(match v {
+            Some(v) => Op::Put(k, v),
+            None => Op::Delete(k),
+        });
+        self.size += ops_size(&self.chunk[self.chunk.len() - 1..]);
+        if self.size > 1 << 20 || self.chunk.len() == 256 {
+            self.frame()
+        } else {
+            Ok(())
         }
-        ops.append(&mut frame::decode_ops(payload).ok_or_else(damaged)?);
-        frames += 1;
-        at = next;
+    }
+
+    fn frame(&mut self) -> Result<()> {
+        if !self.chunk.is_empty() {
+            let mut buf = Vec::new();
+            frame::encode(&mut buf, 0, &frame::encode_ops(&self.chunk)?)?;
+            self.out.write_all(&buf)?;
+            self.frames += 1;
+            self.chunk.clear();
+            self.size = 0;
+        }
+        Ok(())
+    }
+
+    /// The footer proves that the segment is complete.
+    fn finish(mut self) -> Result<()> {
+        self.frame()?;
+        crash_point("segment-half-written");
+        let mut footer = Vec::new();
+        frame::encode(&mut footer, self.frames, b"end")?;
+        self.out.write_all(&footer)?;
+        self.out.into_inner().map_err(|e| Error::Io(e.to_string()))?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Reads a segment frame by frame.
+struct SegmentReader {
+    name: String,
+    file: io::BufReader<File>,
+    left: u64,
+    ops: std::vec::IntoIter<Op>,
+    frames: u64,
+    done: bool,
+}
+
+impl SegmentReader {
+    fn open(dir: &Path, name: &str) -> Result<SegmentReader> {
+        let file = File::open(dir.join(name))?;
+        let left = file.metadata()?.len();
+        let file = io::BufReader::with_capacity(1 << 20, file);
+        Ok(SegmentReader {
+            name: name.into(),
+            file,
+            left,
+            ops: Vec::new().into_iter(),
+            frames: 0,
+            done: false,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Op>> {
+        loop {
+            if let Some(op) = self.ops.next() {
+                return Ok(Some(op));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            let damaged = || Error::Corrupt(self.name.clone());
+            let mut buf = vec![0; frame::HEADER];
+            let rest = self.left.checked_sub(buf.len() as u64).ok_or_else(damaged)?;
+            io::Read::read_exact(&mut self.file, &mut buf)?;
+            let len = frame::payload_len(&buf).filter(|n| *n as u64 <= rest).ok_or_else(damaged)?;
+            buf.resize(frame::HEADER + len, 0);
+            io::Read::read_exact(&mut self.file, &mut buf[frame::HEADER..])?;
+            let (count, payload, _) = frame::decode(&buf, 0).ok_or_else(damaged)?;
+            self.left = rest - len as u64;
+            if self.left == 0 {
+                if payload != b"end" || count != self.frames {
+                    return Err(damaged());
+                }
+                self.done = true;
+            } else {
+                self.ops = frame::decode_ops(payload).ok_or_else(damaged)?.into_iter();
+                self.frames += 1;
+            }
+        }
+    }
+}
+
+/// Joins segments (oldest first) and the pending changes in key order. The
+/// newest entry of a key wins; deletions are passed on as None.
+fn merged(
+    dir: &Path,
+    segments: &[String],
+    delta: &Delta,
+    out: &mut dyn FnMut(Vec<u8>, Option<Vec<u8>>) -> Result<()>,
+) -> Result<()> {
+    let split = |op: Op| match op {
+        Op::Put(k, v) => (k, Some(v)),
+        Op::Delete(k) => (k, None),
+    };
+    let mut readers = segments.iter().map(|n| SegmentReader::open(dir, n)).collect::<Result<Vec<_>>>()?;
+    let mut heads = readers.iter_mut().map(|r| Ok(r.next()?.map(split))).collect::<Result<Vec<_>>>()?;
+    let mut pending = delta.iter().peekable();
+    loop {
+        let oldest = heads.iter().flatten().map(|h| &h.0);
+        let Some(key) = oldest.chain(pending.peek().map(|p| p.0)).min().cloned() else {
+            return Ok(());
+        };
+        let mut value = None;
+        for (head, reader) in heads.iter_mut().zip(&mut readers) {
+            if head.as_ref().is_some_and(|h| h.0 == key) {
+                value = head.take().and_then(|h| h.1);
+                *head = reader.next()?.map(split);
+            }
+        }
+        if let Some((_, v)) = pending.next_if(|p| *p.0 == key) {
+            value = v.clone();
+        }
+        out(key, value)?;
     }
 }
 
