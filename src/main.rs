@@ -1,5 +1,5 @@
 use axum::body::{to_bytes, Body};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use vecstore::types::ApiError;
-use vecstore::{api, db::Db, Error};
+use vecstore::{api, db::Db, snapshot, Error};
 
 struct App {
     db: Arc<Db>,
@@ -60,6 +60,9 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     app.requests.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
+    if path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload")) {
+        return snapshot_file(app, req, &path, start).await;
+    }
     let args: Vec<(String, String)> = req
         .uri()
         .query()
@@ -108,6 +111,44 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     app.failures.fetch_add(1, Ordering::Relaxed);
     let time = start.elapsed().as_secs_f64();
     reply(code, &json!({"status": {"error": msg}, "time": time}))
+}
+
+/// Snapshots are sent and received as files instead of JSON.
+async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Instant) -> Response {
+    let error = |code: StatusCode, m: String| reply(code, &json!({"status": {"error": m}}));
+    let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
+    let [_, collection, _, file] = &parts[..] else {
+        return error(StatusCode::NOT_FOUND, "unknown path".into());
+    };
+    if req.method() == "GET" {
+        let found = snapshot::path(&app.db, collection, file).ok();
+        let Some(data) = found.and_then(|p| std::fs::read(p).ok()) else {
+            return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
+        };
+        return ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response();
+    }
+    let Ok(mut form) = Multipart::from_request(req, &()).await else {
+        return error(StatusCode::BAD_REQUEST, "a multipart form is required".into());
+    };
+    while let Ok(Some(field)) = form.next_field().await {
+        if field.name() != Some("snapshot") {
+            continue;
+        }
+        let Ok(data) = field.bytes().await else { break };
+        let (work, name) = (app.clone(), collection.clone());
+        return match tokio::task::spawn_blocking(move || work.db.import(&name, &data)).await {
+            Ok(Ok(())) => {
+                let time = start.elapsed().as_secs_f64();
+                reply(StatusCode::OK, &json!({"result": true, "status": "ok", "time": time}))
+            }
+            Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
+            Ok(Err(ApiError::BadRequest(m) | ApiError::Conflict(m) | ApiError::NotFound(m))) => {
+                error(StatusCode::BAD_REQUEST, m)
+            }
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
+        };
+    }
+    error(StatusCode::BAD_REQUEST, "the form has no complete field `snapshot`".into())
 }
 
 fn metrics(app: &App) -> String {
@@ -159,6 +200,6 @@ async fn main() {
         app.db.names().len(),
         start.elapsed()
     );
-    let router = axum::Router::new().fallback(serve).with_state(app);
+    let router = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
     axum::serve(listener, router).with_graceful_shutdown(stop()).await.expect("server failed");
 }

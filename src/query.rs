@@ -124,12 +124,7 @@ fn resolve(inner: &Inner, v: &Value, using: &str, without: &mut HashSet<u32>) ->
             .ok_or_else(|| bad(format!("point {} has no vector `{using}`", id.json())));
     }
     let q = Vector::parse(v)?;
-    if inner.sparse_or_dense(using)? != matches!(q, Vector::Sparse(..)) {
-        return Err(bad(format!(
-            "Wrong input: vector `{using}` needs the other kind of vector (dense or sparse)"
-        )));
-    }
-    Ok(q)
+    inner.fit(using, q)
 }
 
 struct Request<'a> {
@@ -215,7 +210,60 @@ fn search_params(v: &Value) -> ApiResult<SearchParams> {
     })
 }
 
+/// Maps any similarity into 0..1 without changing the order.
+fn squash(x: f32) -> f32 {
+    0.5 * (x / (1.0 + x.abs()) + 1.0)
+}
+
 impl<'a> Request<'a> {
+    fn examples(&self, list: &Value, without: &mut HashSet<u32>) -> ApiResult<Vec<Vector>> {
+        let one = |v| {
+            let mut v = [(self.using.clone(), resolve(self.inner, v, &self.using, without)?)];
+            self.inner.prepare(&mut v)?;
+            let [(_, v)] = v;
+            Ok(v)
+        };
+        list.as_array().into_iter().flatten().map(one).collect()
+    }
+
+    fn ranked(
+        &self,
+        examples: Vec<Vector>,
+        take: usize,
+        filters: Option<&[&Filter]>,
+        without: &HashSet<u32>,
+        among: Option<&HashSet<u32>>,
+        score: impl Fn(&[f32]) -> f32,
+    ) -> ApiResult<Scored> {
+        let allowed = self.inner.allowed(filters, without, among);
+        let mut hits = self.inner.rank(&self.using, &examples, take, &allowed, score)?;
+        if let Some(t) = self.body["score_threshold"].as_f64() {
+            hits.retain(|h| h.1 >= t as f32);
+        }
+        Ok(hits)
+    }
+
+    /// Maximal marginal relevance: close to the query, far from earlier picks.
+    fn diverse(&self, found: Scored, take: usize, diversity: f32) -> Scored {
+        let metric = self.inner.distance(&self.using);
+        let near_query = |score: f32| metric.map_or(score, |m| m.unscore(score));
+        let mut rest: Vec<((u32, f32), f32)> = found.into_iter().map(|h| (h, f32::NEG_INFINITY)).collect();
+        let mut out: Scored = Vec::new();
+        while out.len() < take && !rest.is_empty() {
+            let value = |r: &((u32, f32), f32)| {
+                let near = if out.is_empty() { 0.0 } else { r.1 };
+                (1.0 - diversity) * near_query(r.0 .1) - diversity * near
+            };
+            let best = (0..rest.len()).reduce(|a, b| if value(&rest[b]) > value(&rest[a]) { b } else { a });
+            let (hit, _) = rest.remove(best.expect("rest is not empty"));
+            out.push(hit);
+            for r in &mut rest {
+                r.1 = r.1.max(self.inner.between(&self.using, r.0 .0, hit.0));
+            }
+        }
+        out
+    }
+
     /// `take` results starting from the best one.
     fn run(&self, take: usize) -> ApiResult<Scored> {
         no(self.body, &["lookup_from", "shard_key"])?;
@@ -237,9 +285,10 @@ impl<'a> Request<'a> {
         let among: Option<HashSet<u32>> =
             (!parts.is_empty()).then(|| lists.iter().flatten().map(|x| x.0).collect());
         let all = (!filters.is_empty()).then_some(filters.as_slice());
+        let mut mmr = None;
         let query = match &self.body["query"] {
             Value::Object(o) if o.contains_key("nearest") => {
-                no(&self.body["query"], &["mmr"])?;
+                mmr = o.get("mmr").filter(|m| !m.is_null());
                 &o["nearest"]
             }
             q => q,
@@ -292,14 +341,44 @@ impl<'a> Request<'a> {
             }
             Value::Object(o) if o.contains_key("recommend") => {
                 let r = &o["recommend"];
+                if let Some(kind @ ("best_score" | "sum_scores")) = r["strategy"].as_str() {
+                    let positive = self.examples(&r["positive"], &mut without)?;
+                    let negative = self.examples(&r["negative"], &mut without)?;
+                    if positive.is_empty() && negative.is_empty() {
+                        return Err(bad("recommend needs at least one example"));
+                    }
+                    let n = positive.len();
+                    let max = |s: &[f32]| s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let best = kind == "best_score";
+                    return self.ranked(
+                        [positive, negative].concat(),
+                        take,
+                        all,
+                        &without,
+                        among.as_ref(),
+                        |s| {
+                            if !best {
+                                return s[..n].iter().sum::<f32>() - s[n..].iter().sum::<f32>();
+                            }
+                            let (p, q) = (max(&s[..n]), max(&s[n..]));
+                            if p > q {
+                                squash(p)
+                            } else {
+                                -squash(q)
+                            }
+                        },
+                    );
+                }
                 if !matches!(r["strategy"].as_str(), None | Some("average_vector")) {
-                    return Err(bad("only the recommend strategy `average_vector` is supported"));
+                    return Err(bad("unknown recommend strategy"));
                 }
                 let mut read = |k: &str| -> ApiResult<Vec<Vec<f32>>> {
                     let one = |v| match resolve(inner, v, &self.using, &mut without)? {
                         // Example vectors are averaged as given, without normalising.
                         Vector::Dense(v) => inner.check_size(&self.using, &v).map(|()| v),
-                        Vector::Sparse(..) => Err(bad("recommend is not supported for sparse vectors")),
+                        _ => {
+                            Err(bad("this vector needs the recommend strategy `best_score` or `sum_scores`"))
+                        }
                     };
                     r[k].as_array().into_iter().flatten().map(one).collect()
                 };
@@ -309,13 +388,58 @@ impl<'a> Request<'a> {
                 }
                 nearest(&Vector::Dense(average(&positive, &negative)), &without)?
             }
+            Value::Object(o) if o.contains_key("discover") || o.contains_key("context") => {
+                let (target, pairs) = match o.get("discover") {
+                    Some(d) => (self.examples(&json!([d["target"]]), &mut without)?, &d["context"]),
+                    None => (Vec::new(), &o["context"]),
+                };
+                let pairs = pairs.as_array().map_or_else(|| vec![pairs], |a| a.iter().collect());
+                let mut examples = target.clone();
+                for p in pairs.into_iter().filter(|p| !p.is_null()) {
+                    examples.extend(self.examples(&json!([p["positive"], p["negative"]]), &mut without)?);
+                }
+                let aim = !target.is_empty();
+                return self.ranked(examples, take, all, &without, among.as_ref(), |s| {
+                    if aim {
+                        let rank: f32 = s[1..]
+                            .chunks(2)
+                            .map(|p| {
+                                if p[0] > p[1] {
+                                    1.0
+                                } else if p[0] < p[1] {
+                                    -1.0
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .sum();
+                        rank + squash(s[0])
+                    } else {
+                        let loss = |p: &[f32]| (p[0] - p[1] - f32::EPSILON).min(0.0);
+                        s.chunks(2).map(|p| loss(p) / (1.0 + loss(p).abs())).sum()
+                    }
+                });
+            }
             Value::Object(o) if !o.contains_key("indices") => {
                 let kind = o.keys().next().cloned().unwrap_or_default();
                 return Err(bad(format!("query type `{kind}` is not supported")));
             }
             q => {
                 let q = resolve(inner, q, &self.using, &mut without)?;
-                nearest(&q, &without)?
+                match mmr {
+                    None => nearest(&q, &without)?,
+                    Some(m) => {
+                        let pool = count_of(m, "candidates_limit", take)?.clamp(take, 16_384);
+                        let allowed = inner.allowed(all, &without, among.as_ref());
+                        let found =
+                            inner.search(&self.using, &q, pool, &allowed, search_params(self.body)?)?;
+                        let diversity = m["diversity"].as_f64().unwrap_or(0.5) as f32;
+                        if !(0.0..=1.0).contains(&diversity) {
+                            return Err(bad("`diversity` must be between 0 and 1"));
+                        }
+                        self.diverse(found, take, diversity)
+                    }
+                }
             }
         };
         let fused = query.get("fusion").is_some() || query.get("rrf").is_some();

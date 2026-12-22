@@ -2,6 +2,7 @@
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{Collection, Db, Selector, Update};
 use crate::query::{self, Shape};
+use crate::snapshot;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use serde_json::{json, Map, Value};
 
@@ -226,6 +227,12 @@ pub fn handle(
         }
         ("POST", ["collections", c, "points", "recommend"]) => {
             Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_recommend(&body))?)
+        }
+        ("GET", ["collections", c, "snapshots"]) => snapshot::list(db, c)?,
+        ("POST", ["collections", c, "snapshots"]) => snapshot::create(db, c)?,
+        ("DELETE", ["collections", c, "snapshots", file]) => snapshot::delete(db, c, file)?,
+        ("PUT", ["collections", c, "snapshots", "recover"]) => {
+            snapshot::recover(db, c, body["location"].as_str().ok_or_else(|| bad("`location` is required"))?)?
         }
         ("GET", ["collections", c, "points", id]) => {
             let v = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));

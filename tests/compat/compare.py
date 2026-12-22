@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Sends the same requests to a reference server and to vecstore and compares
-the answers. usage: compare.py <reference url> <vecstore url>"""
-import random, sys, uuid, warnings
+the answers. usage: compare.py <reference url> <vecstore url>
+VECSTORE_API_KEY is sent to the second one."""
+import os, random, sys, uuid, warnings
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
-A, B = (QdrantClient(url=u, prefer_grpc=False, timeout=60) for u in sys.argv[1:3])
+A = QdrantClient(url=sys.argv[1], prefer_grpc=False, timeout=60)
+B = QdrantClient(url=sys.argv[2], prefer_grpc=False, timeout=60, api_key=os.environ.get("VECSTORE_API_KEY"))
 R = random.Random(7)
 N, DIM = 1500, 24
 passed, failed = 0, []
@@ -222,6 +224,31 @@ c = A, B
 for x in c:
     x.delete_collection("copy")
 
+MV = m.VectorParams(size=8, distance=D.COSINE, multivector_config=m.MultiVectorConfig(comparator=m.MultiVectorComparator.MAX_SIM))
+same("create multi", lambda c: (c.delete_collection("multi"), c.create_collection("multi", vectors_config={"late": MV, "dense": m.VectorParams(size=DIM, distance=D.COSINE)}))[1])
+rows = [m.PointStruct(id=i, vector={"late": [vec(8) for _ in range(R.randint(1, 6))], "dense": vec()}, payload={"n": i}) for i in range(300)]
+same("upsert multi", lambda c: c.upsert("multi", rows, wait=True))
+same("retrieve multi", lambda c: c.retrieve("multi", [1, 2], with_vectors=True))
+for k in range(5):
+    q, qs = vec(), [vec(8) for _ in range(4)]
+    same(f"multi {k}", lambda c: c.query_points("multi", query=qs, using="late", limit=12))
+    same(f"multi one row {k}", lambda c: c.query_points("multi", query=qs[0], using="late", limit=12))
+    same(f"multi rerank {k}", lambda c: c.query_points("multi", prefetch=m.Prefetch(query=q, using="dense", limit=40), query=qs, using="late", limit=12))
+    same(f"multi by id {k}", lambda c: c.query_points("multi", query=k, using="late", limit=12))
+    for name, kind in (("docs", "cosine"), ("dot", "dot"), ("man", "manhattan"), ("eu", "euclid")):
+        u = "dense" if name == "docs" else ""
+        for d in (0.0, 0.3, 0.8):
+            same(f"mmr {kind} {d} {k}", lambda c: [p.id for p in c.query_points(name, query=m.NearestQuery(nearest=q, mmr=m.Mmr(diversity=d, candidates_limit=50)), using=u or None, limit=10).points])
+        ex = dict(positive=[1, 2, q], negative=[3, 7])
+        for st in ("best_score", "sum_scores"):
+            same(f"recommend {st} {kind} {k}", lambda c: c.query_points(name, query=m.RecommendQuery(recommend=m.RecommendInput(strategy=st, **ex)), using=u or None, limit=10))
+            same(f"recommend {st} negative {kind} {k}", lambda c: c.query_points(name, query=m.RecommendQuery(recommend=m.RecommendInput(strategy=st, negative=[3, q])), using=u or None, limit=10))
+        pairs = [m.ContextPair(positive=1, negative=2), m.ContextPair(positive=12, negative=q), m.ContextPair(positive=22, negative=6)]
+        same(f"discover {kind} {k}", lambda c: c.query_points(name, query=m.DiscoverQuery(discover=m.DiscoverInput(target=q, context=pairs)), using=u or None, limit=10))
+        same(f"context {kind} {k}", lambda c: [round(p.score, 3) for p in c.query_points(name, query=m.ContextQuery(context=pairs), using=u or None, limit=10).points])
+    same(f"recommend sparse {k}", lambda c: c.query_points("docs", query=m.RecommendQuery(recommend=m.RecommendInput(strategy="sum_scores", positive=[1, 2])), using="raw", limit=10))
+for c in (A, B):
+    c.delete_collection("multi")
 same("alias", lambda c: c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="docs", alias_name="live"))]))
 same("search alias", lambda c: c.query_points("live", query=v1, using="dense", limit=5))
 same("aliases", lambda c: c.get_aliases())

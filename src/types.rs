@@ -69,6 +69,8 @@ impl PointId {
 pub enum Vector {
     Dense(Vec<f32>),
     Sparse(Vec<u32>, Vec<f32>),
+    /// Rows of equal length, stored one after the other.
+    Multi(usize, Vec<f32>),
 }
 
 impl Vector {
@@ -76,12 +78,17 @@ impl Vector {
         let bad = |m: &str| ApiError::BadRequest(m.into());
         let floats = |v: &Value| -> ApiResult<Vec<f32>> {
             let list = v.as_array().ok_or_else(|| bad("vector must be a list of numbers"))?;
-            if list.first().is_some_and(Value::is_array) {
-                return Err(bad("multi-vectors are not supported"));
-            }
             let read = |x: &Value| x.as_f64().map(|x| x as f32).filter(|x| x.is_finite());
             list.iter().map(|x| read(x).ok_or_else(|| bad("vector must contain finite numbers"))).collect()
         };
+        if let Some(rows) = v.as_array().filter(|a| a.first().is_some_and(Value::is_array)) {
+            let rows: Vec<Vec<f32>> = rows.iter().map(floats).collect::<ApiResult<_>>()?;
+            let size = rows[0].len();
+            if size == 0 || rows.iter().any(|r| r.len() != size) {
+                return Err(bad("all rows of a multi-vector must have the same length"));
+            }
+            return Ok(Vector::Multi(size, rows.concat()));
+        }
         if v.is_array() {
             return Ok(Vector::Dense(floats(v)?));
         }
@@ -110,6 +117,7 @@ impl Vector {
         match self {
             Vector::Dense(v) => json!(v),
             Vector::Sparse(i, v) => json!({"indices": i, "values": v}),
+            Vector::Multi(size, v) => json!(v.chunks(*size).collect::<Vec<_>>()),
         }
     }
 }
@@ -128,9 +136,14 @@ impl Point {
         let mut out = (payload.len() as u32).to_le_bytes().to_vec();
         out.extend(payload);
         for (name, v) in &self.vectors {
+            let size;
             let (kind, ids, values): (u8, &[u32], &[f32]) = match v {
                 Vector::Dense(v) => (0, &[], v),
                 Vector::Sparse(i, v) => (1, i, v),
+                Vector::Multi(n, v) => {
+                    size = [*n as u32];
+                    (2, &size, v)
+                }
             };
             out.push(kind);
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -159,13 +172,20 @@ impl Point {
             let n = u16::from_le_bytes(take(&mut b, 2)?.try_into().ok()?) as usize;
             let name = String::from_utf8(take(&mut b, n)?.to_vec()).ok()?;
             let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().ok()?) as usize;
-            let ids = if kind == 1 {
-                words(take(&mut b, n * 4)?).map(u32::from_le_bytes).collect()
-            } else {
-                Vec::new()
+            let head = match kind {
+                1 => n,
+                2 => 1,
+                _ => 0,
             };
-            let values = words(take(&mut b, n * 4)?).map(f32::from_le_bytes).collect();
-            vectors.push((name, if kind == 1 { Vector::Sparse(ids, values) } else { Vector::Dense(values) }));
+            let ids: Vec<u32> = words(take(&mut b, head * 4)?).map(u32::from_le_bytes).collect();
+            let values: Vec<f32> = words(take(&mut b, n * 4)?).map(f32::from_le_bytes).collect();
+            let v = match kind {
+                0 => Vector::Dense(values),
+                1 => Vector::Sparse(ids, values),
+                2 if ids[0] > 0 => Vector::Multi(ids[0] as usize, values),
+                _ => return None,
+            };
+            vectors.push((name, v));
         }
         Some(Point { id, payload, vectors })
     }

@@ -2,17 +2,20 @@
 use crate::collection::{self, Change, Inner, Params};
 use crate::engine::{Engine, Error, Op, Options};
 use crate::filter::Filter;
+use crate::frame;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 const ALIASES: &[u8] = b"m/aliases";
 const META: &str = "m/collection/";
+/// Marks frames of a snapshot, version 1.
+const SNAPSHOT: u64 = 0x5653_4e41_5001;
 
 pub struct Collection {
     number: u64,
@@ -26,6 +29,7 @@ pub struct Collection {
 
 pub struct Db {
     engine: Engine,
+    pub snapshots: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
     aliases: RwLock<BTreeMap<String, String>>,
     admin: Mutex<u64>,
@@ -219,6 +223,8 @@ impl Db {
         let damaged = |k: &[u8]| Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)));
         let mut collections = BTreeMap::new();
         let mut aliases = BTreeMap::new();
+        let mut orphans = Vec::new();
+        let mut last = 0;
         let mut by_number: BTreeMap<u64, Arc<Collection>> = BTreeMap::new();
         for (k, v) in engine.take_values() {
             if k == ALIASES {
@@ -230,14 +236,24 @@ impl Db {
                 collections.insert(String::from_utf8_lossy(name).into_owned(), c);
             } else {
                 let number = k.get(2..10).map(|b| u64::from_be_bytes(b.try_into().unwrap()));
-                let c = number.and_then(|n| by_number.get(&n)).ok_or_else(|| damaged(&k))?;
+                let number = number.ok_or_else(|| damaged(&k))?;
+                let Some(c) = by_number.get(&number) else {
+                    // Left behind by an interrupted restore.
+                    orphans.push(Op::Delete(k));
+                    last = last.max(number);
+                    continue;
+                };
                 let p = PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, &v));
                 c.inner.write().apply(Change::Put(p.ok_or_else(|| damaged(&k))?));
             }
         }
-        let last = by_number.keys().last().copied().unwrap_or(0);
+        let last = last.max(by_number.keys().last().copied().unwrap_or(0));
+        for chunk in orphans.chunks(10_000) {
+            engine.write(chunk.to_vec())?;
+        }
         let db = Arc::new(Db {
             engine,
+            snapshots: dir.join("snapshots"),
             collections: RwLock::new(collections),
             aliases: RwLock::new(aliases),
             admin: Mutex::new(last),
@@ -295,6 +311,77 @@ impl Db {
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
         Ok(true)
+    }
+
+    /// Everything needed to rebuild the collection: checksummed frames, the
+    /// settings first, then the points, then their number.
+    pub fn export(&self, name: &str) -> ApiResult<Vec<u8>> {
+        let c = self.get(name)?;
+        let meta = c.meta();
+        let inner = c.inner.read();
+        let mut out = Vec::new();
+        frame::encode(&mut out, SNAPSHOT, &meta)?;
+        for slot in inner.scan(None, None) {
+            let p = inner.point(slot);
+            let mut row = Vec::new();
+            p.id.key(&mut row);
+            let mut row = [vec![row.len() as u8], row].concat();
+            row.extend(p.encode());
+            frame::encode(&mut out, SNAPSHOT, &row)?;
+        }
+        frame::encode(&mut out, SNAPSHOT, &(inner.len() as u64).to_le_bytes())?;
+        Ok(out)
+    }
+
+    /// Replaces or creates the collection. It becomes visible only when complete.
+    pub fn import(&self, name: &str, data: &[u8]) -> ApiResult<()> {
+        let damaged = || bad("the snapshot is damaged or of another format");
+        let mut frames = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let (kind, row, next) = frame::decode(data, at).ok_or_else(damaged)?;
+            if kind != SNAPSHOT {
+                return Err(damaged());
+            }
+            frames.push(row);
+            at = next;
+        }
+        let [meta, rows @ .., count] = &frames[..] else { return Err(damaged()) };
+        if *count != (rows.len() as u64).to_le_bytes() {
+            return Err(damaged());
+        }
+        let mut meta: Value = serde_json::from_slice(meta).map_err(|_| damaged())?;
+        let mut number = self.admin.lock();
+        if self.aliases.read().contains_key(name) {
+            return Err(ApiError::Conflict(format!("Wrong input: Alias `{name}` already exists!")));
+        }
+        *number += 1;
+        meta["number"] = json!(*number);
+        let c = Collection::new(&meta)?;
+        for rows in rows.chunks(500) {
+            let mut ops = Vec::new();
+            for row in rows {
+                let (id, point) = row
+                    .split_first()
+                    .and_then(|(n, r)| r.split_at_checked(*n as usize))
+                    .ok_or_else(damaged)?;
+                let p = PointId::from_key(id).and_then(|id| Point::decode(id, point)).ok_or_else(damaged)?;
+                ops.push(Op::Put(point_key(c.number, p.id), point.to_vec()));
+                c.inner.write().apply(Change::Put(p));
+            }
+            self.engine.write(ops)?;
+        }
+        let old = self.collections.read().get(name).cloned();
+        let mut dropped = old.as_ref().map(|o| o.dropped.lock());
+        self.engine.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        self.collections.write().insert(name.to_string(), Arc::new(c));
+        if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
+            **dropped = true;
+            let inner = old.inner.read();
+            let gone = inner.scan(None, None).map(|s| Op::Delete(point_key(old.number, inner.id(s))));
+            self.engine.write(gone.collect())?;
+        }
+        Ok(())
     }
 
     pub fn change_aliases(&self, actions: &Value) -> ApiResult<()> {

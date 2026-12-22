@@ -20,6 +20,8 @@ pub struct Params {
     pub ef_construct: usize,
     /// Vector data up to this many bytes is compared completely.
     pub full_scan: usize,
+    /// Points hold several vectors, compared by the sum of best matches.
+    pub multi: bool,
 }
 
 struct Dense {
@@ -64,6 +66,11 @@ struct Sparse {
     live: usize,
 }
 
+struct Multi {
+    params: Params,
+    vectors: Vec<Option<Vec<f32>>>,
+}
+
 struct Slot {
     id: PointId,
     payload: Payload,
@@ -74,6 +81,7 @@ pub struct Inner {
     slots: Vec<Option<Slot>>,
     dense: BTreeMap<String, Dense>,
     sparse: BTreeMap<String, Sparse>,
+    multi: BTreeMap<String, Multi>,
     pub schema: HashMap<String, String>,
 }
 
@@ -96,7 +104,16 @@ impl Inner {
         Inner {
             ids: BTreeMap::new(),
             slots: Vec::new(),
-            dense: dense.iter().map(|(n, p)| (n.clone(), Dense::new(p.clone()))).collect(),
+            dense: dense
+                .iter()
+                .filter(|(_, p)| !p.multi)
+                .map(|(n, p)| (n.clone(), Dense::new(p.clone())))
+                .collect(),
+            multi: dense
+                .iter()
+                .filter(|(_, p)| p.multi)
+                .map(|(n, p)| (n.clone(), Multi { params: p.clone(), vectors: Vec::new() }))
+                .collect(),
             sparse: sparse
                 .iter()
                 .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
@@ -120,8 +137,16 @@ impl Inner {
     /// Checks names and sizes, and normalises vectors where the metric needs it.
     pub fn prepare(&self, vectors: &mut [(String, Vector)]) -> ApiResult<()> {
         for (name, v) in vectors {
+            if let (true, Vector::Dense(row)) = (self.multi.contains_key(name), &*v) {
+                *v = Vector::Multi(row.len(), row.clone());
+            }
             match v {
                 Vector::Dense(v) => self.prepare_dense(name, v)?,
+                Vector::Multi(size, v) => {
+                    let p = &self.multi.get(name).ok_or_else(|| unknown(name))?.params;
+                    check(p.size, *size)?;
+                    v.chunks_mut(p.size).for_each(|row| p.distance.prepare(row));
+                }
                 Vector::Sparse(..) if self.sparse.contains_key(name) => {}
                 Vector::Sparse(..) => return Err(unknown(name)),
             }
@@ -130,12 +155,7 @@ impl Inner {
     }
 
     pub fn check_size(&self, name: &str, v: &[f32]) -> ApiResult<()> {
-        let size = self.dense.get(name).ok_or_else(|| unknown(name))?.params.size;
-        if v.len() != size {
-            let msg = format!("Wrong input: Vector dimension error: expected dim: {size}, got {}", v.len());
-            return Err(ApiError::BadRequest(msg));
-        }
-        Ok(())
+        check(self.dense.get(name).ok_or_else(|| unknown(name))?.params.size, v.len())
     }
 
     fn prepare_dense(&self, name: &str, v: &mut [f32]) -> ApiResult<()> {
@@ -145,11 +165,12 @@ impl Inner {
     }
 
     pub fn distance(&self, name: &str) -> Option<Distance> {
-        self.dense.get(name).map(|d| d.params.distance)
+        let dense = self.dense.get(name).map(|d| &d.params);
+        dense.or(self.multi.get(name).map(|x| &x.params)).map(|p| p.distance)
     }
 
     pub fn has_vector_name(&self, name: &str) -> bool {
-        self.dense.contains_key(name) || self.sparse.contains_key(name)
+        self.dense.contains_key(name) || self.sparse.contains_key(name) || self.multi.contains_key(name)
     }
 
     pub fn apply(&mut self, change: Change) {
@@ -174,6 +195,7 @@ impl Inner {
 
     fn kill(&mut self, slot: u32) {
         self.slots[slot as usize] = None;
+        self.multi.values_mut().for_each(|x| x.vectors[slot as usize] = None);
         for s in self.sparse.values_mut() {
             if let Some((terms, _)) = s.vectors[slot as usize].take() {
                 s.live -= 1;
@@ -207,6 +229,12 @@ impl Inner {
             }
             s.vectors.push(v);
         }
+        for (name, x) in &mut self.multi {
+            x.vectors.push(match find(name) {
+                Some(Vector::Multi(_, v)) => Some(v.clone()),
+                _ => None,
+            });
+        }
         self.ids.insert(p.id, slot);
         self.slots.push(Some(Slot { id: p.id, payload: p.payload }));
     }
@@ -217,7 +245,8 @@ impl Inner {
         if dead < 5000 || dead < self.ids.len() {
             return;
         }
-        let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).collect();
+        let multi = self.multi.iter().map(|(n, x)| (n.clone(), x.params.clone()));
+        let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).chain(multi).collect();
         let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
         let mut fresh = Inner::new(&dense, &sparse);
         fresh.schema = std::mem::take(&mut self.schema);
@@ -243,12 +272,15 @@ impl Inner {
         if let Some(d) = self.dense.get(name) {
             return d.present[slot as usize].then(|| Vector::Dense(d.at(slot).to_vec()));
         }
+        if let Some(x) = self.multi.get(name) {
+            return Some(Vector::Multi(x.params.size, x.vectors[slot as usize].clone()?));
+        }
         let (i, v) = self.sparse.get(name)?.vectors[slot as usize].clone()?;
         Some(Vector::Sparse(i, v))
     }
 
     pub fn vectors(&self, slot: u32) -> Vec<(String, Vector)> {
-        let names = self.dense.keys().chain(self.sparse.keys());
+        let names = self.dense.keys().chain(self.sparse.keys()).chain(self.multi.keys());
         names.filter_map(|n| Some((n.clone(), self.vector(slot, n)?))).collect()
     }
 
@@ -260,7 +292,10 @@ impl Inner {
         let Some(s) = &self.slots[slot as usize] else { return false };
         let has = |name: &str| match self.dense.get(name) {
             Some(d) => d.present[slot as usize],
-            None => self.sparse.get(name).is_some_and(|x| x.vectors[slot as usize].is_some()),
+            None => {
+                self.sparse.get(name).is_some_and(|x| x.vectors[slot as usize].is_some())
+                    || self.multi.get(name).is_some_and(|x| x.vectors[slot as usize].is_some())
+            }
         };
         let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.schema };
         f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
@@ -318,6 +353,13 @@ impl Inner {
         };
         let mut top = Top::new(k);
         match q {
+            Vector::Multi(..) => {
+                let mut q = [(name.to_string(), q.clone())];
+                self.prepare(&mut q)?;
+                let metric = self.multi[name].params.distance;
+                let found = self.rank(name, std::slice::from_ref(&q[0].1), k, allowed, |s| s[0])?;
+                Ok(found.into_iter().map(|(s, x)| (s, metric.score(x))).collect())
+            }
             Vector::Sparse(terms, weights) => {
                 let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
                 let mut scores: HashMap<u32, f32> = HashMap::new();
@@ -359,6 +401,64 @@ impl Inner {
                 }
                 Ok(top.finish().into_iter().map(|h| (h.1, metric.score(h.0))).collect())
             }
+        }
+    }
+
+    /// Best `k` points by any score computed from similarities to example vectors.
+    pub fn rank(
+        &self,
+        name: &str,
+        examples: &[Vector],
+        k: usize,
+        allowed: &Allowed,
+        score: impl Fn(&[f32]) -> f32,
+    ) -> ApiResult<Vec<(u32, f32)>> {
+        let mut top = Top::new(k);
+        let mut sims = vec![0.0; examples.len()];
+        for s in (0..self.slots.len() as u32).filter(|s| self.is_allowed(*s, allowed)) {
+            let Some(own) = self.vector_ref(name, s)? else { continue };
+            for (sim, e) in sims.iter_mut().zip(examples) {
+                *sim = self.similarity(name, e, &own);
+            }
+            top.add(Hit(score(&sims), s));
+        }
+        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+    }
+
+    fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
+        match &allowed.0 {
+            Some((mask, _)) => mask[s as usize],
+            None => self.slots[s as usize].is_some(),
+        }
+    }
+
+    fn vector_ref(&self, name: &str, slot: u32) -> ApiResult<Option<Raw<'_>>> {
+        let i = slot as usize;
+        if let Some(d) = self.dense.get(name) {
+            return Ok(d.present[i].then(|| Raw::Rows(d.at(slot))));
+        }
+        if let Some(x) = self.multi.get(name) {
+            return Ok(x.vectors[i].as_deref().map(Raw::Rows));
+        }
+        let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
+        Ok(s.vectors[i].as_ref().map(|(t, v)| Raw::Sparse(t, v)))
+    }
+
+    /// `a` must have been prepared for the vector `name`.
+    fn similarity(&self, name: &str, a: &Vector, b: &Raw) -> f32 {
+        match (a, b) {
+            (Vector::Sparse(t, v), Raw::Sparse(u, w)) => sparse_dot(t, v, u, w),
+            (Vector::Dense(a), Raw::Rows(b)) => self.dense[name].params.distance.sim(a, b),
+            (Vector::Multi(n, a), Raw::Rows(b)) => max_sim(self.multi[name].params.distance, *n, a, b),
+            _ => f32::NEG_INFINITY,
+        }
+    }
+
+    /// Similarity of two stored points.
+    pub fn between(&self, name: &str, a: u32, b: u32) -> f32 {
+        match (self.vector(a, name), self.vector_ref(name, b)) {
+            (Some(a), Ok(Some(b))) => self.similarity(name, &a, &b),
+            _ => f32::NEG_INFINITY,
         }
     }
 
@@ -412,12 +512,55 @@ impl Inner {
         }
     }
 
-    pub fn sparse_or_dense(&self, name: &str) -> ApiResult<bool> {
-        if self.sparse.contains_key(name) {
-            return Ok(true);
+    /// Turns a query into the kind of vector stored under `name`.
+    pub fn fit(&self, name: &str, q: Vector) -> ApiResult<Vector> {
+        if !self.has_vector_name(name) {
+            return Err(unknown(name));
         }
-        self.dense.get(name).map(|_| false).ok_or_else(|| unknown(name))
+        match q {
+            Vector::Dense(v) if self.multi.contains_key(name) => Ok(Vector::Multi(v.len(), v)),
+            Vector::Dense(_) if self.dense.contains_key(name) => Ok(q),
+            Vector::Sparse(..) if self.sparse.contains_key(name) => Ok(q),
+            Vector::Multi(..) if self.multi.contains_key(name) => Ok(q),
+            _ => Err(ApiError::BadRequest(format!(
+                "Wrong input: vector `{name}` is of another kind than the query"
+            ))),
+        }
     }
+}
+
+enum Raw<'a> {
+    Rows(&'a [f32]),
+    Sparse(&'a [u32], &'a [f32]),
+}
+
+fn check(expected: usize, got: usize) -> ApiResult<()> {
+    if expected == got {
+        return Ok(());
+    }
+    let msg = format!("Wrong input: Vector dimension error: expected dim: {expected}, got {got}");
+    Err(ApiError::BadRequest(msg))
+}
+
+fn max_sim(metric: Distance, size: usize, a: &[f32], b: &[f32]) -> f32 {
+    let best = |row: &[f32]| b.chunks(size).map(|x| metric.sim(row, x)).fold(f32::NEG_INFINITY, f32::max);
+    a.chunks(size).map(best).sum()
+}
+
+fn sparse_dot(t: &[u32], v: &[f32], u: &[u32], w: &[f32]) -> f32 {
+    let (mut i, mut j, mut sum) = (0, 0, 0.0);
+    while i < t.len() && j < u.len() {
+        match t[i].cmp(&u[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                sum += v[i] * w[j];
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    sum
 }
 
 struct Top {
@@ -464,8 +607,9 @@ pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
     let bad = |m: String| ApiError::BadRequest(m);
     let size = v["size"].as_u64().filter(|s| (1..=65536).contains(s));
     let name = v["distance"].as_str().unwrap_or_default();
-    if v.get("multivector_config").is_some_and(|x| !x.is_null()) {
-        return Err(bad("multi-vectors are not supported".into()));
+    let multi = v.get("multivector_config").is_some_and(|x| !x.is_null());
+    if multi && !matches!(name, "Cosine" | "Dot") {
+        return Err(bad("multi-vectors need the distance Cosine or Dot".into()));
     }
     let own =
         |k: &str, default: u64| v["hnsw_config"][k].as_u64().or(hnsw[k].as_u64()).unwrap_or(default) as usize;
@@ -478,6 +622,7 @@ pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
         },
         ef_construct: own("ef_construct", 100).clamp(4, 4096),
         full_scan: own("full_scan_threshold", FULL_SCAN_KB).saturating_mul(1024),
+        multi,
     })
 }
 

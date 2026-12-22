@@ -44,6 +44,15 @@ impl Distance {
         }
     }
 
+    /// The similarity behind a score; the inverse of `score`.
+    pub fn unscore(self, score: f32) -> f32 {
+        match self {
+            Distance::Cosine | Distance::Dot => score,
+            Distance::Euclid => -score * score,
+            Distance::Manhattan => -score,
+        }
+    }
+
     pub fn smaller_is_better(self) -> bool {
         matches!(self, Distance::Euclid | Distance::Manhattan)
     }

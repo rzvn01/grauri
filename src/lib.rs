@@ -8,6 +8,7 @@ mod frame;
 mod fsio;
 mod hnsw;
 mod query;
+pub mod snapshot;
 pub mod types;
 
 pub use engine::{Engine, Error, Op, Options, Result};
