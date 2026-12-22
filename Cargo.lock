@@ -223,6 +223,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "grauri"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "crc32fast",
+ "parking_lot",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -778,22 +794,6 @@ dependencies = [
  "getrandom",
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vecstore"
-version = "0.2.0"
-dependencies = [
- "axum",
- "chrono",
- "crc32fast",
- "parking_lot",
- "percent-encoding",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
 ]
 
 [[package]]

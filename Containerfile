@@ -3,12 +3,12 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
-RUN cargo build --release --locked --bin vecstore
+RUN cargo build --release --locked --bin grauri
 
 FROM scratch
-COPY --from=build /src/target/release/vecstore /vecstore
+COPY --from=build /src/target/release/grauri /grauri
 COPY LICENSE /LICENSE
-ENV VECSTORE_DATA=/data
+ENV GRAURI_DATA=/data
 USER 1000:1000
 EXPOSE 6333
-ENTRYPOINT ["/vecstore"]
+ENTRYPOINT ["/grauri"]

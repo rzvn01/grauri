@@ -2,31 +2,33 @@
 """Kills the server while clients write through the API, restarts it and checks
 every acknowledged change.
 
-usage: crash.py <vecstore binary> <directory> <seconds>
-       crash.py kube <namespace> <seconds>    deletes the pod vecstore-0 instead
-                (KUBECTL is the command, VECSTORE_API_KEY the key)"""
-import os, random, signal, subprocess, sys, threading, time
+usage: crash.py <grauri binary> <directory> <seconds>
+       crash.py kube <namespace> <seconds>    deletes the pod grauri-0 instead
+                (KUBECTL is the command, GRAURI_API_KEY the key)"""
+import atexit, os, random, signal, subprocess, sys, threading, time
 from qdrant_client import QdrantClient, models as m
 
 BIN, DIR, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 PORT, T = 7444, 4
-env = dict(os.environ, VECSTORE_DATA=DIR, VECSTORE_ADDRESS=f"127.0.0.1:{PORT}")
+env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}")
 acked, sent, rounds, end = [0] * T, [0] * T, 0, time.time() + SECONDS
+# Deletes that were sent, and those that were also acknowledged.
+tried, gone = [set() for _ in range(T)], [set() for _ in range(T)]
 
 
 def forward():
     """Kubernetes: wait for the pod and open a tunnel to it."""
     k = [os.environ.get("KUBECTL", "kubectl"), "-n", DIR]
-    subprocess.run(k + ["wait", "--for=condition=Ready", "pod/vecstore-0", "--timeout=120s"], stdout=subprocess.DEVNULL)
-    return subprocess.Popen(k + ["port-forward", "pod/vecstore-0", f"{PORT}:6333"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(k + ["wait", "--for=condition=Ready", "pod/grauri-0", "--timeout=120s"], stdout=subprocess.DEVNULL)
+    return subprocess.Popen(k + ["port-forward", "pod/grauri-0", f"{PORT}:6333"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def kill(p):
     if BIN == "kube":
         k = [os.environ.get("KUBECTL", "kubectl"), "-n", DIR]
-        uid = lambda: subprocess.run(k + ["get", "pod", "vecstore-0", "-o", "jsonpath={.metadata.uid}"], capture_output=True, text=True).stdout
+        uid = lambda: subprocess.run(k + ["get", "pod", "grauri-0", "-o", "jsonpath={.metadata.uid}"], capture_output=True, text=True).stdout
         old = uid()
-        subprocess.run(k + ["delete", "pod", "vecstore-0", "--grace-period=0", "--force"], capture_output=True)
+        subprocess.run(k + ["delete", "pod", "grauri-0", "--grace-period=0", "--force"], capture_output=True)
         while uid() in ("", old):
             time.sleep(0.2)
     p.send_signal(signal.SIGKILL)
@@ -35,8 +37,9 @@ def kill(p):
 
 def start():
     p = forward() if BIN == "kube" else subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL)
+    atexit.register(lambda: p.poll() is None and p.kill())
     c = QdrantClient(url=f"http://127.0.0.1:{PORT}", prefer_grpc=False, timeout=20, check_compatibility=False,
-                     api_key=os.environ.get("VECSTORE_API_KEY"))
+                     api_key=os.environ.get("GRAURI_API_KEY"))
     for _ in range(200):
         try:
             c.get_collections()
@@ -60,8 +63,10 @@ def write(c, t):
             pts = [m.PointStruct(id=i, vector=[float(n), i, 1, 0], payload={"n": n}) for i in ids]
             pts.append(m.PointStruct(id=10**6 * (t + 1) + n, vector=[1, 1, 1, 1], payload={"n": n}))
             c.upsert("crash", pts, wait=True)
-            # Two, because a crash may have come between the last write and its delete.
-            c.delete("crash", [10**6 * (t + 1) + n - 1, 10**6 * (t + 1) + max(n - 2, 0)], wait=True)
+            old = {n - 1, n - 2}
+            tried[t] |= old
+            c.delete("crash", [10**6 * (t + 1) + i for i in old], wait=True)
+            gone[t] |= old
             acked[t] = n
     except Exception:
         pass
@@ -84,8 +89,10 @@ while time.time() < end:
         n = values.pop()
         assert acked[t] <= n <= sent[t], f"acknowledged {acked[t]}, sent {sent[t]}, found {n}"
         assert all(r.vector == [float(n), r.id, 1, 0] for r in rows), "vector and payload differ"
-        tail = {r.id - 10**6 * (t + 1) for r in c.scroll("crash", limit=100, scroll_filter=m.Filter(must=[m.FieldCondition(key="n", range=m.Range(gte=0))]))[0] if r.id // 10**6 == t + 1}
-        assert tail <= {n - 1, n}, f"deleted points came back: {tail}, last {n}"
+        tail = {r.id - 10**6 * (t + 1) for r in c.scroll("crash", limit=100000, scroll_filter=m.Filter(must=[m.FieldCondition(key="n", range=m.Range(gte=0))]))[0] if r.id // 10**6 == t + 1}
+        assert not tail & gone[t], f"deleted points came back: {tail & gone[t]}, last {n}"
+        missing = set(range(1, n + 1)) - tried[t] - tail
+        assert not missing, f"points disappeared: {missing}, last {n}"
         sent[t] = acked[t] = n
     rounds += 1
 c.delete_collection("crash")

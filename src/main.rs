@@ -2,12 +2,12 @@ use axum::body::{to_bytes, Body};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use grauri::types::ApiError;
+use grauri::{api, db::Db, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use vecstore::types::ApiError;
-use vecstore::{api, db::Db, snapshot, Error};
 
 struct App {
     db: Arc<Db>,
@@ -46,8 +46,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     match path.as_str() {
         "/healthz" | "/livez" | "/readyz" => return "ok".into_response(),
         "/" => {
-            let v =
-                json!({"title": "vecstore", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
+            let v = json!({"title": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
             return reply(StatusCode::OK, &v);
         }
         _ => {}
@@ -153,13 +152,13 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
 
 fn metrics(app: &App) -> String {
     let mut out = format!(
-        "# TYPE vecstore_requests_total counter\nvecstore_requests_total {}\n# TYPE vecstore_request_failures_total counter\nvecstore_request_failures_total {}\n# TYPE vecstore_points gauge\n# TYPE vecstore_indexed_vectors gauge\n",
+        "# TYPE grauri_requests_total counter\ngrauri_requests_total {}\n# TYPE grauri_request_failures_total counter\ngrauri_request_failures_total {}\n# TYPE grauri_points gauge\n# TYPE grauri_indexed_vectors gauge\n",
         app.requests.load(Ordering::Relaxed), app.failures.load(Ordering::Relaxed));
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
             let inner = c.inner.read();
             let label = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            out += &format!("vecstore_points{{collection=\"{label}\"}} {}\nvecstore_indexed_vectors{{collection=\"{label}\"}} {}\n", inner.len(), inner.indexed());
+            out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", inner.len(), inner.indexed());
         }
     }
     out
@@ -176,17 +175,17 @@ async fn stop() {
 
 #[tokio::main]
 async fn main() {
-    let dir = env("VECSTORE_DATA").unwrap_or_else(|| "./data".into());
-    let address = env("VECSTORE_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
+    let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
+    let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();
     let db = Db::open(dir.as_ref()).unwrap_or_else(|e| {
         eprintln!("cannot open {dir}: {e}");
         std::process::exit(3);
     });
-    let limit = env("VECSTORE_MAX_BODY_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
+    let limit = env("GRAURI_MAX_BODY_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
     let app = Arc::new(App {
         db,
-        key: env("VECSTORE_API_KEY"),
+        key: env("GRAURI_API_KEY"),
         limit,
         requests: AtomicU64::new(0),
         failures: AtomicU64::new(0),

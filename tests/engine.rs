@@ -1,7 +1,7 @@
+use grauri::{Engine, Error, Op, Options};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use vecstore::{Engine, Error, Op, Options};
 
 fn put(k: &str, v: &str) -> Op {
     Op::Put(k.into(), v.into())

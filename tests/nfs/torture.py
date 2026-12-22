@@ -7,17 +7,17 @@ usage: torture.py <torture binary> <mode> <seconds> <workers>
   points    crash the writer at every critical step
   takeover  cut node1 from the network while node2 takes over
   pause     freeze the writer while the helper on another machine takes over
-  full      fill the disk under the writer (VECSTORE_ROOTS on a small file system)
+  full      fill the disk under the writer (GRAURI_ROOTS on a small file system)
   serve     helper for pause; listens on port 7400
 
-VECSTORE_ROOTS   the test directory as seen by two clients, comma separated
-VECSTORE_HELPER  address of the machine running "serve"
+GRAURI_ROOTS   the test directory as seen by two clients, comma separated
+GRAURI_HELPER  address of the machine running "serve"
 """
 import json, os, random, shutil, signal, socket, subprocess, sys, threading, time
 
 BIN, MODE, SECONDS, WORKERS = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 THREADS = 4
-ROOTS = os.environ.get("VECSTORE_ROOTS", "/mnt/node1,/mnt/node2").split(",")
+ROOTS = os.environ.get("GRAURI_ROOTS", "/mnt/node1,/mnt/node2").split(",")
 ROOTS = (ROOTS * 2)[:2]
 POINTS = ["claimed", "owner-written", "manifest-before-link", "manifest-after-link",
           "log-half-written", "log-before-sync", "log-after-sync", "segment-half-written",
@@ -27,7 +27,7 @@ failures, rounds, acked_total, lock, writers = [], 0, 0, threading.Lock(), []
 
 class Writer:
     def __init__(self, path, crash=None):
-        env = dict(os.environ, **({"VECSTORE_CRASH_AT": crash} if crash else {}))
+        env = dict(os.environ, **({"GRAURI_CRASH_AT": crash} if crash else {}))
         self.p = subprocess.Popen([BIN, "write", path, str(THREADS)], env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         writers.append(self.p)
@@ -140,7 +140,7 @@ def pause_worker(i, end):
         assert w.ready.wait(60), w.p.stderr.read()
         time.sleep(random.uniform(0.1, 1.5))
         w.p.send_signal(signal.SIGSTOP)
-        with socket.create_connection((os.environ["VECSTORE_HELPER"], 7400), 90) as s:
+        with socket.create_connection((os.environ["GRAURI_HELPER"], 7400), 90) as s:
             s.sendall((rel + "\n").encode())
             reply = json.loads(s.makefile().readline())
         if "error" in reply:

@@ -2,7 +2,7 @@
 # Creates an NFS 4.1 server and two independent clients (network namespaces
 # "node1" and "node2") on one Linux machine. Needs root.
 set -e
-EXPORT=/srv/vecstore-test
+EXPORT=/srv/grauri-test
 mkdir -p /etc/exports.d $EXPORT /mnt/node1 /mnt/node2
 modprobe -a nfs nfsd
 mountpoint -q /proc/fs/nfsd || mount -t nfsd nfsd /proc/fs/nfsd
@@ -21,9 +21,9 @@ for i in 1 2; do
     ip -n node$i link set eth0 up
     ip -n node$i link set lo up
     # Same hostname on both clients: without this the server sees one machine.
-    ip netns exec node$i sh -c "echo vecstore-node$i > /sys/fs/nfs/net/nfs_client/identifier"
+    ip netns exec node$i sh -c "echo grauri-node$i > /sys/fs/nfs/net/nfs_client/identifier"
 done
-echo "$EXPORT 10.213.0.0/16(rw,sync,no_subtree_check,no_root_squash,fsid=77)" > /etc/exports.d/vecstore.exports
+echo "$EXPORT 10.213.0.0/16(rw,sync,no_subtree_check,no_root_squash,fsid=77)" > /etc/exports.d/grauri.exports
 systemctl start rpcbind nfs-server
 exportfs -ra
 for i in 1 2; do

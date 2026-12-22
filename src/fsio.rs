@@ -4,14 +4,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-/// Aborts the process when `VECSTORE_CRASH_AT=<name>` or `<name>:<nth hit>` matches.
+/// Aborts the process when `GRAURI_CRASH_AT=<name>` or `<name>:<nth hit>` matches.
 pub fn crash_point(name: &str) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     static TARGET: OnceLock<Option<(String, u64)>> = OnceLock::new();
     static HITS: AtomicU64 = AtomicU64::new(0);
     let target = TARGET.get_or_init(|| {
-        let raw = std::env::var("VECSTORE_CRASH_AT").ok()?;
+        let raw = std::env::var("GRAURI_CRASH_AT").ok()?;
         Some(match raw.split_once(':') {
             Some((n, c)) => (n.to_string(), c.parse().unwrap_or(1)),
             None => (raw, 1),

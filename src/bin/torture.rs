@@ -1,9 +1,9 @@
 //! Test helper. `write <dir> <threads>` writes numbered batches forever and
 //! prints `S <thread> <n>` before and `A <thread> <n>` after each acknowledged
 //! one. `check <dir>` recovers and prints the last batch of every thread.
+use grauri::{Engine, Op, Options};
 use std::io::Write;
 use std::sync::Arc;
-use vecstore::{Engine, Op, Options};
 
 fn options() -> Options {
     Options { flush_bytes: 64 << 10, max_segments: 4, ..Options::default() }

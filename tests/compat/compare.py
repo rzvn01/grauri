@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Sends the same requests to a reference server and to vecstore and compares
-the answers. usage: compare.py <reference url> <vecstore url>
-VECSTORE_API_KEY is sent to the second one."""
+"""Sends the same requests to a reference server and to grauri and compares
+the answers. usage: compare.py <reference url> <grauri url>
+GRAURI_API_KEY is sent to the second one."""
 import os, random, sys, uuid, warnings
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
 A = QdrantClient(url=sys.argv[1], prefer_grpc=False, timeout=60)
-B = QdrantClient(url=sys.argv[2], prefer_grpc=False, timeout=60, api_key=os.environ.get("VECSTORE_API_KEY"))
+B = QdrantClient(url=sys.argv[2], prefer_grpc=False, timeout=60, api_key=os.environ.get("GRAURI_API_KEY"))
 R = random.Random(7)
 N, DIM = 1500, 24
 passed, failed = 0, []
@@ -65,7 +65,7 @@ def same(name, f):
         passed += 1
     else:
         failed.append(name)
-        print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   vecstore  {str(b)[:420]}")
+        print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   grauri  {str(b)[:420]}")
 
 
 F, C = m.Filter, m.FieldCondition
