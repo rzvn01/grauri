@@ -41,6 +41,14 @@ fn unsupported<T>(what: &str) -> Result<T, Status> {
     Err(Status::invalid_argument(format!("{what} is not supported")))
 }
 
+/// Points would end up in the wrong place if this was ignored.
+fn no_shard_key(key: &Option<ShardKeySelector>) -> Result<(), Status> {
+    match key {
+        Some(k) if !k.shard_keys.is_empty() => unsupported("`shard_key_selector`"),
+        _ => Ok(()),
+    }
+}
+
 impl Service {
     async fn call(
         &self,
@@ -155,6 +163,7 @@ impl Service {
     }
 
     async fn matrix(&self, r: SearchMatrixPoints, kind: &str) -> Result<(Json, f64), Status> {
+        no_shard_key(&r.shard_key_selector)?;
         let path = ["collections", &r.collection_name, "points", "search", "matrix", kind];
         let body =
             json!({"filter": filter(r.filter)?, "sample": r.sample, "limit": r.limit, "using": r.using});
@@ -646,6 +655,7 @@ fn prefetch(list: Vec<PrefetchQuery>) -> Result<Vec<Json>, Status> {
 }
 
 fn query_body(q: QueryPoints) -> Result<Json, Status> {
+    no_shard_key(&q.shard_key_selector)?;
     Ok(
         json!({"lookup_from": lookup_from(q.lookup_from), "prefetch": prefetch(q.prefetch)?, "query": from_query(q.query)?, "using": q.using,
         "filter": filter(q.filter)?, "params": params(q.params)?, "score_threshold": q.score_threshold,
@@ -662,6 +672,7 @@ fn old_vector(data: Vec<f32>, indices: Option<SparseIndices>) -> Json {
 }
 
 fn search_body(s: SearchPoints) -> Result<Json, Status> {
+    no_shard_key(&s.shard_key_selector)?;
     Ok(
         json!({"query": old_vector(s.vector, s.sparse_indices), "using": s.vector_name, "filter": filter(s.filter)?,
         "limit": s.limit, "offset": s.offset, "params": params(s.params)?, "score_threshold": s.score_threshold,
@@ -678,6 +689,7 @@ fn examples(ids_: Vec<PointId>, vectors: Vec<Vector>) -> Result<Vec<Json>, Statu
 }
 
 fn recommend_body(r: RecommendPoints) -> Result<Json, Status> {
+    no_shard_key(&r.shard_key_selector)?;
     let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
         "negative": examples(r.negative, r.negative_vectors)?, "strategy": strategy(r.strategy)}});
     Ok(
@@ -695,6 +707,7 @@ fn example(v: Option<VectorExample>) -> Result<Json, Status> {
 }
 
 fn discover_body(d: DiscoverPoints) -> Result<Json, Status> {
+    no_shard_key(&d.shard_key_selector)?;
     let pair = |p: ContextExamplePair| {
         Ok(json!({"positive": example(p.positive)?, "negative": example(p.negative)?}))
     };
@@ -905,12 +918,39 @@ fn to_hnsw(h: &Json) -> Option<HnswConfigDiff> {
     })
 }
 
+fn to_quantization(q: &Json) -> Option<QuantizationConfig> {
+    use quantization_config::Quantization::*;
+    let place = |v: &Json, names: &[&str]| names.iter().position(|n| v == n).map(|i| i as i32);
+    let (kind, v) = q.as_object()?.iter().find(|(_, v)| v.is_object())?;
+    let found = match kind.as_str() {
+        "scalar" => Scalar(ScalarQuantization {
+            r#type: QuantizationType::Int8 as i32,
+            quantile: v["quantile"].as_f64().map(|q| q as f32),
+            ..ScalarQuantization::default()
+        }),
+        "product" => Product(ProductQuantization {
+            compression: place(&v["compression"], &["x4", "x8", "x16", "x32", "x64"])?,
+            ..ProductQuantization::default()
+        }),
+        "binary" => Binary(BinaryQuantization {
+            encoding: place(&v["encoding"], &["one_bit", "two_bits", "one_and_half_bits"]),
+            ..BinaryQuantization::default()
+        }),
+        _ => Turboquant(TurboQuantization {
+            bits: place(&v["bits"], &["bits1", "bits1_5", "bits2", "bits4", "bits8"]),
+            ..TurboQuantization::default()
+        }),
+    };
+    Some(QuantizationConfig { quantization: Some(found) })
+}
+
 fn to_vector_params(v: &Json) -> VectorParams {
     VectorParams {
         size: v["size"].as_u64().unwrap_or_default(),
         distance: Distance::from_str_name(v["distance"].as_str().unwrap_or_default()).unwrap_or_default()
             as i32,
         hnsw_config: to_hnsw(&v["hnsw_config"]),
+        quantization_config: to_quantization(&v["quantization_config"]),
         on_disk: v["on_disk"].as_bool(),
         datatype: v["datatype"]
             .as_str()
@@ -964,6 +1004,7 @@ fn collection_info(v: &Json) -> CollectionInfo {
         optimizer_status: Some(OptimizerStatus { ok: true, error: String::new() }),
         segments_count: 1,
         config: Some(CollectionConfig {
+            quantization_config: to_quantization(&v["config"]["quantization_config"]),
             params: Some(CollectionParams {
                 shard_number: 1,
                 on_disk_payload: false,
@@ -1136,17 +1177,20 @@ impl collections_server::Collections for Service {
 #[tonic::async_trait]
 impl points_server::Points for Service {
     async fn upsert(&self, r: Request<UpsertPoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let body = json!({"points": structs(r.points)?, "update_filter": filter(r.update_filter)?, "update_mode": mode(r.update_mode)});
         self.points("PUT", &r.collection_name, &["points"], r.wait, body).await
     }
 
     async fn delete(&self, r: Request<DeletePoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         self.points("POST", &r.collection_name, &["points", "delete"], r.wait, selector(r.points)?).await
     }
 
     async fn get(&self, r: Request<GetPoints>) -> Reply<GetResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"ids": ids(r.ids)?, "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
@@ -1155,12 +1199,14 @@ impl points_server::Points for Service {
     }
 
     async fn update_vectors(&self, r: Request<UpdatePointVectors>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let body = json!({"points": point_vectors(r.points)?, "update_filter": filter(r.update_filter)?});
         self.points("PUT", &r.collection_name, &["points", "vectors"], r.wait, body).await
     }
 
     async fn delete_vectors(&self, r: Request<DeletePointVectors>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let names = r.vectors.map(|v| v.names).unwrap_or_default();
         let body = with(selector(r.points_selector)?, json!({"vector": names}));
@@ -1168,24 +1214,28 @@ impl points_server::Points for Service {
     }
 
     async fn set_payload(&self, r: Request<SetPayloadPoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let body = with(selector(r.points_selector)?, json!({"payload": from_map(r.payload), "key": r.key}));
         self.points("POST", &r.collection_name, &["points", "payload"], r.wait, body).await
     }
 
     async fn overwrite_payload(&self, r: Request<SetPayloadPoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let body = with(selector(r.points_selector)?, json!({"payload": from_map(r.payload), "key": r.key}));
         self.points("PUT", &r.collection_name, &["points", "payload"], r.wait, body).await
     }
 
     async fn delete_payload(&self, r: Request<DeletePayloadPoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         let body = with(selector(r.points_selector)?, json!({"keys": r.keys}));
         self.points("POST", &r.collection_name, &["points", "payload", "delete"], r.wait, body).await
     }
 
     async fn clear_payload(&self, r: Request<ClearPayloadPoints>) -> Reply<PointsOperationResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         let r = r.into_inner();
         self.points("POST", &r.collection_name, &["points", "payload", "clear"], r.wait, selector(r.points)?)
             .await
@@ -1231,6 +1281,7 @@ impl points_server::Points for Service {
     }
 
     async fn search_groups(&self, r: Request<SearchPointGroups>) -> Reply<SearchGroupsResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"with_lookup": with_lookup(r.with_lookup), "query": old_vector(r.vector, r.sparse_indices), "using": r.vector_name,
@@ -1242,6 +1293,7 @@ impl points_server::Points for Service {
     }
 
     async fn scroll(&self, r: Request<ScrollPoints>) -> Reply<ScrollResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let offset = r.offset.map(from_id).transpose()?;
@@ -1276,6 +1328,7 @@ impl points_server::Points for Service {
     }
 
     async fn recommend_groups(&self, r: Request<RecommendPointGroups>) -> Reply<RecommendGroupsResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
@@ -1305,6 +1358,7 @@ impl points_server::Points for Service {
     }
 
     async fn count(&self, r: Request<CountPoints>) -> Reply<CountResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let path = ["collections", &r.collection_name, "points", "count"];
@@ -1343,6 +1397,7 @@ impl points_server::Points for Service {
     }
 
     async fn query_groups(&self, r: Request<QueryPointGroups>) -> Reply<QueryGroupsResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"with_lookup": with_lookup(r.with_lookup), "lookup_from": lookup_from(r.lookup_from), "prefetch": prefetch(r.prefetch)?, "query": from_query(r.query)?, "using": r.using,
@@ -1354,6 +1409,7 @@ impl points_server::Points for Service {
     }
 
     async fn facet(&self, r: Request<FacetCounts>) -> Reply<FacetResponse> {
+        no_shard_key(&r.get_ref().shard_key_selector)?;
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"key": r.key, "filter": filter(r.filter)?, "limit": r.limit});
@@ -1471,10 +1527,23 @@ impl snapshots_server::Snapshots for Service {
         Ok(Response::new(DeleteSnapshotResponse { time }))
     }
 
-    unavailable! {
-        create_full(CreateFullSnapshotRequest) -> CreateSnapshotResponse;
-        list_full(ListFullSnapshotsRequest) -> ListSnapshotsResponse;
-        delete_full(DeleteFullSnapshotRequest) -> DeleteSnapshotResponse;
+    async fn create_full(&self, _: Request<CreateFullSnapshotRequest>) -> Reply<CreateSnapshotResponse> {
+        let (v, time) = self.call("POST", &["snapshots"], None, Json::Null).await?;
+        Ok(Response::new(CreateSnapshotResponse { snapshot_description: Some(snapshot(&v)), time }))
+    }
+
+    async fn list_full(&self, _: Request<ListFullSnapshotsRequest>) -> Reply<ListSnapshotsResponse> {
+        let (v, time) = self.call("GET", &["snapshots"], None, Json::Null).await?;
+        Ok(Response::new(ListSnapshotsResponse {
+            snapshot_descriptions: list(&v).iter().map(snapshot).collect(),
+            time,
+        }))
+    }
+
+    async fn delete_full(&self, r: Request<DeleteFullSnapshotRequest>) -> Reply<DeleteSnapshotResponse> {
+        let path = ["snapshots", &r.get_ref().snapshot_name];
+        let (_, time) = self.call("DELETE", &path, None, Json::Null).await?;
+        Ok(Response::new(DeleteSnapshotResponse { time }))
     }
 }
 

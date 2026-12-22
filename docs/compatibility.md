@@ -13,6 +13,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Data types and quantization | `float32`, `float16`, `uint8`; scalar, product, binary and turbo |
 | Points | Upsert (also insert only, update only and with a filter), delete, retrieve, scroll, count, facets, batches |
 | Payload | Set, overwrite, delete keys, clear; indexes for keyword, integer, float, bool, datetime, uuid, geo and text |
+| Snapshots | Of one collection and of the whole storage: create, list, delete, download |
 | Queries | Nearest, recommend (all strategies), discover, context, order by, random sample, MMR, formula, relevance feedback, `text` (BM25), prefetch at any depth; examples from another collection (`lookup_from`), IDF statistics of a part of the points (`idf`), batches in which a query can fail alone (`on_error`) |
 | Groups | By a payload field, with data from another collection (`with_lookup`) |
 | Distance matrix | Pairs and offsets |
@@ -28,11 +29,11 @@ These requests get an error that names the feature:
 
 - Splitting a collection across nodes, shard keys and moving shards
 - Models other than `qdrant/bm25`
-- Snapshots of the whole storage; use backups instead
 
 ## Differences
 
-- Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data, scroll through the points and upsert them.
+- A snapshot of the whole storage is restored while Grauri runs: `PUT /snapshots/recover` with `{"location": "file:///data/snapshots/<name>"}`, or as an upload to `POST /snapshots/upload`. Existing collections are only overwritten with `"replace": true` or `?replace=true`.
+- Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data in either direction, use `grauri copy <from> <to>`, see [Technical notes](technical.md#moving-data).
 - Writes are always durable when the answer arrives, also without `wait=true`.
 - `consistency` in the query of a REST request, as gRPC metadata, or `read_consistency` in a gRPC message, with any value: the leader answers.
 - All quantization methods use the same kind of codes, with 8, 4, 2 or 1 bits per dimension: scalar 8, binary 1 or 2, turbo 1 to 8, product the size that was asked for, at most x32. With the distance Manhattan, always 8. Searches compare the best candidates again with the original vectors unless `rescore` is `false`.

@@ -8,11 +8,12 @@ use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, db::Db, grpc, s3, snapshot, Error};
+use grauri::{api, copy, db::Db, grpc, s3, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::AsyncWriteExt;
 
 /// The allocator of musl is slow with many threads.
 #[global_allocator]
@@ -82,7 +83,8 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
-    let file = path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload"));
+    let file =
+        path.contains("/snapshots/") && (method == "GET" || (method == "POST" && path.ends_with("/upload")));
     if file || path == "/metrics" {
         let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -153,40 +155,109 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     reply(code, &json!({"status": {"error": msg}, "time": time}))
 }
 
+/// A file, read piece by piece while it is sent.
+struct FileBody(tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>);
+
+impl FileBody {
+    fn open(path: &std::path::Path) -> std::io::Result<(FileBody, u64)> {
+        let mut f = std::fs::File::open(path)?;
+        let size = f.metadata()?.len();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::task::spawn_blocking(move || loop {
+            let mut part = vec![0; 256 << 10];
+            let sent = match std::io::Read::read(&mut f, &mut part) {
+                Ok(0) => return,
+                Ok(n) => {
+                    part.truncate(n);
+                    tx.blocking_send(Ok(part.into()))
+                }
+                Err(e) => tx.blocking_send(Err(e)),
+            };
+            if sent.is_err() {
+                return;
+            }
+        });
+        Ok((FileBody(rx), size))
+    }
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        c: &mut std::task::Context,
+    ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
+        self.0.poll_recv(c).map(|part| part.map(|p| p.map(hyper::body::Frame::data)))
+    }
+}
+
 /// Snapshots are sent and received as files instead of JSON.
 async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Instant) -> Response {
     let error = |code: StatusCode, m: String| reply(code, &json!({"status": {"error": m}}));
     let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
-    let [_, collection, _, file] = &parts[..] else {
-        return error(StatusCode::NOT_FOUND, "unknown path".into());
+    let (collection, file) = match &parts[..] {
+        [a, c, b, file] if a == "collections" && b == "snapshots" => (Some(c.clone()), file),
+        [a, file] if a == "snapshots" => (None, file),
+        _ => return error(StatusCode::NOT_FOUND, "unknown path".into()),
     };
     if req.method() == "GET" {
-        let found = snapshot::path(&app.db, collection, file).ok();
-        let Some(data) = found.and_then(|p| std::fs::read(p).ok()) else {
+        let found = snapshot::path(&app.db, collection.as_deref(), file).ok();
+        let Some((data, size)) = found.and_then(|p| FileBody::open(&p).ok()) else {
             return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
         };
-        return ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response();
+        let head = [
+            (header::CONTENT_TYPE, "application/octet-stream".into()),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ];
+        return (head, Body::new(data)).into_response();
     }
+    let replace = req.uri().query().is_some_and(|q| q.split('&').any(|p| p == "replace=true"));
     let Ok(mut form) = Multipart::from_request(req, &()).await else {
         return error(StatusCode::BAD_REQUEST, "a multipart form is required".into());
     };
-    while let Ok(Some(field)) = form.next_field().await {
+    while let Ok(Some(mut field)) = form.next_field().await {
         if field.name() != Some("snapshot") {
             continue;
         }
-        let Ok(data) = field.bytes().await else { break };
-        let (work, name) = (app.clone(), collection.clone());
-        return match tokio::task::spawn_blocking(move || work.db.import(&name, &data)).await {
-            Ok(Ok(())) => {
+        // Large files must not fill the memory.
+        let Ok(dir) = app.db.scratch("upload") else {
+            return error(StatusCode::INSUFFICIENT_STORAGE, "the upload cannot be stored".into());
+        };
+        let to = dir.path().join("snapshot");
+        let Ok(mut out) = tokio::fs::File::create(&to).await else { break };
+        loop {
+            match field.chunk().await {
+                Ok(Some(part)) => {
+                    if let Err(e) = out.write_all(&part).await {
+                        return error(StatusCode::INSUFFICIENT_STORAGE, format!("storing the upload: {e}"));
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "the upload is incomplete".into()),
+            }
+        }
+        if let Err(e) = out.flush().await {
+            return error(StatusCode::INSUFFICIENT_STORAGE, format!("storing the upload: {e}"));
+        }
+        let work = app.clone();
+        let read = move || {
+            let done = snapshot::read(&work.db, collection.as_deref(), &to, replace);
+            drop(dir);
+            done
+        };
+        return match tokio::task::spawn_blocking(read).await {
+            Ok(Ok(v)) => {
                 let time = start.elapsed().as_secs_f64();
-                reply(StatusCode::OK, &json!({"result": true, "status": "ok", "time": time}))
+                reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}))
             }
             Ok(Err(ApiError::Standby)) => elsewhere("no"),
             Ok(Err(ApiError::Storage(Error::Fenced))) if app.db.ha.is_some() => elsewhere("maybe"),
             Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
+            Ok(Err(ApiError::Conflict(m))) => error(StatusCode::CONFLICT, m),
             Ok(Err(
                 ApiError::BadRequest(m)
-                | ApiError::Conflict(m)
                 | ApiError::NotFound(m)
                 | ApiError::Outside(m)
                 | ApiError::Unauthorized(m)
@@ -273,6 +344,15 @@ async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Optio
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("copy") => match copy::run(&args[1..]).await {
+            Ok(()) => return,
+            Err(e) => fail(e, 1),
+        },
+        Some(_) => fail(copy::USAGE, 2),
+    }
     let tokens = match env("GRAURI_TOKENS").as_deref() {
         None | Some("false") => false,
         Some("true") => true,

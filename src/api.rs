@@ -132,7 +132,7 @@ fn info(c: &Collection) -> Value {
             "optimizer_config": {"deleted_threshold": 0.5, "vacuum_min_vector_number": 5000,
                 "default_segment_number": 1, "flush_interval_sec": 0},
             "wal_config": {"wal_capacity_mb": 64, "wal_segments_ahead": 0},
-            "quantization_config": g["quantization_config"]},
+            "quantization_config": g["quantization_config"], "metadata": g["metadata"]},
         "payload_schema": schema})
 }
 
@@ -274,11 +274,19 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["backups"]) => backup(db)?.list()?,
         ("POST", ["backups"]) => backup(db)?.run(db)?,
         ("POST", ["backups", "restore"]) => backup(db)?.restore(db, &body)?,
-        ("GET", ["collections", c, "snapshots"]) => snapshot::list(db, c)?,
-        ("POST", ["collections", c, "snapshots"]) => snapshot::create(db, c)?,
-        ("DELETE", ["collections", c, "snapshots", file]) => snapshot::delete(db, c, file)?,
+        ("GET", ["snapshots"]) => snapshot::list(db, None)?,
+        ("POST", ["snapshots"]) => snapshot::create(db, None)?,
+        ("DELETE", ["snapshots", file]) => snapshot::delete(db, None, file)?,
+        ("PUT", ["snapshots", "recover"]) => {
+            let from = body["location"].as_str().ok_or_else(|| bad("`location` is required"))?;
+            snapshot::recover(db, None, from, body["replace"] == json!(true))?
+        }
+        ("GET", ["collections", c, "snapshots"]) => snapshot::list(db, Some(c))?,
+        ("POST", ["collections", c, "snapshots"]) => snapshot::create(db, Some(c))?,
+        ("DELETE", ["collections", c, "snapshots", file]) => snapshot::delete(db, Some(c), file)?,
         ("PUT", ["collections", c, "snapshots", "recover"]) => {
-            snapshot::recover(db, c, body["location"].as_str().ok_or_else(|| bad("`location` is required"))?)?
+            let from = body["location"].as_str().ok_or_else(|| bad("`location` is required"))?;
+            snapshot::recover(db, Some(c), from, true)?
         }
         ("GET", ["collections", c, "points", id]) => {
             let v = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));

@@ -274,7 +274,7 @@ impl S3 {
 }
 
 #[allow(deprecated)] // See `access.rs`.
-fn roots(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+pub fn roots(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     let mut store = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     if let Some(file) = ca {
         let fail = |e: &dyn std::fmt::Display| format!("{file}: {e}");
@@ -289,8 +289,8 @@ fn roots(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
 }
 
 #[derive(Clone)]
-struct Connector {
-    tls: Arc<rustls::ClientConfig>,
+pub struct Connector {
+    pub tls: Arc<rustls::ClientConfig>,
 }
 
 impl tower::Service<Uri> for Connector {

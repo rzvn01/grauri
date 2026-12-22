@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Backup and restore. usage: snapshots.py <url>"""
-import sys, requests
+import sys, threading, time, requests
 from qdrant_client import QdrantClient, models as m
 url = sys.argv[1]
 c = QdrantClient(url=url, prefer_grpc=False)
@@ -43,6 +43,44 @@ assert everything("snap2") == before, "a rejected snapshot changed data"
 for p in ("..%2f..%2fOWNER", "..%2fsnap%2f" + s.name, "OWNER"):
     assert requests.get(f"{url}/collections/snap/snapshots/{p}").status_code == 404
 assert c.delete_snapshot("snap", s.name) and c.list_snapshots("snap") == []
-for n in ("snap", "snap2"):
-    c.delete_collection(n)
+# All collections in one file, also while data changes.
+c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="snap", alias_name="nick"))])
+c.create_collection("empty", vectors_config={})
+c.create_vector_name("snap2", "later", m.SparseVectorNameConfig(sparse=m.SparseVectorConfig()))
+c.delete_vector_name("snap2", "s")
+kept = {n: everything(n) for n in ("snap", "snap2", "empty")}
+stop, n = threading.Event(), [0]
+
+
+def change():
+    while not stop.is_set():
+        n[0] += 1
+        c.upsert("moving", [m.PointStruct(id=i, vector={}, payload={"v": n[0]}) for i in range(300)], wait=True)
+
+
+c.create_collection("moving", vectors_config={})
+t = threading.Thread(target=change)
+t.start()
+time.sleep(0.5)
+full = c.create_full_snapshot()
+stop.set()
+t.join()
+assert full.name in [x.name for x in c.list_full_snapshots()] and n[0] > 3
+data = requests.get(f"{url}/snapshots/{full.name}").content
+assert len(data) == full.size
+send = lambda content, how="": requests.post(f"{url}/snapshots/upload{how}", files={"snapshot": ("x", content)})
+assert send(data).status_code == 409, "existing collections must be safe"
+for x in ("snap", "snap2", "empty", "moving"):
+    c.delete_collection(x)
+for bad in (data[:-1], data[: len(data) // 2], b""):
+    assert send(bad, "?replace=true").status_code == 400
+r = send(data, "?replace=true")
+assert r.status_code == 200, r.text
+assert {x: everything(x) for x in kept} == kept and c.count("nick").count == 1200, "restored storage differs"
+assert len({p.payload["v"] for p in everything("moving")}) == 1, "not a single moment"
+r = requests.put(f"{url}/snapshots/recover", json={"location": f"file:///data/snapshots/{full.name}", "replace": True})
+assert r.status_code == 200 and {x: everything(x) for x in kept} == kept, r.text
+assert c.delete_full_snapshot(full.name) and full.name not in [x.name for x in c.list_full_snapshots()]
+for x in ("snap", "snap2", "empty", "moving"):
+    c.delete_collection(x)
 print("snapshots ok")

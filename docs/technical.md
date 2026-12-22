@@ -133,3 +133,15 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/clients` | The official clients for Go, Rust and JavaScript |
 
 The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
+
+## Moving data
+
+`grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
+
+```sh
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri copy http://qdrant:6333 http://grauri:6333
+```
+
+Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
+
+A snapshot of Qdrant can be moved the same way: start a temporary Qdrant with it (`qdrant --snapshot <file>:<collection>`) and copy from there.

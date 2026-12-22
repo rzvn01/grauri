@@ -20,6 +20,10 @@ const ALIASES: &[u8] = b"m/aliases";
 const META: &str = "m/collection/";
 /// Marks frames of a snapshot, version 1.
 const SNAPSHOT: u64 = 0x5653_4e41_5001;
+/// Starts a collection in a snapshot of several.
+const SECTION: u64 = 0x5653_4e41_5002;
+/// Names and aliases, at the start of a snapshot of several.
+const CONTENTS: u64 = 0x5653_4e41_5003;
 
 pub struct Collection {
     number: u64,
@@ -77,6 +81,20 @@ impl Restore {
         Ok(())
     }
 
+    /// Removes what was already written.
+    fn abort(self, db: &Db) {
+        let inner = self.collection.inner.read();
+        let gone: Vec<Op> = inner
+            .scan(None, None)
+            .map(|s| Op::Delete(point_key(self.collection.number, inner.id(s))))
+            .collect();
+        for part in gone.chunks(10_000) {
+            if db.write(part.to_vec()).is_err() {
+                return;
+            }
+        }
+    }
+
     fn finish(self, db: &Db) -> ApiResult<()> {
         let Restore { name, collection: c, ops, .. } = self;
         if !ops.is_empty() {
@@ -116,6 +134,9 @@ pub struct Db {
 fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
 }
+
+/// Appends a frame of a kind to a snapshot.
+type PutFrame<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), Error>;
 
 type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
 
@@ -908,54 +929,179 @@ impl Db {
         Ok(true)
     }
 
-    /// Everything needed to rebuild the collection: checksummed frames, the
-    /// settings first, then the points, then their number.
-    pub fn export(&self, name: &str) -> ApiResult<Vec<u8>> {
-        let c = self.get(name)?;
-        let inner = c.inner.read();
-        let meta = c.meta_of(&inner);
-        let mut out = Vec::new();
-        frame::encode(&mut out, SNAPSHOT, &meta)?;
-        for slot in inner.scan(None, None) {
-            let p = inner.point(slot);
-            let mut row = Vec::new();
-            p.id.key(&mut row);
-            let mut row = [vec![row.len() as u8], row].concat();
-            row.extend(c.encode(&p));
-            frame::encode(&mut out, SNAPSHOT, &row)?;
+    /// Writes one collection, or all of them with the aliases. The contents are those
+    /// of a single moment; nobody has to wait.
+    ///
+    /// For each collection: checksummed frames, the settings first, then the points,
+    /// then their number.
+    pub fn export(&self, only: Option<&str>, out: &mut impl std::io::Write) -> ApiResult<()> {
+        let only = match only {
+            Some(name) => {
+                self.get(name)?;
+                Some(self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string()))
+            }
+            None => None,
+        };
+        let moment = self.freeze()?;
+        let mut put = |kind: u64, payload: &[u8]| -> Result<(), Error> {
+            let mut raw = Vec::with_capacity(payload.len() + frame::HEADER);
+            frame::encode(&mut raw, kind, payload)?;
+            Ok(out.write_all(&raw)?)
+        };
+        let (mut metas, mut aliases) = (BTreeMap::new(), None);
+        let mut listed = only.is_some();
+        let contents = |metas: &BTreeMap<u64, (String, Vec<u8>)>, aliases: &Option<Vec<u8>>| {
+            let aliases: Value = aliases.as_ref().map_or(Ok(json!({})), |a| serde_json::from_slice(a))?;
+            let names: Vec<&String> = metas.values().map(|m| &m.0).collect();
+            serde_json::to_vec(&json!({"collections": names, "aliases": aliases}))
+        };
+        // The collection that is being written, and how many points it has so far.
+        let mut open: Option<(u64, u64)> = None;
+        let start = |put: PutFrame, name: &String, meta: &Vec<u8>| {
+            if only.is_none() {
+                put(SECTION, name.as_bytes())?;
+            }
+            put(SNAPSHOT, meta)
+        };
+        merged(&self.dir, &moment.segments, &Default::default(), &mut |k, v| {
+            let Some(v) = v else { return Ok(()) };
+            if k == ALIASES {
+                aliases = Some(v);
+            } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
+                let name = String::from_utf8_lossy(name).into_owned();
+                if only.as_ref().is_none_or(|o| *o == name) {
+                    let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+                    metas.insert(meta["number"].as_u64().ok_or_else(|| damaged(&k))?, (name, v));
+                }
+            } else {
+                if !std::mem::replace(&mut listed, true) {
+                    put(CONTENTS, &contents(&metas, &aliases).map_err(|_| damaged(ALIASES))?)?;
+                }
+                let number = number_of(&k)?;
+                if open.is_none_or(|o| o.0 != number) {
+                    // Points of a collection that is just being restored are not named yet.
+                    let Some((name, meta)) = metas.remove(&number) else { return Ok(()) };
+                    if let Some((_, n)) = open {
+                        put(SNAPSHOT, &n.to_le_bytes())?;
+                    }
+                    start(&mut put, &name, &meta)?;
+                    open = Some((number, 0));
+                }
+                let id = &k[10..];
+                put(SNAPSHOT, &[&[id.len() as u8], id, &v].concat())?;
+                open = open.map(|(c, n)| (c, n + 1));
+            }
+            Ok(())
+        })?;
+        if let Some((_, n)) = open {
+            put(SNAPSHOT, &n.to_le_bytes())?;
         }
-        frame::encode(&mut out, SNAPSHOT, &(inner.len() as u64).to_le_bytes())?;
-        Ok(out)
+        if !listed {
+            put(CONTENTS, &contents(&metas, &aliases).map_err(|_| damaged(ALIASES))?)?;
+        }
+        for (name, meta) in metas.values() {
+            start(&mut put, name, meta)?;
+            put(SNAPSHOT, &0u64.to_le_bytes())?;
+        }
+        Ok(())
     }
 
-    /// Replaces or creates the collection. It becomes visible only when complete.
-    pub fn import(&self, name: &str, data: &[u8]) -> ApiResult<()> {
+    /// Reads a snapshot. A collection becomes visible only when it is complete.
+    /// `name` is needed for a snapshot of one collection and replaces it if it exists.
+    pub fn import(
+        &self,
+        name: Option<&str>,
+        replace: bool,
+        from: &mut impl std::io::Read,
+    ) -> ApiResult<Vec<String>> {
+        let mut open: Option<Restore> = None;
+        let result = self.read_frames(name, replace, from, &mut open);
+        if let (Err(_), Some(r)) = (&result, open) {
+            r.abort(self);
+        }
+        result
+    }
+
+    fn read_frames(
+        &self,
+        name: Option<&str>,
+        replace: bool,
+        from: &mut impl std::io::Read,
+        open: &mut Option<Restore>,
+    ) -> ApiResult<Vec<String>> {
         let damaged = || bad("the snapshot is damaged or of another format");
-        let mut frames = Vec::new();
-        let mut at = 0;
-        while at < data.len() {
-            let (kind, row, next) = frame::decode(data, at).ok_or_else(damaged)?;
-            if kind != SNAPSHOT {
+        let mut done = Vec::new();
+        let mut section = name.map(String::from);
+        // The last frame of a collection holds the number of points, so frames are
+        // looked at when the next one is known.
+        let mut last: Option<Vec<u8>> = None;
+        let mut points = 0u64;
+        let mut complete = |open: &mut Option<Restore>, last: &mut Option<Vec<u8>>, points: &mut u64| {
+            let (Some(r), Some(count)) = (open.take(), last.take()) else { return Err(damaged()) };
+            if count != points.to_le_bytes() {
+                *open = Some(r);
                 return Err(damaged());
             }
-            frames.push(row);
-            at = next;
+            *points = 0;
+            done.push(r.name.clone());
+            r.finish(self)
+        };
+        let mut contents: Option<Value> = None;
+        while let Some((kind, payload)) = frame::read(from).map_err(|_| damaged())? {
+            match kind {
+                CONTENTS if name.is_none() && contents.is_none() => {
+                    let v: Value = serde_json::from_slice(&payload).map_err(|_| damaged())?;
+                    let names = v["collections"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    let taken: Vec<&str> = names.filter(|n| self.get(n).is_ok()).collect();
+                    if !replace && !taken.is_empty() {
+                        let list = taken.join(", ");
+                        return Err(ApiError::Conflict(format!(
+                            "these collections exist: {list}. Use `replace` to overwrite them"
+                        )));
+                    }
+                    contents = Some(v);
+                }
+                SECTION if contents.is_some() => {
+                    if open.is_some() {
+                        complete(open, &mut last, &mut points)?;
+                    }
+                    section = Some(String::from_utf8(payload).map_err(|_| damaged())?);
+                }
+                SNAPSHOT if open.is_none() => {
+                    let to = section.take().ok_or_else(damaged)?;
+                    let meta = serde_json::from_slice(&payload).map_err(|_| damaged())?;
+                    *open = Some(self.begin(&to, meta)?);
+                }
+                SNAPSHOT => {
+                    if let Some(row) = last.replace(payload) {
+                        let (n, rest) = row.split_first().ok_or_else(damaged)?;
+                        let (id, point) = rest.split_at_checked(*n as usize).ok_or_else(damaged)?;
+                        let p = PointId::from_key(id).and_then(|id| Point::decode(id, point));
+                        let mut p = p.ok_or_else(damaged)?;
+                        let r = open.as_mut().expect("this collection is open");
+                        r.collection.current(&mut p);
+                        r.add(self, p, point.to_vec())?;
+                        points += 1;
+                    }
+                }
+                _ => return Err(damaged()),
+            }
         }
-        let [meta, rows @ .., count] = &frames[..] else { return Err(damaged()) };
-        if *count != (rows.len() as u64).to_le_bytes() {
-            return Err(damaged());
+        if open.is_some() || name.is_some() {
+            complete(open, &mut last, &mut points)?;
         }
-        let meta: Value = serde_json::from_slice(meta).map_err(|_| damaged())?;
-        let mut new = self.begin(name, meta)?;
-        for row in rows {
-            let (id, point) =
-                row.split_first().and_then(|(n, r)| r.split_at_checked(*n as usize)).ok_or_else(damaged)?;
-            let p = PointId::from_key(id).and_then(|id| Point::decode(id, point));
-            let mut p = p.ok_or_else(damaged)?;
-            new.collection.current(&mut p);
-            new.add(self, p, point.to_vec())?;
+        if name.is_none() {
+            let contents = contents.ok_or_else(damaged)?;
+            let expected = contents["collections"].as_array().map_or(0, Vec::len);
+            if done.len() != expected {
+                return Err(damaged());
+            }
+            let aliases = contents["aliases"].as_object().into_iter().flatten();
+            let new = aliases.filter(|(a, _)| !self.collections.read().contains_key(*a));
+            let new = new.map(|(a, c)| json!({"create_alias": {"alias_name": a, "collection_name": c}}));
+            self.change_aliases(&new.collect())?;
         }
-        new.finish(self)
+        Ok(done)
     }
 
     fn begin(&self, name: &str, mut meta: Value) -> ApiResult<Restore> {

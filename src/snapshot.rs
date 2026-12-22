@@ -1,9 +1,9 @@
-//! Snapshot files next to the data. One file holds one collection.
+//! Snapshot files next to the data. One file holds one collection, or all of them.
 use crate::db::Db;
 use crate::types::{ApiError, ApiResult};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 fn io(e: std::io::Error) -> ApiError {
@@ -12,14 +12,16 @@ fn io(e: std::io::Error) -> ApiError {
 
 /// Collection and file names come from the client, so nothing that could leave
 /// the directory is accepted.
-fn folder(db: &Db, collection: &str) -> ApiResult<PathBuf> {
+fn folder(db: &Db, collection: Option<&str>) -> ApiResult<PathBuf> {
+    let Some(collection) = collection else { return Ok(db.snapshots.clone()) };
     if collection.is_empty() || collection.starts_with('.') || collection.contains(['/', '\\', '\0']) {
         return Err(ApiError::BadRequest("invalid collection name".into()));
     }
     Ok(db.snapshots.join(collection))
 }
 
-pub fn path(db: &Db, collection: &str, file: &str) -> ApiResult<PathBuf> {
+/// Without a collection, the snapshots of the whole storage are meant everywhere.
+pub fn path(db: &Db, collection: Option<&str>, file: &str) -> ApiResult<PathBuf> {
     let missing = || ApiError::NotFound(format!("Not found: Snapshot {file} not found"));
     if !file.ends_with(".snapshot") || file.starts_with('.') || file.contains(['/', '\\', '\0']) {
         return Err(missing());
@@ -40,29 +42,33 @@ fn describe(p: &std::path::Path) -> std::io::Result<Value> {
     )
 }
 
-pub fn create(db: &Db, collection: &str) -> ApiResult<Value> {
-    let data = db.export(collection)?;
+pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
+    if let Some(c) = collection {
+        db.get(c)?;
+    }
     let dir = folder(db, collection)?;
     fs::create_dir_all(&dir).map_err(io)?;
     let time = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f");
-    let to = dir.join(format!("{collection}-{time}.snapshot"));
+    let to = dir.join(format!("{}-{time}.snapshot", collection.unwrap_or("full-snapshot")));
     let tmp = to.with_extension("partial");
     let write = || {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &to)?;
-        fs::File::open(&dir)?.sync_all()?;
-        describe(&to)
+        let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(&tmp).map_err(io)?);
+        db.export(collection, &mut f)?;
+        f.flush().map_err(io)?;
+        f.get_ref().sync_all().map_err(io)?;
+        fs::rename(&tmp, &to).map_err(io)?;
+        fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(io)?;
+        describe(&to).map_err(io)
     };
-    write().map_err(|e| {
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
-        io(e)
     })
 }
 
-pub fn list(db: &Db, collection: &str) -> ApiResult<Value> {
-    db.get(collection)?;
+pub fn list(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
+    if let Some(c) = collection {
+        db.get(c)?;
+    }
     let Ok(entries) = fs::read_dir(folder(db, collection)?) else { return Ok(json!([])) };
     let files =
         entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "snapshot"));
@@ -71,21 +77,26 @@ pub fn list(db: &Db, collection: &str) -> ApiResult<Value> {
     Ok(Value::Array(all))
 }
 
-pub fn delete(db: &Db, collection: &str, file: &str) -> ApiResult<Value> {
+pub fn delete(db: &Db, collection: Option<&str>, file: &str) -> ApiResult<Value> {
     fs::remove_file(path(db, collection, file)?).map_err(io)?;
     Ok(json!(true))
 }
 
 /// Restores from a snapshot of this server: `file:///.../<collection>/<name>`.
-pub fn recover(db: &Db, collection: &str, location: &str) -> ApiResult<Value> {
+pub fn recover(db: &Db, collection: Option<&str>, location: &str, replace: bool) -> ApiResult<Value> {
     let mut parts = location.rsplit('/');
-    let (file, from) = (parts.next().unwrap_or(""), parts.next().unwrap_or(collection));
+    let file = parts.next().unwrap_or("");
+    let from = collection.map(|c| parts.next().unwrap_or(c));
     if location.contains("://") && !location.starts_with("file://") {
         return Err(ApiError::BadRequest(
             "only snapshots stored on this server can be recovered; upload others".into(),
         ));
     }
-    let data = fs::read(path(db, from, file)?).map_err(io)?;
-    db.import(collection, &data)?;
-    Ok(json!(true))
+    read(db, collection, &path(db, from, file)?, replace)
+}
+
+pub fn read(db: &Db, collection: Option<&str>, file: &std::path::Path, replace: bool) -> ApiResult<Value> {
+    let mut f = BufReader::with_capacity(1 << 20, fs::File::open(file).map_err(io)?);
+    let done = db.import(collection, replace, &mut f)?;
+    Ok(if collection.is_some() { json!(true) } else { json!({"collections": done}) })
 }

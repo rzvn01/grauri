@@ -6,6 +6,7 @@
 //! written. It separates a torn tail (never acknowledged) from damage to
 //! acknowledged data.
 use crate::engine::{Error, Op, Result};
+use std::io::Read;
 
 const MAGIC: u32 = 0x5653_4631;
 pub const HEADER: usize = 20;
@@ -51,6 +52,24 @@ pub fn decode(buf: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
     }
     let durable = u64::from_le_bytes(header[8..16].try_into().unwrap());
     Some((durable, payload, end))
+}
+
+/// Reads the next frame of a file as (kind, payload). None at the end.
+pub fn read(from: &mut impl Read) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    let damaged = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut raw = Vec::with_capacity(HEADER);
+    from.by_ref().take(HEADER as u64).read_to_end(&mut raw)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() < HEADER {
+        return Err(damaged());
+    }
+    let len = payload_len(&raw).ok_or_else(damaged)?;
+    from.by_ref().take(len as u64).read_to_end(&mut raw)?;
+    let (kind, _, _) = decode(&raw, 0).ok_or_else(damaged)?;
+    raw.drain(..HEADER);
+    Ok(Some((kind, raw)))
 }
 
 /// Reads a log. An invalid tail is dropped only if no later frame proves that

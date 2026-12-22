@@ -79,7 +79,7 @@ impl Relay {
         if self.grpc {
             return only_reads_grpc(path);
         }
-        !(path.starts_with("/collections") || path.starts_with("/backups"))
+        !["/collections", "/backups", "/snapshots"].iter().any(|p| path.starts_with(p))
             || only_reads(r.method().as_str(), path)
     }
 
