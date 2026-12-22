@@ -54,8 +54,8 @@ pub fn decode(buf: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
 }
 
 /// Reads a log. An invalid tail is dropped only if no later frame proves that
-/// it had been synced.
-pub fn read_log(buf: &[u8], name: &str) -> Result<Vec<Vec<Op>>> {
+/// it had been synced. Also returns the length of the valid part.
+pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
     let mut batches = Vec::new();
     let mut at = 0;
     while at < buf.len() {
@@ -76,7 +76,7 @@ pub fn read_log(buf: &[u8], name: &str) -> Result<Vec<Vec<Op>>> {
             }
         }
     }
-    Ok(batches)
+    Ok((batches, at as u64))
 }
 
 pub fn encode_ops(ops: &[Op]) -> Result<Vec<u8>> {

@@ -36,6 +36,15 @@ pub fn read_fresh(path: &Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The same, starting at `offset`.
+pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    io::Seek::seek(&mut f, io::SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 pub fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }

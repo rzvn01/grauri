@@ -30,6 +30,8 @@ pub enum Error {
     Corrupt(String),
     /// Another process owns the data now.
     Fenced,
+    /// A standby has missed changes and must load everything again.
+    Behind,
     /// An earlier write failed. Reopen to continue.
     Stopped(String),
     TooLarge,
@@ -40,6 +42,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "i/o error: {e}"),
             Error::Corrupt(e) => write!(f, "damaged data: {e}"),
+            Error::Behind => write!(f, "changes were missed; the data must be loaded again"),
             Error::Fenced => write!(f, "another process took over this data directory"),
             Error::Stopped(e) => write!(f, "writes stopped after an earlier failure: {e}"),
             Error::TooLarge => write!(f, "write is too large"),
@@ -74,14 +77,17 @@ impl Default for Options {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Manifest {
+pub struct Manifest {
     format: u32,
-    version: u64,
+    pub version: u64,
     /// Version at which the current owner claimed the directory.
     epoch: u64,
     token: String,
-    segments: Vec<String>,
-    log: Option<String>,
+    pub segments: Vec<String>,
+    pub log: Option<String>,
+    /// Finished logs with their valid length, oldest first, kept for standbys.
+    #[serde(default)]
+    pub before: Vec<(String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,7 +97,7 @@ struct Checked {
 }
 
 pub type Map = BTreeMap<Vec<u8>, Vec<u8>>;
-type Delta = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub type Delta = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 enum Msg {
     Write(Vec<Op>, Sender<Result<()>>),
@@ -125,7 +131,7 @@ impl Engine {
         Engine::start(writer, None)
     }
 
-    fn start(writer: Writer, map: Option<Map>) -> Result<Engine> {
+    pub(crate) fn start(writer: Writer, map: Option<Map>) -> Result<Engine> {
         let state = Arc::new(RwLock::new(map));
         let (tx, rx) = channel();
         let shared = state.clone();
@@ -179,7 +185,10 @@ impl Drop for Engine {
     }
 }
 
-struct Writer {
+/// Finished logs that stay available for standbys.
+const KEEP_LOGS: usize = 3;
+
+pub struct Writer {
     dir: PathBuf,
     options: Options,
     manifest: Manifest,
@@ -196,17 +205,15 @@ impl Writer {
         options: Options,
         visit: &mut dyn FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
     ) -> Result<Writer> {
-        fs::create_dir_all(dir)?;
-        let token = new_token()?;
-        let claimed = claim(dir, &token)?;
-        crash_point("claimed");
-        write_owner(dir, &token)?;
-        crash_point("owner-written");
+        let (claimed, token) = Writer::claim(dir)?;
 
         // The previous owner can no longer acknowledge anything, so the log is final.
         let mut delta = Delta::new();
+        let mut end = 0;
         if let Some(name) = &claimed.log {
-            for ops in frame::read_log(&fsio::read_fresh(&dir.join(name))?, name)? {
+            let (batches, valid) = frame::read_log(&fsio::read_fresh(&dir.join(name))?, name)?;
+            end = valid;
+            for ops in batches {
                 for op in &ops {
                     remember(&mut delta, op);
                 }
@@ -216,7 +223,31 @@ impl Writer {
             Some(v) => visit(k, v),
             None => Ok(()),
         })?;
+        Writer::begin(dir, options, claimed, token, delta, end)
+    }
 
+    /// Makes this process the only one that can have writes acknowledged.
+    pub(crate) fn claim(dir: &Path) -> Result<(Manifest, String)> {
+        fs::create_dir_all(dir)?;
+        let token = new_token()?;
+        let claimed = claim(dir, &token)?;
+        crash_point("claimed");
+        write_owner(dir, &token)?;
+        crash_point("owner-written");
+        Ok((claimed, token))
+    }
+
+    /// Starts a log of its own. `delta` holds the changes of the last log, which
+    /// is valid up to `end`.
+    pub(crate) fn begin(
+        dir: &Path,
+        options: Options,
+        claimed: Manifest,
+        token: String,
+        delta: Delta,
+        end: u64,
+    ) -> Result<Writer> {
+        debug_assert_eq!(claimed.token, token);
         let first_log = format!("log-{:020}-{:010}", claimed.epoch, 0);
         let log = fsio::create_new(&dir.join(&first_log))?;
         let mut w = Writer {
@@ -230,7 +261,7 @@ impl Writer {
             failed: None,
         };
         // Serving starts only if this second commit wins as well.
-        w.rotate(first_log)?;
+        w.rotate(first_log, end)?;
         w.remove_leftovers();
         Ok(w)
     }
@@ -340,16 +371,18 @@ impl Writer {
         }
         let name = self.new_name("log");
         self.log = fsio::create_new(&self.dir.join(&name))?;
-        self.log_len = 0;
-        self.rotate(name)
+        let end = std::mem::take(&mut self.log_len);
+        self.rotate(name, end)
     }
 
     /// Writes the pending changes as a segment and publishes it together with
     /// the new, empty log.
-    fn rotate(&mut self, log_name: String) -> Result<()> {
+    fn rotate(&mut self, log_name: String, end: u64) -> Result<()> {
         self.log.sync_all()?;
         let mut next = self.manifest.clone();
-        let mut obsolete: Vec<String> = next.log.replace(log_name).into_iter().collect();
+        next.before.extend(next.log.replace(log_name).map(|old| (old, end)));
+        let extra = next.before.len().saturating_sub(KEEP_LOGS);
+        let mut obsolete: Vec<String> = next.before.drain(..extra).map(|b| b.0).collect();
         if !self.delta.is_empty() {
             let name = self.new_name("seg");
             let from = self.merge_from(&next.segments)?;
@@ -426,6 +459,7 @@ impl Writer {
                     epoch < self.manifest.epoch
                         && !self.manifest.segments.contains(&name)
                         && self.manifest.log.as_ref() != Some(&name)
+                        && !self.manifest.before.iter().any(|b| b.0 == name)
                 }
                 ("manifest", Some(version)) => version + 8 < self.manifest.version,
                 _ => false,
@@ -447,9 +481,10 @@ fn manifest_name(version: u64) -> String {
     format!("manifest-{version:020}")
 }
 
-fn latest_manifest(dir: &Path) -> Result<Option<Manifest>> {
-    let mut latest = None;
-    for entry in fs::read_dir(dir)? {
+/// The given version, or the latest one.
+pub(crate) fn read_manifest(dir: &Path, version: Option<u64>) -> Result<Option<Manifest>> {
+    let mut latest = version;
+    for entry in version.is_none().then(|| fs::read_dir(dir)).transpose()?.into_iter().flatten() {
         let name = entry?.file_name();
         let version = name.to_str().and_then(|n| n.strip_prefix("manifest-")?.parse::<u64>().ok());
         latest = latest.max(version);
@@ -482,13 +517,14 @@ fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
 
 fn claim(dir: &Path, token: &str) -> Result<Manifest> {
     for _ in 0..100 {
-        let mut m = latest_manifest(dir)?.unwrap_or(Manifest {
+        let mut m = read_manifest(dir, None)?.unwrap_or(Manifest {
             format: 1,
             version: 0,
             epoch: 0,
             token: String::new(),
             segments: Vec::new(),
             log: None,
+            before: Vec::new(),
         });
         m.version += 1;
         m.epoch = m.version;
@@ -627,7 +663,7 @@ impl SegmentReader {
 
 /// Joins segments (oldest first) and the pending changes in key order. The
 /// newest entry of a key wins; deletions are passed on as None.
-fn merged(
+pub(crate) fn merged(
     dir: &Path,
     segments: &[String],
     delta: &Delta,
@@ -668,7 +704,7 @@ fn apply(map: &mut Map, ops: Vec<Op>) {
     }
 }
 
-fn remember(delta: &mut Delta, op: &Op) {
+pub(crate) fn remember(delta: &mut Delta, op: &Op) {
     match op {
         Op::Put(k, v) => delta.insert(k.clone(), Some(v.clone())),
         Op::Delete(k) => delta.insert(k.clone(), None),

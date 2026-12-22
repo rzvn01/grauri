@@ -7,6 +7,7 @@ pub mod db;
 mod distance;
 pub mod engine;
 pub mod filter;
+pub mod follow;
 mod formula;
 mod frame;
 mod fsio;
