@@ -4,10 +4,11 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
 use grauri::access::{only_reads, Access, Keys, Secure, Tls};
+use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{Relay, RETRY};
 use grauri::types::ApiError;
-use grauri::{api, db::Db, grpc, snapshot, Error};
+use grauri::{api, db::Db, grpc, s3, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -115,6 +116,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),
         Ok(Err(ApiError::Conflict(m))) => (StatusCode::CONFLICT, m),
+        Ok(Err(ApiError::Outside(m))) => (StatusCode::BAD_GATEWAY, m),
         Ok(Err(ApiError::Standby)) => return elsewhere("no"),
         Ok(Err(ApiError::Storage(Error::Fenced | Error::Stopped(_)))) if app.db.ha.is_some() => {
             return elsewhere("maybe");
@@ -169,9 +171,12 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
             Ok(Err(ApiError::Standby)) => elsewhere("no"),
             Ok(Err(ApiError::Storage(Error::Fenced))) if app.db.ha.is_some() => elsewhere("maybe"),
             Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
-            Ok(Err(ApiError::BadRequest(m) | ApiError::Conflict(m) | ApiError::NotFound(m))) => {
-                error(StatusCode::BAD_REQUEST, m)
-            }
+            Ok(Err(
+                ApiError::BadRequest(m)
+                | ApiError::Conflict(m)
+                | ApiError::NotFound(m)
+                | ApiError::Outside(m),
+            )) => error(StatusCode::BAD_REQUEST, m),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
         };
     }
@@ -191,6 +196,16 @@ fn metrics(app: &App) -> String {
     }
     if let Some(ha) = &app.db.ha {
         out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", ha.state().leading as u8);
+    }
+    if let Some(b) = app.db.backup.get().filter(|_| app.db.still_leads()) {
+        for (name, kind, v) in [
+            ("backup_last_success_timestamp_seconds", "gauge", b.last.load(Ordering::Relaxed).max(0) as u64),
+            ("backup_failures_total", "counter", b.failures.load(Ordering::Relaxed)),
+            ("backup_size_bytes", "gauge", b.size.load(Ordering::Relaxed)),
+            ("backup_uploaded_bytes", "gauge", b.uploaded.load(Ordering::Relaxed)),
+        ] {
+            out += &format!("# TYPE grauri_{name} {kind}\ngrauri_{name} {v}\n");
+        }
     }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
@@ -256,6 +271,25 @@ async fn main() {
         Some(Ok(n)) if (1..=4096).contains(&n) => n,
         Some(_) => fail("GRAURI_MAX_BODY_MB must be a number from 1 to 4096", 2),
     } << 20;
+    let backup = env("GRAURI_BACKUP_URL").map(|url| {
+        let need = |n: &str| env(n).unwrap_or_else(|| fail(format!("GRAURI_BACKUP_URL needs {n}"), 2));
+        let number = |n: &str, default: u64, max: u64| match env(n).map(|v| v.parse::<u64>()) {
+            None => default,
+            Some(Ok(v)) if (1..=max).contains(&v) => v,
+            Some(_) => fail(format!("{n} must be a number from 1 to {max}"), 2),
+        };
+        let settings = s3::Settings {
+            url,
+            region: env("GRAURI_BACKUP_REGION").unwrap_or_else(|| "us-east-1".into()),
+            access_key: need("GRAURI_BACKUP_ACCESS_KEY"),
+            secret_key: need("GRAURI_BACKUP_SECRET_KEY"),
+            ca: env("GRAURI_BACKUP_CA"),
+        };
+        let every = std::time::Duration::from_secs(3600 * number("GRAURI_BACKUP_HOURS", 24, 744));
+        let keep = number("GRAURI_BACKUP_KEEP_DAYS", 14, 3650) as i64;
+        let s3 = s3::S3::new(settings).unwrap_or_else(|e| fail(format!("GRAURI_BACKUP_URL: {e}"), 2));
+        Backup::new(s3, every, keep, tokio::runtime::Handle::current())
+    });
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();
@@ -288,6 +322,11 @@ async fn main() {
     };
     let db = opened.unwrap_or_else(|e| fail(format!("cannot open {dir}: {e}"), 3));
     let ha = ha.map(|h| h.0);
+    if let Some(b) = backup {
+        let b = Arc::new(b);
+        let _ = db.backup.set(b.clone());
+        b.schedule(Arc::downgrade(&db));
+    }
     let app = Arc::new(App { db, keys: keys.clone(), limit });
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",

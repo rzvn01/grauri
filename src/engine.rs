@@ -103,7 +103,21 @@ struct Checked {
 pub type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 pub type Delta = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
+/// Segments that together hold everything up to one moment. They are not
+/// removed while this exists.
+pub struct Frozen {
+    pub segments: Vec<String>,
+    status: Arc<Status>,
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        self.status.pins.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 enum Msg {
+    Freeze(Sender<Result<Frozen>>),
     Write(Vec<Op>, Sender<Result<()>>),
     Flush(Sender<Result<()>>),
 }
@@ -113,6 +127,8 @@ pub struct Status {
     pub epoch: u64,
     version: AtomicU64,
     failed: AtomicBool,
+    /// Readers of segments; see `Frozen`.
+    pins: AtomicU64,
     at: Mutex<(String, u64)>,
 }
 
@@ -199,6 +215,10 @@ impl Engine {
         self.send(|done| Msg::Write(ops, done))
     }
 
+    pub fn freeze(&self) -> Result<Frozen> {
+        self.ask(Msg::Freeze)
+    }
+
     /// Moves the log contents into a segment.
     pub fn flush(&self) -> Result<()> {
         self.send(Msg::Flush)
@@ -223,6 +243,10 @@ impl Engine {
     }
 
     fn send(&self, msg: impl FnOnce(Sender<Result<()>>) -> Msg) -> Result<()> {
+        self.ask(msg)
+    }
+
+    fn ask<T>(&self, msg: impl FnOnce(Sender<Result<T>>) -> Msg) -> Result<T> {
         let gone = || Error::Stopped("the writer thread ended".into());
         let (done, wait) = channel();
         self.tx.as_ref().ok_or_else(gone)?.send(msg(done)).map_err(|_| gone())?;
@@ -252,6 +276,8 @@ pub struct Writer {
     next_file: u64,
     failed: Option<Error>,
     status: Arc<Status>,
+    /// Files to remove once nobody reads them.
+    unused: Vec<String>,
 }
 
 impl Writer {
@@ -310,10 +336,12 @@ impl Writer {
             epoch: claimed.epoch,
             version: AtomicU64::new(claimed.version),
             failed: AtomicBool::new(false),
+            pins: AtomicU64::new(0),
             at: Mutex::new((first_log.clone(), 0)),
         });
         let mut w = Writer {
             status,
+            unused: Vec::new(),
             dir: dir.to_path_buf(),
             options,
             manifest: claimed,
@@ -333,6 +361,18 @@ impl Writer {
         let mut held = None;
         while let Some(msg) = held.take().or_else(|| rx.recv().ok()) {
             let (first, done) = match msg {
+                Msg::Freeze(done) => {
+                    self.status.pins.fetch_add(1, Ordering::SeqCst);
+                    let frozen = Frozen { segments: Vec::new(), status: self.status.clone() };
+                    let r = self.guarded(Self::flush);
+                    let segments = self.manifest.segments.clone();
+                    let _ = done.send(r.map(|()| {
+                        let mut frozen = frozen;
+                        frozen.segments = segments;
+                        frozen
+                    }));
+                    continue;
+                }
                 Msg::Flush(done) => {
                     let r = self.guarded(Self::flush);
                     let _ = done.send(r);
@@ -482,8 +522,11 @@ impl Writer {
         *self.status.at.lock().unwrap() = (self.manifest.log.clone().unwrap_or_default(), 0);
         self.status.version.store(self.manifest.version, Ordering::SeqCst);
         crash_point("committed-before-cleanup");
-        for name in obsolete {
-            let _ = fs::remove_file(self.dir.join(name));
+        self.unused.append(&mut obsolete);
+        if self.status.pins.load(Ordering::SeqCst) == 0 {
+            for name in self.unused.drain(..) {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
         }
         if let Some(old) = self.manifest.version.checked_sub(8) {
             let _ = fs::remove_file(self.dir.join(manifest_name(old)));

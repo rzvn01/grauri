@@ -1,4 +1,5 @@
 //! HTTP routes, compatible with the REST interface of Qdrant.
+use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{Collection, Db, Mode, Selector, Update};
 use crate::filter::Filter;
@@ -133,6 +134,10 @@ fn info(c: &Collection) -> Value {
         "payload_schema": schema})
 }
 
+fn backup(db: &Db) -> ApiResult<&Backup> {
+    db.backup.get().map(|b| &**b).ok_or_else(|| bad("backups are not set up; see GRAURI_BACKUP_URL"))
+}
+
 pub fn handle(
     db: &Db,
     method: &str,
@@ -246,6 +251,9 @@ pub fn handle(
         ("POST", ["collections", c, "points", "recommend"]) => {
             Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_recommend(&body))?)
         }
+        ("GET", ["backups"]) => backup(db)?.list()?,
+        ("POST", ["backups"]) => backup(db)?.run(db)?,
+        ("POST", ["backups", "restore"]) => backup(db)?.restore(db, &body)?,
         ("GET", ["collections", c, "snapshots"]) => snapshot::list(db, c)?,
         ("POST", ["collections", c, "snapshots"]) => snapshot::create(db, c)?,
         ("DELETE", ["collections", c, "snapshots", file]) => snapshot::delete(db, c, file)?,

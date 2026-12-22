@@ -10,6 +10,8 @@ pub enum ApiError {
     Storage(engine::Error),
     /// This instance does not lead.
     Standby,
+    /// A server that Grauri depends on, such as the backup storage, failed.
+    Outside(String),
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;

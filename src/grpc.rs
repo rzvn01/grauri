@@ -64,6 +64,7 @@ impl Service {
             Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
             Err(ApiError::NotFound(m)) => Err(Status::not_found(m)),
             Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
+            Err(ApiError::Outside(m)) => Err(Status::unavailable(m)),
             Err(ApiError::Standby) => Err(elsewhere("no")),
             Err(ApiError::Storage(Error::Fenced | Error::Stopped(_))) if self.db.ha.is_some() => {
                 Err(elsewhere("maybe"))

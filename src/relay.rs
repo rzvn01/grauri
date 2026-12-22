@@ -68,7 +68,8 @@ impl Relay {
         if self.grpc {
             return only_reads_grpc(path);
         }
-        !path.starts_with("/collections") || only_reads(r.method().as_str(), path)
+        !(path.starts_with("/collections") || path.starts_with("/backups"))
+            || only_reads(r.method().as_str(), path)
     }
 
     /// Reads that must see the newest state go to the leader.
@@ -244,7 +245,7 @@ impl AsyncWrite for Stream {
     }
 }
 
-pub struct Io(TokioIo<Stream>);
+pub struct Io(pub TokioIo<Stream>);
 
 impl Connection for Io {
     fn connected(&self) -> Connected {

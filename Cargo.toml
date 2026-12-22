@@ -1,6 +1,6 @@
 [package]
 name = "grauri"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vector database designed for network file systems"
@@ -22,6 +22,7 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tower = "0.5"
 unicode-segmentation = "1"
+webpki-roots = "1"
 uuid = { version = "1", features = ["v4"] }
 crc32fast = "1"
 ring = "0.17"

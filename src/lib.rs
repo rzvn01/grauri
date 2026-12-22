@@ -1,5 +1,6 @@
 pub mod access;
 pub mod api;
+pub mod backup;
 mod codes;
 pub mod collection;
 mod column;
@@ -17,6 +18,7 @@ mod hnsw;
 mod index;
 mod query;
 pub mod relay;
+pub mod s3;
 pub mod snapshot;
 mod text;
 pub mod types;

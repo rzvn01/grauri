@@ -1,6 +1,7 @@
 //! Collections on top of the storage engine.
+use crate::backup::Backup;
 use crate::collection::{self, Change, Inner, Params};
-use crate::engine::{read_manifest, Engine, Error, Op, Options};
+use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
@@ -12,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 const ALIASES: &[u8] = b"m/aliases";
@@ -30,6 +31,69 @@ pub struct Collection {
     operations: AtomicU64,
 }
 
+/// A consistent state of all collections on disk.
+pub struct Moment {
+    /// Oldest first.
+    pub segments: Vec<String>,
+    pub collections: BTreeMap<String, u64>,
+    _frozen: Frozen,
+}
+
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A collection that is being filled. It becomes visible when complete.
+struct Restore {
+    name: String,
+    collection: Collection,
+    ops: Vec<Op>,
+    size: usize,
+}
+
+impl Restore {
+    /// `raw` is the point in encoded form.
+    fn add(&mut self, db: &Db, p: Point, raw: Vec<u8>) -> ApiResult<()> {
+        self.size += raw.len();
+        self.ops.push(Op::Put(point_key(self.collection.number, p.id), raw));
+        self.collection.inner.write().apply(Change::Put(p));
+        if self.ops.len() >= 1000 || self.size > 4 << 20 {
+            self.size = 0;
+            db.write(std::mem::take(&mut self.ops))?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, db: &Db) -> ApiResult<()> {
+        let Restore { name, collection: c, ops, .. } = self;
+        if !ops.is_empty() {
+            db.write(ops)?;
+        }
+        let _admin = db.admin.lock();
+        let old = db.collections.read().get(&name).cloned();
+        let mut dropped = old.as_ref().map(|o| o.dropped.lock());
+        db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        db.collections.write().insert(name, Arc::new(c));
+        if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
+            **dropped = true;
+            let inner = old.inner.read();
+            let gone = inner.scan(None, None).map(|s| Op::Delete(point_key(old.number, inner.id(s))));
+            db.write(gone.collect())?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Db {
     /// None while another instance leads.
     engine: RwLock<Option<Arc<Engine>>>,
@@ -38,6 +102,7 @@ pub struct Db {
     /// progress, or interrupted ones.
     early: Mutex<Early>,
     pub ha: Option<Arc<Ha>>,
+    pub backup: OnceLock<Arc<Backup>>,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -58,6 +123,13 @@ struct Contents {
     aliases: BTreeMap<String, String>,
     by_number: BTreeMap<u64, Arc<Collection>>,
     early: Early,
+}
+
+fn check_name(name: &str) -> ApiResult<()> {
+    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+        return Err(bad(format!("invalid collection name `{name}`")));
+    }
+    Ok(())
 }
 
 fn damaged(k: &[u8]) -> Error {
@@ -303,13 +375,16 @@ impl Db {
         let cache = if own.is_empty() { cache } else { cache.join(own.replace(['/', ':', '.'], "-")) };
         // Left behind by the last run.
         for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            let _ = std::fs::remove_file(old.path());
+            let restore = old.file_name().to_string_lossy().starts_with("restore-");
+            let _ =
+                if restore { std::fs::remove_dir_all(old.path()) } else { std::fs::remove_file(old.path()) };
         }
         Arc::new(Db {
             engine: RwLock::new(None),
             dir: dir.to_path_buf(),
             early: Mutex::default(),
             ha,
+            backup: OnceLock::new(),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -343,6 +418,105 @@ impl Db {
         ready.recv().map_err(|_| Error::Stopped("the role thread ended".into()))?;
         db.start_indexing()?;
         Ok(db)
+    }
+
+    pub fn still_leads(&self) -> bool {
+        self.engine.read().clone().is_some_and(|e| !e.status().failed() && e.is_owner())
+    }
+
+    /// Everything up to this moment, for a backup.
+    pub fn freeze(&self) -> ApiResult<Moment> {
+        let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        let frozen = engine.freeze()?;
+        let all = self.collections.read();
+        let collections = all.iter().map(|(n, c)| (n.clone(), c.inner.read().len() as u64)).collect();
+        Ok(Moment { segments: frozen.segments.clone(), collections, _frozen: frozen })
+    }
+
+    /// An empty directory that is removed after use.
+    pub fn scratch(&self, what: &str) -> ApiResult<Scratch> {
+        let dir = self.cache.join(format!("{what}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(Error::from)?;
+        Ok(Scratch(dir))
+    }
+
+    /// Reads collections from the segments of a backup. With `to`, the one
+    /// collection gets a new name.
+    pub fn restore(
+        &self,
+        dir: &Path,
+        files: &[String],
+        only: Option<&str>,
+        to: Option<&str>,
+        replace: bool,
+    ) -> ApiResult<Vec<String>> {
+        // First pass: names, settings and aliases.
+        let (mut found, mut aliases) = (BTreeMap::new(), BTreeMap::new());
+        merged(dir, files, &Default::default(), &mut |k, v| {
+            let Some(v) = v else { return Ok(()) };
+            if k == ALIASES {
+                aliases = serde_json::from_slice::<BTreeMap<String, String>>(&v).map_err(|_| damaged(&k))?;
+            } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
+                let name = String::from_utf8_lossy(name).into_owned();
+                if only.is_none_or(|o| o == name) {
+                    let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+                    let number = meta["number"].as_u64().ok_or_else(|| damaged(&k))?;
+                    found.insert(number, (to.map_or(name, String::from), meta));
+                }
+            }
+            Ok(())
+        })?;
+        let taken: Vec<&str> = found.values().map(|f| f.0.as_str()).filter(|n| self.get(n).is_ok()).collect();
+        if !taken.is_empty() && !replace {
+            let list = taken.join(", ");
+            return Err(ApiError::Conflict(format!(
+                "these collections exist: {list}. Use `replace` or `as`"
+            )));
+        }
+        // Second pass: points, collection by collection.
+        let mut open: Option<(u64, Restore)> = None;
+        let mut failed = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut step = |k: Vec<u8>, v: Vec<u8>| -> ApiResult<()> {
+            let number = number_of(&k)?;
+            let Some((name, meta)) = found.get(&number) else { return Ok(()) };
+            if open.as_ref().is_none_or(|o| o.0 != number) {
+                if let Some((_, r)) = open.take() {
+                    r.finish(self)?;
+                }
+                seen.insert(number);
+                open = Some((number, self.begin(name, meta.clone())?));
+            }
+            let (_, r) = open.as_mut().expect("just opened");
+            r.add(self, point_of(&k, &v)?, v)
+        };
+        let read = merged(dir, files, &Default::default(), &mut |k, v| match v {
+            Some(v) if k.starts_with(b"p/") => step(k, v).map_err(|e| {
+                failed = Some(e);
+                Error::Stopped("restore".into())
+            }),
+            _ => Ok(()),
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        read?;
+        if let Some((_, r)) = open.take() {
+            r.finish(self)?;
+        }
+        // Collections without points were not opened.
+        for (_, (name, meta)) in found.iter().filter(|(number, _)| !seen.contains(number)) {
+            self.begin(name, meta.clone())?.finish(self)?;
+        }
+        if only.is_none() {
+            let actions: Vec<Value> = aliases
+                .iter()
+                .filter(|(a, _)| !self.collections.read().contains_key(*a))
+                .map(|(a, c)| json!({"create_alias": {"alias_name": a, "collection_name": c}}))
+                .collect();
+            self.change_aliases(&Value::Array(actions))?;
+        }
+        Ok(found.into_values().map(|f| f.0).collect())
     }
 
     pub fn dir(&self) -> &Path {
@@ -528,9 +702,7 @@ impl Db {
     }
 
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
-        if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
-            return Err(bad(format!("invalid collection name `{name}`")));
-        }
+        check_name(name)?;
         let mut last = self.admin.lock();
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
@@ -626,38 +798,27 @@ impl Db {
         if *count != (rows.len() as u64).to_le_bytes() {
             return Err(damaged());
         }
-        let mut meta: Value = serde_json::from_slice(meta).map_err(|_| damaged())?;
+        let meta: Value = serde_json::from_slice(meta).map_err(|_| damaged())?;
+        let mut new = self.begin(name, meta)?;
+        for row in rows {
+            let (id, point) =
+                row.split_first().and_then(|(n, r)| r.split_at_checked(*n as usize)).ok_or_else(damaged)?;
+            let p = PointId::from_key(id).and_then(|id| Point::decode(id, point)).ok_or_else(damaged)?;
+            new.add(self, p, point.to_vec())?;
+        }
+        new.finish(self)
+    }
+
+    fn begin(&self, name: &str, mut meta: Value) -> ApiResult<Restore> {
+        check_name(name)?;
         let mut number = self.admin.lock();
         if self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Alias `{name}` already exists!")));
         }
         *number += 1;
         meta["number"] = json!(*number);
-        let c = Collection::new(&meta, &self.cache)?;
-        for rows in rows.chunks(500) {
-            let mut ops = Vec::new();
-            for row in rows {
-                let (id, point) = row
-                    .split_first()
-                    .and_then(|(n, r)| r.split_at_checked(*n as usize))
-                    .ok_or_else(damaged)?;
-                let p = PointId::from_key(id).and_then(|id| Point::decode(id, point)).ok_or_else(damaged)?;
-                ops.push(Op::Put(point_key(c.number, p.id), point.to_vec()));
-                c.inner.write().apply(Change::Put(p));
-            }
-            self.write(ops)?;
-        }
-        let old = self.collections.read().get(name).cloned();
-        let mut dropped = old.as_ref().map(|o| o.dropped.lock());
-        self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
-        self.collections.write().insert(name.to_string(), Arc::new(c));
-        if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
-            **dropped = true;
-            let inner = old.inner.read();
-            let gone = inner.scan(None, None).map(|s| Op::Delete(point_key(old.number, inner.id(s))));
-            self.write(gone.collect())?;
-        }
-        Ok(())
+        let collection = Collection::new(&meta, &self.cache)?;
+        Ok(Restore { name: name.to_string(), collection, ops: Vec::new(), size: 0 })
     }
 
     pub fn change_aliases(&self, actions: &Value) -> ApiResult<()> {
