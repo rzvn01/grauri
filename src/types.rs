@@ -8,6 +8,8 @@ pub enum ApiError {
     NotFound(String),
     Conflict(String),
     Storage(engine::Error),
+    /// This instance does not lead.
+    Standby,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;

@@ -1,8 +1,10 @@
 //! Collections on top of the storage engine.
 use crate::collection::{self, Change, Inner, Params};
-use crate::engine::{Engine, Error, Op, Options};
+use crate::engine::{read_manifest, Engine, Error, Op, Options};
 use crate::filter::Filter;
+use crate::follow::Follower;
 use crate::frame;
+use crate::ha::{Ha, Position};
 use crate::index::Field;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
@@ -29,7 +31,13 @@ pub struct Collection {
 }
 
 pub struct Db {
-    engine: Engine,
+    /// None while another instance leads.
+    engine: RwLock<Option<Arc<Engine>>>,
+    dir: PathBuf,
+    /// Points of collections whose settings have not arrived: restores in
+    /// progress, or interrupted ones.
+    early: Mutex<Early>,
+    pub ha: Option<Arc<Ha>>,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -39,6 +47,51 @@ pub struct Db {
 
 fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
+}
+
+type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+/// Everything read from the directory at start.
+#[derive(Default)]
+struct Contents {
+    collections: BTreeMap<String, Arc<Collection>>,
+    aliases: BTreeMap<String, String>,
+    by_number: BTreeMap<u64, Arc<Collection>>,
+    early: Early,
+}
+
+fn damaged(k: &[u8]) -> Error {
+    Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)))
+}
+
+fn number_of(k: &[u8]) -> Result<u64, Error> {
+    let raw = k.get(2..10).ok_or_else(|| damaged(k))?;
+    Ok(u64::from_be_bytes(raw.try_into().unwrap()))
+}
+
+fn point_of(k: &[u8], v: &[u8]) -> Result<Point, Error> {
+    PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, v)).ok_or_else(|| damaged(k))
+}
+
+impl Contents {
+    /// Entries arrive in key order, settings before points.
+    fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
+        if k == ALIASES {
+            self.aliases = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+        } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
+            let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+            let c = Arc::new(Collection::new(&meta, cache).map_err(|_| damaged(&k))?);
+            self.by_number.insert(c.number, c.clone());
+            self.collections.insert(String::from_utf8_lossy(name).into_owned(), c);
+        } else {
+            let number = number_of(&k)?;
+            match self.by_number.get(&number) {
+                Some(c) => c.inner.write().apply(Change::Put(point_of(&k, &v)?)),
+                None => drop(self.early.entry(number).or_default().insert(k, v)),
+            }
+        }
+        Ok(())
+    }
 }
 
 type Names = (BTreeMap<String, Params>, BTreeMap<String, bool>);
@@ -244,55 +297,225 @@ impl Update {
 }
 
 impl Db {
-    pub fn open(dir: &Path) -> Result<Arc<Db>, Error> {
+    fn new(dir: &Path, ha: Option<Arc<Ha>>, own: &str) -> Arc<Db> {
         let cache = std::env::var_os("GRAURI_CACHE").map_or_else(|| dir.join("cache"), PathBuf::from);
+        // Instances that share the directory must not touch each other's files.
+        let cache = if own.is_empty() { cache } else { cache.join(own.replace(['/', ':', '.'], "-")) };
         // Left behind by the last run.
         for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
             let _ = std::fs::remove_file(old.path());
         }
-        let damaged = |k: &[u8]| Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)));
-        let mut collections = BTreeMap::new();
-        let mut aliases = BTreeMap::new();
-        let mut orphans = Vec::new();
-        let mut last = 0;
-        let mut by_number: BTreeMap<u64, Arc<Collection>> = BTreeMap::new();
-        let engine = Engine::open_with(dir, Options::default(), &mut |k, v| {
-            if k == ALIASES {
-                aliases = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
-            } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
-                let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
-                let c = Arc::new(Collection::new(&meta, &cache).map_err(|_| damaged(&k))?);
-                by_number.insert(c.number, c.clone());
-                collections.insert(String::from_utf8_lossy(name).into_owned(), c);
-            } else {
-                let number = k.get(2..10).map(|b| u64::from_be_bytes(b.try_into().unwrap()));
-                let number = number.ok_or_else(|| damaged(&k))?;
-                let Some(c) = by_number.get(&number) else {
-                    // Left behind by an interrupted restore.
-                    orphans.push(Op::Delete(k));
-                    last = last.max(number);
-                    return Ok(());
-                };
-                let p = PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, &v));
-                c.inner.write().apply(Change::Put(p.ok_or_else(|| damaged(&k))?));
-            }
-            Ok(())
-        })?;
-        let last = last.max(by_number.keys().last().copied().unwrap_or(0));
+        Arc::new(Db {
+            engine: RwLock::new(None),
+            dir: dir.to_path_buf(),
+            early: Mutex::default(),
+            ha,
+            snapshots: dir.join("snapshots"),
+            cache,
+            collections: RwLock::default(),
+            aliases: RwLock::default(),
+            admin: Mutex::new(0),
+        })
+    }
+
+    fn start_indexing(self: &Arc<Db>) -> Result<(), Error> {
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new().name("indexer".into()).spawn(move || index_loop(weak))?;
+        Ok(())
+    }
+
+    /// Opens the directory for this process alone.
+    pub fn open(dir: &Path) -> Result<Arc<Db>, Error> {
+        let db = Db::new(dir, None, "");
+        let engine = db.load_as_leader(false)?;
+        db.start_leading(Arc::new(engine))?;
+        db.start_indexing()?;
+        Ok(db)
+    }
+
+    /// Joins the instances that share the directory. Returns when all data is loaded.
+    pub fn join(dir: &Path, ha: Arc<Ha>, own: &str) -> Result<Arc<Db>, Error> {
+        std::fs::create_dir_all(dir)?;
+        let db = Db::new(dir, Some(ha.clone()), own);
+        let (tx, ready) = std::sync::mpsc::sync_channel(1);
+        let shared = db.clone();
+        std::thread::Builder::new().name("role".into()).spawn(move || ha.run(&shared, tx))?;
+        ready.recv().map_err(|_| Error::Stopped("the role thread ended".into()))?;
+        db.start_indexing()?;
+        Ok(db)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Frees the old contents first, so that memory is not needed twice.
+    fn clear(&self) {
+        for c in std::mem::take(&mut *self.collections.write()).into_values() {
+            *c.dropped.lock() = true;
+        }
+        self.aliases.write().clear();
+        self.early.lock().clear();
+    }
+
+    fn fill(&self, new: Contents) {
+        let known = new.by_number.keys().chain(new.early.keys()).max().copied();
+        *self.admin.lock() = known.unwrap_or(0);
+        *self.aliases.write() = new.aliases;
+        *self.early.lock() = new.early;
+        *self.collections.write() = new.collections;
+    }
+
+    pub(crate) fn load_as_leader(&self, only_new: bool) -> Result<Engine, Error> {
+        self.clear();
+        let mut new = Contents::default();
+        let engine =
+            Engine::open_with(&self.dir, Options { only_new, ..Options::default() }, &mut |k, v| {
+                new.add(&self.cache, k, v)
+            })?;
+        self.fill(new);
+        Ok(engine)
+    }
+
+    /// None if no leader has ever used the directory.
+    pub(crate) fn load_as_standby(&self) -> Result<Option<Follower>, Error> {
+        if !matches!(read_manifest(&self.dir, None)?, Some(m) if m.log.is_some()) {
+            return Ok(None);
+        }
+        self.clear();
+        let mut new = Contents::default();
+        let f = Follower::open(&self.dir, &mut |k, v| new.add(&self.cache, k, v))?;
+        self.fill(new);
+        Ok(Some(f))
+    }
+
+    pub(crate) fn start_leading(&self, engine: Arc<Engine>) -> Result<(), Error> {
+        // Nobody continues the restores of an earlier leader.
+        let orphans: Vec<Op> = std::mem::take(&mut *self.early.lock())
+            .into_values()
+            .flat_map(|points| points.into_keys().map(Op::Delete))
+            .collect();
         for chunk in orphans.chunks(10_000) {
             engine.write(chunk.to_vec())?;
         }
-        let db = Arc::new(Db {
-            engine,
-            snapshots: dir.join("snapshots"),
-            cache,
-            collections: RwLock::new(collections),
-            aliases: RwLock::new(aliases),
-            admin: Mutex::new(last),
-        });
-        let weak = Arc::downgrade(&db);
-        std::thread::Builder::new().name("indexer".into()).spawn(move || index_loop(weak))?;
-        Ok(db)
+        *self.engine.write() = Some(engine);
+        Ok(())
+    }
+
+    pub(crate) fn stop_leading(&self) {
+        *self.engine.write() = None;
+    }
+
+    fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
+        let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        Ok(engine.write(ops)?)
+    }
+
+    /// Log position after the newest write, if this instance leads.
+    pub fn position(&self) -> Option<Position> {
+        self.engine.read().as_ref().map(|e| e.status().at())
+    }
+
+    /// Applies changes that the leader has written.
+    pub(crate) fn absorb(&self, batches: Vec<Vec<Op>>) {
+        for ops in batches {
+            // Neighbouring changes of one collection become visible together.
+            let mut group: Option<(u64, Vec<Change>)> = None;
+            for op in ops {
+                let (k, v) = match op {
+                    Op::Put(k, v) => (k, Some(v)),
+                    Op::Delete(k) => (k, None),
+                };
+                if k.starts_with(b"p/") {
+                    let Ok(number) = number_of(&k) else { continue };
+                    if group.as_ref().is_some_and(|g| g.0 != number) {
+                        self.absorb_points(group.take());
+                    }
+                    if self.by_number(number).is_none() {
+                        self.used(number);
+                        let mut early = self.early.lock();
+                        let points = early.entry(number).or_default();
+                        match v {
+                            Some(v) => drop(points.insert(k, v)),
+                            None => drop(points.remove(&k)),
+                        }
+                        continue;
+                    }
+                    let change = match v {
+                        Some(v) => point_of(&k, &v).ok().map(Change::Follow),
+                        None => PointId::from_key(&k[10..]).map(Change::Delete),
+                    };
+                    group.get_or_insert((number, Vec::new())).1.extend(change);
+                } else {
+                    self.absorb_points(group.take());
+                    if let Err(e) = self.absorb_settings(&k, v) {
+                        eprintln!("standby: {e}");
+                    }
+                }
+            }
+            self.absorb_points(group.take());
+        }
+    }
+
+    /// The next collection gets a higher number.
+    fn used(&self, number: u64) {
+        let mut last = self.admin.lock();
+        *last = number.max(*last);
+    }
+
+    fn by_number(&self, number: u64) -> Option<Arc<Collection>> {
+        self.collections.read().values().find(|c| c.number == number).cloned()
+    }
+
+    fn absorb_points(&self, group: Option<(u64, Vec<Change>)>) {
+        let Some((number, changes)) = group else { return };
+        let Some(c) = self.by_number(number) else { return };
+        let _changes = c.dropped.lock();
+        let mut inner = c.inner.write();
+        changes.into_iter().for_each(|x| inner.apply(x));
+        inner.compact();
+    }
+
+    fn absorb_settings(&self, k: &[u8], v: Option<Vec<u8>>) -> Result<(), Error> {
+        if k == ALIASES {
+            let new = v.map(|v| serde_json::from_slice(&v).map_err(|_| damaged(k))).transpose()?;
+            *self.aliases.write() = new.unwrap_or_default();
+            return Ok(());
+        }
+        let Some(name) = k.strip_prefix(META.as_bytes()) else { return Err(damaged(k)) };
+        let name = String::from_utf8_lossy(name).into_owned();
+        let old = self.collections.read().get(&name).cloned();
+        let Some(v) = v else {
+            self.collections.write().remove(&name);
+            old.into_iter().for_each(|c| *c.dropped.lock() = true);
+            return Ok(());
+        };
+        let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(k))?;
+        let number = meta["number"].as_u64().unwrap_or(0);
+        self.used(number);
+        let Some(c) = old.as_ref().filter(|c| c.number == number) else {
+            let c = Arc::new(Collection::new(&meta, &self.cache).map_err(|_| damaged(k))?);
+            for (k, v) in self.early.lock().remove(&number).unwrap_or_default() {
+                c.inner.write().apply(Change::Put(point_of(&k, &v)?));
+            }
+            self.collections.write().insert(name, c);
+            old.into_iter().for_each(|c| *c.dropped.lock() = true);
+            return Ok(());
+        };
+        let _changes = c.dropped.lock();
+        let (dense, _) = parse_config(&meta["config"]).map_err(|_| damaged(k))?;
+        *c.config.write() = meta["config"].clone();
+        let mut inner = c.inner.write();
+        inner.change_index(&dense);
+        let new = meta["schema"].as_object().cloned().unwrap_or_default();
+        let gone: Vec<String> = inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
+        gone.iter().for_each(|field| drop(inner.set_schema(field, None)));
+        for (field, spec) in &new {
+            if inner.schema().get(field).is_none_or(|f| f.spec != *spec) {
+                inner.set_schema(field, Some(Field::new(spec).map_err(|_| damaged(k))?));
+            }
+        }
+        Ok(())
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -318,7 +541,7 @@ impl Db {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
         }
         let c = Collection::new(&json!({"number": *last + 1, "config": config, "schema": {}}), &self.cache)?;
-        self.engine.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
         Ok(())
@@ -341,10 +564,10 @@ impl Db {
         }
         let (dense, _) = parse_config(&config)?;
         *c.config.write() = config;
-        let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
+        let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
             *c.config.write() = old;
-            return Err(e.into());
+            return Err(e);
         }
         c.inner.write().change_index(&dense);
         Ok(())
@@ -364,7 +587,7 @@ impl Db {
         };
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
-        self.engine.write(ops)?;
+        self.write(ops)?;
         *dropped = true;
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
@@ -427,17 +650,17 @@ impl Db {
                 ops.push(Op::Put(point_key(c.number, p.id), point.to_vec()));
                 c.inner.write().apply(Change::Put(p));
             }
-            self.engine.write(ops)?;
+            self.write(ops)?;
         }
         let old = self.collections.read().get(name).cloned();
         let mut dropped = old.as_ref().map(|o| o.dropped.lock());
-        self.engine.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         self.collections.write().insert(name.to_string(), Arc::new(c));
         if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
             **dropped = true;
             let inner = old.inner.read();
             let gone = inner.scan(None, None).map(|s| Op::Delete(point_key(old.number, inner.id(s))));
-            self.engine.write(gone.collect())?;
+            self.write(gone.collect())?;
         }
         Ok(())
     }
@@ -472,7 +695,7 @@ impl Db {
                 return Err(bad("unknown alias action"));
             }
         }
-        self.engine.write(vec![Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap())])?;
+        self.write(vec![Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap())])?;
         *self.aliases.write() = aliases;
         Ok(())
     }
@@ -484,10 +707,10 @@ impl Db {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let old = c.inner.write().set_schema(field, new);
-        let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
+        let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
             c.inner.write().set_schema(field, old);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
     }
@@ -507,10 +730,12 @@ impl Db {
         let changes = update.changes(&c.inner.read())?;
         if !changes.is_empty() {
             let ops = changes.iter().map(|x| match x {
-                Change::Put(p) | Change::Payload(p) => Op::Put(point_key(c.number, p.id), p.encode()),
+                Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
+                    Op::Put(point_key(c.number, p.id), p.encode())
+                }
                 Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
             });
-            self.engine.write(ops.collect())?;
+            self.write(ops.collect())?;
             let mut inner = c.inner.write();
             changes.into_iter().for_each(|x| inner.apply(x));
             inner.compact();

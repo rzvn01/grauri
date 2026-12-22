@@ -5,6 +5,7 @@ use crate::access::{only_reads_grpc, Access, Keys};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
+use crate::relay::{mark, Relay};
 use crate::types::ApiError;
 use serde_json::{json, Map, Value as Json};
 use std::collections::HashMap;
@@ -27,6 +28,13 @@ pub struct Service {
 
 fn bad(m: &str) -> Status {
     Status::invalid_argument(m)
+}
+
+/// Tells the relay to try the leader.
+fn elsewhere(tried: &'static str) -> Status {
+    let mut s = Status::unavailable("this instance does not lead");
+    s.metadata_mut().insert(crate::relay::RETRY, tonic::metadata::MetadataValue::from_static(tried));
+    s
 }
 
 fn unsupported<T>(what: &str) -> Result<T, Status> {
@@ -56,6 +64,10 @@ impl Service {
             Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
             Err(ApiError::NotFound(m)) => Err(Status::not_found(m)),
             Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
+            Err(ApiError::Standby) => Err(elsewhere("no")),
+            Err(ApiError::Storage(Error::Fenced | Error::Stopped(_))) if self.db.ha.is_some() => {
+                Err(elsewhere("maybe"))
+            }
             Err(ApiError::Storage(Error::Fenced)) => {
                 eprintln!("{}; stopping", Error::Fenced);
                 std::process::exit(4);
@@ -1317,6 +1329,8 @@ impl qdrant_server::Qdrant for Service {
 
 /// All services as one router. Keys are checked before a request is read.
 pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
+    let relay = db.ha.clone().map(|ha| Relay::new(ha, keys.clone(), true));
+    let source = db.clone();
     let s = Service { db };
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
@@ -1331,20 +1345,29 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             Access::ReadOnly => Some(Status::permission_denied("this API key can only read")),
             Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
         };
+        let source = source.clone();
         async move {
-            let answer = match refused {
+            let writes = !only_reads_grpc(r.uri().path());
+            let mut answer = match refused {
                 Some(status) => return status.into_http(),
                 None => next.run(r).await,
             };
             // Errors come as a header; a stream that starts well has none.
+            if let Some(at) = source.position().filter(|_| writes && source.ha.is_some()) {
+                mark(answer.headers_mut(), &at);
+            }
             count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));
             answer
         }
     };
-    tonic::service::Routes::new(qdrant_server::QdrantServer::new(s.clone()))
+    let router = tonic::service::Routes::new(qdrant_server::QdrantServer::new(s.clone()))
         .add_service(collections_server::CollectionsServer::new(s.clone()))
         .add_service(points)
         .add_service(snapshots_server::SnapshotsServer::new(s))
         .into_axum_router()
-        .layer(axum::middleware::from_fn(check))
+        .layer(axum::middleware::from_fn(check));
+    match relay {
+        Some(relay) => router.layer(axum::middleware::from_fn(move |r, next| relay.clone().handle(r, next))),
+        None => router,
+    }
 }

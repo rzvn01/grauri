@@ -1,4 +1,4 @@
-use grauri::follow::{Beat, Follower};
+use grauri::follow::{Beat, Follower, Takeover};
 use grauri::{Engine, Error, Op, Options};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -77,7 +77,11 @@ fn a_standby_takes_over_without_losing_anything() {
                 apply(&mut map, f.poll(version(dir.path())).unwrap());
             }
         }
-        let (new, rest) = f.take_over(Options::default()).unwrap();
+        if round % 4 == 3 {
+            // A new log that no beat has announced.
+            old.flush().unwrap();
+        }
+        let Takeover::Done(new, rest) = f.take_over().unwrap() else { panic!("lost against nobody") };
         apply(&mut map, rest);
         assert_eq!(map, real, "round {round}");
         assert!(matches!(old.write(vec![put(9999, "late")]), Err(Error::Fenced)));
@@ -125,11 +129,24 @@ fn a_standby_that_slept_too_long_must_load_again() {
 }
 
 #[test]
+fn only_one_of_two_standbys_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Engine::open(dir.path(), Options::default()).unwrap();
+    old.write(vec![put(1, "a")]).unwrap();
+    let ((mut a, _), (mut b, mut seen)) = (open(dir.path()), open(dir.path()));
+    let Takeover::Done(new, _) = a.take_over().unwrap() else { panic!("the first must win") };
+    assert!(matches!(b.take_over().unwrap(), Takeover::Lost));
+    new.write(vec![put(2, "b")]).unwrap();
+    apply(&mut seen, b.poll(version(dir.path())).unwrap());
+    assert_eq!(seen.len(), 2, "the loser keeps following");
+}
+
+#[test]
 fn beats_are_read_back() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(Beat::read(dir.path()), None);
     let long =
-        Beat { epoch: 9, version: 12, count: 100, address: "pod-1.grauri:6333".into(), released: false };
+        Beat { epoch: 9, version: 12, count: 100, address: "pod-1.grauri:6333".into(), ..Beat::default() };
     long.write(dir.path()).unwrap();
     assert_eq!(Beat::read(dir.path()), Some(long.clone()));
     let short = Beat { address: "a:1".into(), released: true, ..long };

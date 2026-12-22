@@ -4,6 +4,8 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
 use grauri::access::{only_reads, Access, Keys, Secure, Tls};
+use grauri::ha::{Ha, Settings};
+use grauri::relay::{mark, Relay, RETRY};
 use grauri::types::ApiError;
 use grauri::{api, db::Db, grpc, snapshot, Error};
 use serde_json::{json, Value};
@@ -38,6 +40,14 @@ fn reply(code: StatusCode, body: &Value) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
 }
 
+/// Tells the relay to try the leader.
+fn elsewhere(tried: &'static str) -> Response {
+    let body = json!({"status": {"error": "this instance does not lead"}});
+    let mut r = reply(StatusCode::SERVICE_UNAVAILABLE, &body);
+    r.headers_mut().insert(RETRY, header::HeaderValue::from_static(tried));
+    r
+}
+
 fn decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
@@ -46,6 +56,9 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let start = Instant::now();
     let path = req.uri().path().to_string();
     match path.as_str() {
+        "/readyz" if app.db.ha.as_ref().is_some_and(|h| !h.state().ready) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "loading").into_response();
+        }
         "/healthz" | "/livez" | "/readyz" => return "ok".into_response(),
         "/" => {
             let v = json!({"title": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
@@ -68,6 +81,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
+    let writes = !only_reads(&method, &path);
     if path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload")) {
         return snapshot_file(app, req, &path, start).await;
     }
@@ -97,11 +111,19 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (code, msg) = match result.await {
         Ok(Ok(v)) => {
             let time = start.elapsed().as_secs_f64();
-            return reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
+            let mut answer = reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
+            if let Some(at) = app.db.position().filter(|_| writes && app.db.ha.is_some()) {
+                mark(answer.headers_mut(), &at);
+            }
+            return answer;
         }
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),
         Ok(Err(ApiError::Conflict(m))) => (StatusCode::CONFLICT, m),
+        Ok(Err(ApiError::Standby)) => return elsewhere("no"),
+        Ok(Err(ApiError::Storage(Error::Fenced | Error::Stopped(_)))) if app.db.ha.is_some() => {
+            return elsewhere("maybe");
+        }
         Ok(Err(ApiError::Storage(Error::Fenced))) => {
             // Answers from this process would be outdated from now on.
             eprintln!("{}; stopping", Error::Fenced);
@@ -149,6 +171,8 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
                 let time = start.elapsed().as_secs_f64();
                 reply(StatusCode::OK, &json!({"result": true, "status": "ok", "time": time}))
             }
+            Ok(Err(ApiError::Standby)) => elsewhere("no"),
+            Ok(Err(ApiError::Storage(Error::Fenced))) if app.db.ha.is_some() => elsewhere("maybe"),
             Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
             Ok(Err(ApiError::BadRequest(m) | ApiError::Conflict(m) | ApiError::NotFound(m))) => {
                 error(StatusCode::BAD_REQUEST, m)
@@ -170,6 +194,9 @@ fn metrics(app: &App) -> String {
             n * 4096
         );
     }
+    if let Some(ha) = &app.db.ha {
+        out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", ha.state().leading as u8);
+    }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
             let inner = c.inner.read();
@@ -180,12 +207,18 @@ fn metrics(app: &App) -> String {
     out
 }
 
-async fn stop() {
-    let mut term =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+/// Waits for the signal to stop. The lead is handed over at once; requests that
+/// still arrive meanwhile are answered or sent to the new leader.
+async fn stop(ha: Option<Arc<Ha>>) {
+    let kind = tokio::signal::unix::SignalKind::terminate();
+    let mut term = tokio::signal::unix::signal(kind).expect("signal handler");
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+    if let Some(ha) = ha {
+        ha.step_down();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
 
@@ -195,18 +228,18 @@ fn fail(message: impl std::fmt::Display, code: i32) -> ! {
 }
 
 /// Serves one address until the process is told to stop.
-async fn listen(address: &str, router: axum::Router, tls: Option<Tls>) {
+async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Option<Arc<Ha>>) {
     let listener = tokio::net::TcpListener::bind(address).await;
     let listener = listener.unwrap_or_else(|e| fail(format!("cannot listen on {address}: {e}"), 2));
     let served = match tls {
         Some(tls) => {
             let secure = Secure::new(listener, tls).expect("listener has an address");
-            axum::serve(secure, router).with_graceful_shutdown(stop()).await
+            axum::serve(secure, router).with_graceful_shutdown(stop(ha)).await
         }
         None => {
             // Without this, small answers wait 40 ms for the client.
             let quick = listener.tap_io(|s| drop(s.set_nodelay(true)));
-            axum::serve(quick, router).with_graceful_shutdown(stop()).await
+            axum::serve(quick, router).with_graceful_shutdown(stop(ha)).await
         }
     };
     served.expect("server failed");
@@ -231,21 +264,49 @@ async fn main() {
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();
-    let db = Db::open(dir.as_ref()).unwrap_or_else(|e| {
-        eprintln!("cannot open {dir}: {e}");
-        std::process::exit(3);
+    let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
+    let ha = env("GRAURI_ADVERTISE").map(|host| {
+        let port = |a: &str| a.rsplit(':').next().unwrap_or("").to_string();
+        let seconds = match env("GRAURI_TAKEOVER_SECONDS").map(|v| v.parse::<u64>()) {
+            None => 5,
+            Some(Ok(n)) if (2..=300).contains(&n) => n,
+            Some(_) => fail("GRAURI_TAKEOVER_SECONDS must be a number from 2 to 300", 2),
+        };
+        let ha = Arc::new(Ha::new(Settings {
+            address: format!("{host}:{}", port(&address)),
+            grpc: format!("{host}:{}", port(&grpc_address)),
+            timeout: std::time::Duration::from_secs(seconds),
+        }));
+        if let Some(tls) = &tls {
+            *ha.fingerprint.lock() = tls.fingerprint();
+        }
+        (ha, host)
     });
+    let opened = match &ha {
+        Some((ha, host)) => {
+            // The address is part of the name, so that instances on one host differ.
+            Db::join(dir.as_ref(), ha.clone(), &format!("{host}-{address}"))
+        }
+        None => Db::open(dir.as_ref()),
+    };
+    let db = opened.unwrap_or_else(|e| fail(format!("cannot open {dir}: {e}"), 3));
+    let ha = ha.map(|h| h.0);
     let app = Arc::new(App { db, keys: keys.clone(), limit });
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",
         app.db.names().len(),
         start.elapsed()
     );
-    let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
+    let relay = ha.clone().map(|ha| Relay::new(ha, keys.clone(), false));
     let grpc = grpc::router(app.db.clone(), limit, keys, count);
-    let rest = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
-    if let Some(tls) = tls.clone() {
-        tokio::spawn(tls.renew(std::time::Duration::from_secs(60)));
+    let mut rest = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
+    if let Some(relay) = relay {
+        rest = rest.layer(axum::middleware::from_fn(move |r, next| relay.clone().handle(r, next)));
     }
-    tokio::join!(listen(&address, rest, tls.clone()), listen(&grpc_address, grpc, tls));
+    if let Some(tls) = tls.clone() {
+        let ha = ha.clone();
+        let notice = Box::new(move |f| ha.iter().for_each(|h| h.fingerprint.lock().clone_from(&f)));
+        tokio::spawn(tls.renew(std::time::Duration::from_secs(60), notice));
+    }
+    tokio::join!(listen(&address, rest, tls.clone(), ha.clone()), listen(&grpc_address, grpc, tls, ha));
 }

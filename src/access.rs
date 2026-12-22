@@ -72,6 +72,7 @@ pub fn only_reads_grpc(path: &str) -> bool {
 }
 
 type Loaded = Arc<ServerConfig>;
+type Notice = Box<dyn Fn(String) + Send>;
 
 /// Certificate and key files. They are read again when they change.
 #[derive(Clone)]
@@ -109,7 +110,14 @@ impl Tls {
     }
 
     /// Keeps the old certificate while the new files are incomplete.
-    pub async fn renew(self, every: Duration) {
+    /// SHA-256 of the certificate, for other instances.
+    pub fn fingerprint(&self) -> String {
+        let first = CertificateDer::pem_file_iter(&self.files[0]).ok().and_then(|mut c| c.next()?.ok());
+        first.map(|c| crate::relay::fingerprint(&c)).unwrap_or_default()
+    }
+
+    /// Tells `notice` the fingerprint of every new certificate.
+    pub async fn renew(self, every: Duration, notice: Notice) {
         loop {
             tokio::time::sleep(every).await;
             let seen = changed(&self.files);
@@ -118,6 +126,7 @@ impl Tls {
                     Ok(c) => {
                         *self.now.write().unwrap() = (c, seen);
                         println!("certificate reloaded");
+                        notice(self.fingerprint());
                     }
                     Err(e) => eprintln!("certificate not reloaded: {e}"),
                 }

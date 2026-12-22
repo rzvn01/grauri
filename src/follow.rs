@@ -4,7 +4,8 @@
 //! may write is decided by the manifest and `OWNER`, so a standby that takes
 //! over too early stops the old leader but loses nothing.
 use crate::engine::{
-    merged, read_manifest, remember, Delta, Engine, Error, Manifest, Op, Options, Result, Writer,
+    commit, merged, new_token, read_manifest, remember, write_owner, Delta, Engine, Error, Manifest, Op,
+    Options, Result, Writer,
 };
 use crate::frame;
 use crate::fsio;
@@ -22,8 +23,11 @@ pub struct Beat {
     /// Newest manifest version.
     pub version: u64,
     pub count: u64,
-    /// Where standbys send writes.
+    /// Where standbys send writes, REST and gRPC.
     pub address: String,
+    pub grpc: String,
+    /// SHA-256 of the leader's certificate, empty without TLS.
+    pub fingerprint: String,
     /// The leader has stopped on purpose; no need to wait.
     pub released: bool,
 }
@@ -45,6 +49,13 @@ impl Beat {
     pub fn read(dir: &Path) -> Option<Beat> {
         serde_json::from_slice(&fsio::read_fresh(&dir.join("LEADER")).ok()?).ok()
     }
+}
+
+pub enum Takeover {
+    /// The new writer, and changes that were not read before.
+    Done(Engine, Vec<Vec<Op>>),
+    /// Another standby was faster.
+    Lost,
 }
 
 pub struct Follower {
@@ -71,6 +82,25 @@ impl Follower {
             None => Ok(()),
         })?;
         Ok(f)
+    }
+
+    /// True once a leader has finished starting in this directory.
+    pub fn exists(dir: &Path) -> Result<bool> {
+        Ok(read_manifest(dir, None)?.is_some_and(|m| m.log.is_some()))
+    }
+
+    pub(crate) fn resume(
+        dir: PathBuf,
+        manifest: Manifest,
+        log: String,
+        offset: u64,
+        delta: Delta,
+    ) -> Follower {
+        Follower { dir, manifest, log, offset, delta }
+    }
+
+    pub fn position(&self) -> (String, u64) {
+        (self.log.clone(), self.offset)
     }
 
     /// Complete batches after the current position, up to `end`.
@@ -126,13 +156,41 @@ impl Follower {
         Ok(out)
     }
 
-    /// Becomes the leader. Returns the changes that were not read before.
-    /// After `Error::Behind` the directory has to be opened normally.
-    pub fn take_over(mut self, options: Options) -> Result<(Engine, Vec<Vec<Op>>)> {
-        let (claimed, token) = Writer::claim(&self.dir)?;
+    /// Tries to become the leader. After an error the data has to be loaded again.
+    pub fn take_over(&mut self) -> Result<Takeover> {
+        let token = new_token()?;
+        let mut seen = Vec::new();
+        let claimed = loop {
+            let claimed = self.manifest.claimed_by(&token);
+            if commit(&self.dir, &claimed)? {
+                break claimed;
+            }
+            // This version exists. The old leader may have started a new log
+            // without telling; anybody else is a new leader.
+            let next = self.next_manifest()?;
+            if next.epoch != self.manifest.epoch {
+                return if seen.is_empty() { Ok(Takeover::Lost) } else { Err(Error::Behind) };
+            }
+            seen.extend(self.advance(next)?);
+        };
+        write_owner(&self.dir, &token)?;
         // From here on the previous leader cannot acknowledge anything.
-        let rest = self.advance(claimed)?;
-        let writer = Writer::begin(&self.dir, options, self.manifest, token, self.delta, self.offset)?;
-        Ok((Engine::start(writer, None)?, rest))
+        seen.extend(self.advance(claimed)?);
+        let delta = std::mem::take(&mut self.delta);
+        let writer =
+            Writer::begin(&self.dir, Options::default(), self.manifest.clone(), token, delta, self.offset)?;
+        Ok(Takeover::Done(Engine::start(writer, None)?, seen))
+    }
+
+    /// The client of the file system may need a moment to see a new file.
+    fn next_manifest(&self) -> Result<Manifest> {
+        for _ in 0..200 {
+            match read_manifest(&self.dir, Some(self.manifest.version + 1)) {
+                Ok(Some(m)) => return Ok(m),
+                Err(Error::Corrupt(e)) => return Err(Error::Corrupt(e)),
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        Err(Error::Behind)
     }
 }

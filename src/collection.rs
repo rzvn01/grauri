@@ -67,6 +67,8 @@ pub enum Change {
     Put(Point),
     /// The vectors are the ones already stored.
     Payload(Point),
+    /// Vectors are compared even where that means reading them from the cache.
+    Follow(Point),
     Delete(PointId),
 }
 
@@ -173,6 +175,10 @@ impl Inner {
                     self.replace_payload(slot, p);
                 }
             }
+            Change::Follow(p) => match self.ids.get(&p.id) {
+                Some(&slot) if self.vectors(slot) == p.vectors => self.replace_payload(slot, p),
+                _ => self.apply(Change::Put(p)),
+            },
             Change::Put(p) => {
                 if let Some(&slot) = self.ids.get(&p.id) {
                     let cheap = !self.dense.values().any(|d| d.params.quantized);

@@ -6,6 +6,7 @@
 //!   the server after every log sync and before the write is acknowledged.
 //! * Segments are immutable. Logs are append-only and never reopened for
 //!   writing after a restart.
+use crate::follow::Follower;
 use crate::frame;
 use crate::fsio::{self, crash_point};
 use serde::{Deserialize, Serialize};
@@ -13,8 +14,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,11 +70,13 @@ pub struct Options {
     pub max_segments: usize,
     /// Upper bound for the data synced together.
     pub group_bytes: usize,
+    /// Refuse a directory that has been used before.
+    pub only_new: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { flush_bytes: 64 << 20, max_segments: 8, group_bytes: 8 << 20 }
+        Options { flush_bytes: 64 << 20, max_segments: 8, group_bytes: 8 << 20, only_new: false }
     }
 }
 
@@ -81,7 +85,7 @@ pub struct Manifest {
     format: u32,
     pub version: u64,
     /// Version at which the current owner claimed the directory.
-    epoch: u64,
+    pub epoch: u64,
     token: String,
     pub segments: Vec<String>,
     pub log: Option<String>,
@@ -104,10 +108,36 @@ enum Msg {
     Flush(Sender<Result<()>>),
 }
 
+/// What others may know about the writer.
+pub struct Status {
+    pub epoch: u64,
+    version: AtomicU64,
+    failed: AtomicBool,
+    at: Mutex<(String, u64)>,
+}
+
+impl Status {
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::SeqCst)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// Log and length after the last write.
+    pub fn at(&self) -> (String, u64) {
+        self.at.lock().unwrap().clone()
+    }
+}
+
 pub struct Engine {
     state: Arc<RwLock<Option<Map>>>,
     tx: Option<Sender<Msg>>,
-    writer: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<Writer>>,
+    status: Arc<Status>,
+    dir: PathBuf,
+    token: String,
 }
 
 impl Engine {
@@ -135,9 +165,33 @@ impl Engine {
         let state = Arc::new(RwLock::new(map));
         let (tx, rx) = channel();
         let shared = state.clone();
+        let (status, dir, token) = (writer.status.clone(), writer.dir.clone(), writer.manifest.token.clone());
         let handle =
             std::thread::Builder::new().name("log-writer".into()).spawn(move || writer.run(rx, shared))?;
-        Ok(Engine { state, tx: Some(tx), writer: Some(handle) })
+        Ok(Engine { state, tx: Some(tx), writer: Some(handle), status, dir, token })
+    }
+
+    pub fn status(&self) -> Arc<Status> {
+        self.status.clone()
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// False once another process has taken over.
+    pub fn is_owner(&self) -> bool {
+        owned_by(&self.dir, &self.token)
+    }
+
+    /// Stops writing. None if the contents of the log are uncertain.
+    pub(crate) fn release(mut self) -> Option<Follower> {
+        self.tx.take();
+        let w = self.writer.take()?.join().ok()?;
+        let log = w.manifest.log.clone()?;
+        w.failed
+            .is_none()
+            .then(|| Follower::resume(w.dir.clone(), w.manifest.clone(), log, w.log_len, w.delta))
     }
 
     /// Applies all operations atomically. Returns once they are durable.
@@ -197,6 +251,7 @@ pub struct Writer {
     delta: Delta,
     next_file: u64,
     failed: Option<Error>,
+    status: Arc<Status>,
 }
 
 impl Writer {
@@ -205,7 +260,7 @@ impl Writer {
         options: Options,
         visit: &mut dyn FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
     ) -> Result<Writer> {
-        let (claimed, token) = Writer::claim(dir)?;
+        let (claimed, token) = Writer::claim(dir, options.only_new)?;
 
         // The previous owner can no longer acknowledge anything, so the log is final.
         let mut delta = Delta::new();
@@ -227,10 +282,11 @@ impl Writer {
     }
 
     /// Makes this process the only one that can have writes acknowledged.
-    pub(crate) fn claim(dir: &Path) -> Result<(Manifest, String)> {
+    /// With `only_new`, a directory that somebody has used is left alone.
+    pub(crate) fn claim(dir: &Path, only_new: bool) -> Result<(Manifest, String)> {
         fs::create_dir_all(dir)?;
         let token = new_token()?;
-        let claimed = claim(dir, &token)?;
+        let claimed = claim(dir, &token, only_new)?;
         crash_point("claimed");
         write_owner(dir, &token)?;
         crash_point("owner-written");
@@ -250,7 +306,14 @@ impl Writer {
         debug_assert_eq!(claimed.token, token);
         let first_log = format!("log-{:020}-{:010}", claimed.epoch, 0);
         let log = fsio::create_new(&dir.join(&first_log))?;
+        let status = Arc::new(Status {
+            epoch: claimed.epoch,
+            version: AtomicU64::new(claimed.version),
+            failed: AtomicBool::new(false),
+            at: Mutex::new((first_log.clone(), 0)),
+        });
         let mut w = Writer {
+            status,
             dir: dir.to_path_buf(),
             options,
             manifest: claimed,
@@ -266,7 +329,7 @@ impl Writer {
         Ok(w)
     }
 
-    fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Option<Map>>>) {
+    fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Option<Map>>>) -> Writer {
         let mut held = None;
         while let Some(msg) = held.take().or_else(|| rx.recv().ok()) {
             let (first, done) = match msg {
@@ -317,6 +380,7 @@ impl Writer {
                 let _ = self.guarded(Self::flush);
             }
         }
+        self
     }
 
     /// After any failure the state of the file is unknown, so nothing more is
@@ -336,6 +400,7 @@ impl Writer {
         }
         if let Err(e) = &r {
             self.failed = Some(e.clone());
+            self.status.failed.store(true, Ordering::SeqCst);
         }
         r
     }
@@ -354,6 +419,7 @@ impl Writer {
         crash_point("log-after-sync");
         self.check_owner()?;
         self.log_len += buf.len() as u64;
+        self.status.at.lock().unwrap().1 = self.log_len;
         Ok(())
     }
 
@@ -413,6 +479,8 @@ impl Writer {
         self.manifest = next;
         self.delta.clear();
         self.check_owner()?;
+        *self.status.at.lock().unwrap() = (self.manifest.log.clone().unwrap_or_default(), 0);
+        self.status.version.store(self.manifest.version, Ordering::SeqCst);
         crash_point("committed-before-cleanup");
         for name in obsolete {
             let _ = fs::remove_file(self.dir.join(name));
@@ -506,7 +574,7 @@ pub(crate) fn read_manifest(dir: &Path, version: Option<u64>) -> Result<Option<M
     Ok(Some(m))
 }
 
-fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
+pub(crate) fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
     let json = |e: serde_json::Error| Error::Io(e.to_string());
     let manifest = serde_json::to_string(m).map_err(json)?;
     let checked = Checked { crc: crc32fast::hash(manifest.as_bytes()), manifest };
@@ -515,9 +583,21 @@ fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
     Ok(fsio::publish_exclusive(&tmp, &dir.join(manifest_name(m.version)), &bytes)?)
 }
 
-fn claim(dir: &Path, token: &str) -> Result<Manifest> {
+impl Manifest {
+    /// The next version, owned by `token`.
+    pub(crate) fn claimed_by(&self, token: &str) -> Manifest {
+        let version = self.version + 1;
+        Manifest { version, epoch: version, token: token.to_string(), ..self.clone() }
+    }
+}
+
+pub(crate) fn owned_by(dir: &Path, token: &str) -> bool {
+    fsio::read_fresh(&dir.join("OWNER")).is_ok_and(|t| t == token.as_bytes())
+}
+
+fn claim(dir: &Path, token: &str, only_new: bool) -> Result<Manifest> {
     for _ in 0..100 {
-        let mut m = read_manifest(dir, None)?.unwrap_or(Manifest {
+        let m = read_manifest(dir, None)?.unwrap_or(Manifest {
             format: 1,
             version: 0,
             epoch: 0,
@@ -526,9 +606,10 @@ fn claim(dir: &Path, token: &str) -> Result<Manifest> {
             log: None,
             before: Vec::new(),
         });
-        m.version += 1;
-        m.epoch = m.version;
-        m.token = token.to_string();
+        if only_new && m.version > 0 {
+            return Err(Error::Fenced);
+        }
+        let m = m.claimed_by(token);
         if commit(dir, &m)? {
             return Ok(m);
         }
@@ -539,7 +620,7 @@ fn claim(dir: &Path, token: &str) -> Result<Manifest> {
 
 /// Overwritten in place on purpose: tokens have a fixed length, and keeping the
 /// same file lets NFS clients revalidate it with a plain open.
-fn write_owner(dir: &Path, token: &str) -> Result<()> {
+pub(crate) fn write_owner(dir: &Path, token: &str) -> Result<()> {
     let path = dir.join("OWNER");
     let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
     f.write_all(token.as_bytes())?;
@@ -548,7 +629,7 @@ fn write_owner(dir: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
-fn new_token() -> Result<String> {
+pub(crate) fn new_token() -> Result<String> {
     let mut random = [0u8; 16];
     io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut random)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

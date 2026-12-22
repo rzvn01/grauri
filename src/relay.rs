@@ -1,0 +1,360 @@
+//! Sends writes to the leader. Runs in front of both interfaces.
+use crate::access::{only_reads, only_reads_grpc, Access, Keys};
+use crate::follow::Beat;
+use crate::ha::{Ha, Position};
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use http_body_util::Full;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{self, DigitallySignedStruct, SignatureScheme};
+
+/// Marks an answer of an instance that does not lead. `no` means that nothing
+/// was tried, `maybe` that the write may or may not have been stored.
+pub const RETRY: &str = "x-grauri-retry";
+const FORWARDED: &str = "x-grauri-forwarded";
+/// Log position after a write.
+const AT: &str = "x-grauri-at";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+type HttpClient = Client<Connector, Full<Bytes>>;
+
+#[derive(Clone)]
+pub struct Relay {
+    ha: Arc<Ha>,
+    keys: Keys,
+    grpc: bool,
+    client: HttpClient,
+    /// Certificate the leader is expected to show, from its beat.
+    expected: Arc<Mutex<String>>,
+}
+
+enum Sent {
+    Answer(Response),
+    /// The leader was not reached.
+    NotSent,
+    /// The connection broke or another instance leads now.
+    Unknown,
+}
+
+fn text(h: &HeaderMap, name: &str) -> Option<String> {
+    Some(h.get(name)?.to_str().ok()?.to_string())
+}
+
+impl Relay {
+    pub fn new(ha: Arc<Ha>, keys: Keys, grpc: bool) -> Relay {
+        let expected = Arc::new(Mutex::new(String::new()));
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder.http2_only(grpc).pool_idle_timeout(Duration::from_secs(20));
+        let client = builder.build(Connector { expected: expected.clone(), grpc });
+        Relay { ha, keys, grpc, client, expected }
+    }
+
+    fn reads(&self, r: &Request) -> bool {
+        let path = r.uri().path();
+        if self.grpc {
+            return only_reads_grpc(path);
+        }
+        !path.starts_with("/collections") || only_reads(r.method().as_str(), path)
+    }
+
+    /// Reads that must see the newest state go to the leader.
+    fn strict(&self, r: &Request) -> bool {
+        let query = r.uri().query().unwrap_or("");
+        query.split('&').any(|p| p.starts_with("consistency=")) || r.headers().contains_key("consistency")
+    }
+
+    fn refuse(&self, message: &str, retry: Option<&'static str>) -> Response {
+        let mut r = if self.grpc {
+            tonic::Status::unavailable(message).into_http()
+        } else {
+            let body = serde_json::json!({"status": {"error": message}}).to_string();
+            let kind = [("content-type", "application/json")];
+            (StatusCode::SERVICE_UNAVAILABLE, kind, body).into_response()
+        };
+        if let Some(v) = retry {
+            r.headers_mut().insert(RETRY, HeaderValue::from_static(v));
+        }
+        r
+    }
+
+    pub async fn handle(self, r: Request, next: Next) -> Response {
+        let path = r.uri().path();
+        let own = path == "/" || path == "/metrics" || path.ends_with("z") || path.ends_with("/HealthCheck");
+        let local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
+        if own || local || self.keys.check(r.headers()) == Access::Denied {
+            return next.run(r).await;
+        }
+        let forwarded = r.headers().contains_key(FORWARDED);
+        // Repeating these gives the same result.
+        let repeatable = self.reads(&r) || path.contains("/points") || path.starts_with("/qdrant.Points/");
+        let (head, body) = r.into_parts();
+        let Ok(body) = to_bytes(body, usize::MAX).await else {
+            return self.refuse("the request is incomplete", None);
+        };
+        let build = || {
+            let mut r = Request::new(Body::from(body.clone()));
+            *r.method_mut() = head.method.clone();
+            *r.uri_mut() = head.uri.clone();
+            *r.version_mut() = head.version;
+            *r.headers_mut() = head.headers.clone();
+            r
+        };
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE {
+            let state = self.ha.state();
+            let elsewhere = !state.leading;
+            let sent = if state.leading {
+                let answer = next.clone().run(build()).await;
+                // An answer that needed no write is only right while leading.
+                let ha = self.ha.clone();
+                match tokio::task::spawn_blocking(move || ha.confirm()).await {
+                    Ok(true) => Sent::Answer(answer),
+                    _ if forwarded => return self.refuse("this instance does not lead", Some("maybe")),
+                    _ => Sent::Unknown,
+                }
+            } else if forwarded {
+                return self.refuse("this instance does not lead", Some("no"));
+            } else if let Some(leader) = &state.leader {
+                self.forward(leader, build()).await
+            } else {
+                Sent::NotSent
+            };
+            match sent {
+                Sent::Answer(mut a) => match text(a.headers(), RETRY).as_deref() {
+                    None => {
+                        if let Some(at) = text(a.headers(), AT) {
+                            if let (true, Some((log, offset))) = (elsewhere, at.split_once(':')) {
+                                self.ha.raise((log.to_string(), offset.parse().unwrap_or(0)));
+                            }
+                            if !forwarded {
+                                a.headers_mut().remove(AT);
+                            }
+                        }
+                        return a;
+                    }
+                    Some("maybe") if !repeatable => break,
+                    // The first instance repeats the request.
+                    Some(_) if forwarded => return a,
+                    Some(_) => {}
+                },
+                Sent::Unknown if !repeatable => break,
+                Sent::NotSent | Sent::Unknown => {}
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.refuse("the leader changed; it is unknown whether the request was carried out", None)
+    }
+
+    async fn forward(&self, leader: &Beat, mut r: Request) -> Sent {
+        let address = if self.grpc { &leader.grpc } else { &leader.address };
+        let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };
+        self.expected.lock().unwrap().clone_from(&leader.fingerprint);
+        let rest = r.uri().path_and_query().map_or("/", |p| p.as_str());
+        let Ok(uri) = format!("{scheme}://{address}{rest}").parse::<Uri>() else { return Sent::NotSent };
+        *r.uri_mut() = uri;
+        for h in ["host", "connection", "transfer-encoding", "content-length"] {
+            r.headers_mut().remove(h);
+        }
+        *r.version_mut() = if self.grpc { axum::http::Version::HTTP_2 } else { axum::http::Version::HTTP_11 };
+        r.headers_mut().insert(FORWARDED, HeaderValue::from_static("1"));
+        let (head, body) = r.into_parts();
+        let Ok(body) = to_bytes(body, usize::MAX).await else { return Sent::NotSent };
+        let answer = self.client.request(Request::from_parts(head, Full::new(body)));
+        tokio::pin!(answer);
+        loop {
+            tokio::select! {
+                a = &mut answer => return match a {
+                    Ok(a) => Sent::Answer(a.map(Body::new)),
+                    Err(e) if e.is_connect() => Sent::NotSent,
+                    Err(_) => Sent::Unknown,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    // A frozen leader never answers.
+                    let s = self.ha.state();
+                    if s.leading || s.leader.is_some_and(|l| l.epoch > leader.epoch) {
+                        return Sent::Unknown;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds the position to answers of the leader.
+pub fn mark(headers: &mut HeaderMap, at: &Position) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}:{}", at.0, at.1)) {
+        headers.insert(AT, v);
+    }
+}
+
+#[derive(Clone)]
+struct Connector {
+    expected: Arc<Mutex<String>>,
+    grpc: bool,
+}
+
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+macro_rules! each {
+    ($self:ident, $s:ident => $e:expr) => {
+        match $self.get_mut() {
+            Stream::Plain($s) => $e,
+            Stream::Tls($s) => $e,
+        }
+    };
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(self: Pin<&mut Self>, c: &mut Context, b: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_read(c, b))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(self: Pin<&mut Self>, c: &mut Context, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        each!(self, s => Pin::new(s).poll_write(c, b))
+    }
+    fn poll_flush(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_flush(c))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_shutdown(c))
+    }
+}
+
+pub struct Io(TokioIo<Stream>);
+
+impl Connection for Io {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl hyper::rt::Read for Io {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        c: &mut Context,
+        b: hyper::rt::ReadBufCursor,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(c, b)
+    }
+}
+
+impl hyper::rt::Write for Io {
+    fn poll_write(self: Pin<&mut Self>, c: &mut Context, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(c, b)
+    }
+    fn poll_flush(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(c)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(c)
+    }
+}
+
+impl tower::Service<Uri> for Connector {
+    type Response = Io;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<Io>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let expected = self.expected.lock().unwrap().clone();
+        let protocol: &[u8] = if self.grpc { b"h2" } else { b"http/1.1" };
+        Box::pin(async move {
+            let late = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
+            let address = uri.authority().map(|a| a.to_string()).unwrap_or_default();
+            let tcp = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(address));
+            let tcp = tcp.await.map_err(late)??;
+            tcp.set_nodelay(true)?;
+            if expected.is_empty() {
+                return Ok(Io(TokioIo::new(Stream::Plain(tcp))));
+            }
+            let mut config = config(expected).map_err(std::io::Error::other)?;
+            config.alpn_protocols = vec![protocol.to_vec()];
+            let name = ServerName::try_from("leader").expect("valid name");
+            let shake = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp);
+            let tls = tokio::time::timeout(Duration::from_secs(2), shake).await.map_err(late)??;
+            Ok(Io(TokioIo::new(Stream::Tls(Box::new(tls)))))
+        })
+    }
+}
+
+#[allow(deprecated)] // See `access.rs`.
+fn config(expected: String) -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(Pinned { expected, provider: provider.clone() });
+    let builder =
+        rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    Ok(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth())
+}
+
+/// Accepts only the certificate that the leader named on the shared directory.
+#[derive(Debug)]
+struct Pinned {
+    expected: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+pub fn fingerprint(cert: &CertificateDer) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, cert);
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer,
+        _: &[CertificateDer],
+        _: &ServerName,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if fingerprint(cert) == self.expected {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(rustls::Error::General("this is not the certificate of the leader".into()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}

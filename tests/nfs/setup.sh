@@ -5,6 +5,7 @@ set -e
 EXPORT=/srv/grauri-test
 mkdir -p /etc/exports.d $EXPORT /mnt/node1 /mnt/node2
 modprobe -a nfs nfsd
+sysctl -qw net.ipv4.ip_forward=1
 mountpoint -q /proc/fs/nfsd || mount -t nfsd nfsd /proc/fs/nfsd
 if ! mountpoint -q /mnt/node1; then
     systemctl stop nfs-server
@@ -20,6 +21,8 @@ for i in 1 2; do
     ip -n node$i addr add 10.213.$i.2/24 dev eth0
     ip -n node$i link set eth0 up
     ip -n node$i link set lo up
+    # The nodes reach each other through this machine.
+    ip -n node$i route add default via 10.213.$i.1
     # Same hostname on both clients: without this the server sees one machine.
     ip netns exec node$i sh -c "echo grauri-node$i > /sys/fs/nfs/net/nfs_client/identifier"
 done
