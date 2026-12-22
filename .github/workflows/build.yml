@@ -1,9 +1,8 @@
 name: Build Grauri
+# Runs for version tags and when started by hand, to save minutes.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -90,7 +89,6 @@ jobs:
           curl -sSf -X PUT localhost:7333/collections/a -H 'content-type: application/json' -d '{"vectors":{"size":2,"distance":"Dot"}}'
           docker restart try && sleep 2 && curl -sSf localhost:7333/collections/a
       - name: Publish image
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
