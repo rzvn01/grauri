@@ -6,3 +6,8 @@ License, Version 2.0. health.proto is a shortened copy of qdrant.proto.
 
 src/stopwords.tsv is built from the stop word lists in the same version of
 Qdrant (lib/segment/src/index/field_index/full_text_index/stop_words).
+
+src/folding.tsv is built from the table in the same version of Qdrant
+(lib/segment/src/index/field_index/full_text_index/tokenizers/ascii_folding.rs),
+which follows the ASCIIFoldingFilter of Apache Lucene, copyright The Apache
+Software Foundation, licensed under the Apache License, Version 2.0.

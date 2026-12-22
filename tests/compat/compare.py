@@ -2,88 +2,10 @@
 """Sends the same requests to a reference server and to grauri and compares
 the answers. usage: compare.py <reference url> <grauri url>
 GRAURI_API_KEY is sent to the second one."""
-import os, random, sys, uuid, warnings
-from qdrant_client import QdrantClient, models as m
+import uuid
+from common import *
 
-warnings.filterwarnings("ignore")
-# With GRPC=1 both are asked over gRPC, on the port after the REST port.
-G = bool(os.environ.get("GRPC"))
-A, B = (QdrantClient(url=u, prefer_grpc=G, grpc_port=int(u.rsplit(":", 1)[1]) + 1, timeout=60, api_key=k)
-        for u, k in ((sys.argv[1], None), (sys.argv[2], os.environ.get("GRAURI_API_KEY"))))
-CODES = {"NOT_FOUND": 404, "INVALID_ARGUMENT": 400, "ALREADY_EXISTS": 409}
-if os.environ.get("QUANTIZED"):
-    # Only the second server saves memory; the answers must not change.
-    create = B.create_collection
-    B.create_collection = lambda *a, **k: create(*a, **k, quantization_config=m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type="int8")))
-R = random.Random(7)
-N, DIM = 1500, 24
-passed, failed = 0, []
-
-
-def vec(n=DIM):
-    return [R.gauss(0, 1) for _ in range(n)]
-
-
-def sparse():
-    idx = R.sample(range(60), 8)
-    return m.SparseVector(indices=idx, values=[round(R.uniform(0.1, 2), 3) for _ in idx])
-
-
-def plain(x):
-    if hasattr(x, "model_dump"):
-        x = x.model_dump()
-    if isinstance(x, dict):
-        return {k: plain(v) for k, v in x.items() if k not in ("version", "operation_id", "shard_key")}
-    if isinstance(x, (list, tuple)):
-        return [plain(v) for v in x]
-    return x
-
-
-def equal(a, b):
-    if isinstance(a, float) or isinstance(b, float):
-        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 2e-4 * max(1, abs(a))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(equal(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
-    return a == b
-
-
-def ties(rows):
-    """Points with equal scores may come in any order."""
-    if isinstance(rows, dict) and "points" in rows:
-        return dict(rows, points=ties(rows["points"]))
-    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and "score" in rows[0]:
-        return sorted(rows, key=lambda r: (-round(r["score"], 3), str(r["id"])))
-    return rows
-
-
-def run(c, f):
-    try:
-        return ties(plain(f(c)))
-    except Exception as e:
-        code = e.code().name if hasattr(e, "code") else None
-        return {"error": CODES.get(code, code) or getattr(e, "status_code", type(e).__name__)}
-
-
-def same(name, f):
-    global passed
-    a, b = run(A, f), run(B, f)
-    if equal(a, b):
-        passed += 1
-    else:
-        failed.append(name)
-        print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   grauri  {str(b)[:420]}")
-
-
-F, C = m.Filter, m.FieldCondition
-
-
-def fc(key, **k):
-    return C(key=key, **k)
-
-
-D = m.Distance
+N = 1500
 for name in ("docs", "eu", "man", "dot", "scale"):
     for c in (A, B):
         c.delete_collection(name)
@@ -353,5 +275,4 @@ same("error: bad id", lambda c: c.retrieve("docs", ["not-a-uuid"]))
 same("delete collection", lambda c: c.delete_collection("eu"))
 same("delete collection again", lambda c: c.delete_collection("eu"))
 same("collections left", lambda c: sorted(x.name for x in c.get_collections().collections))
-print(f"{passed} identical, {len(failed)} different")
-sys.exit(bool(failed))
+finish()

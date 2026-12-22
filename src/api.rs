@@ -150,10 +150,6 @@ pub fn handle(
         let status = if arg("wait") == Some("true") { "completed" } else { "acknowledged" };
         json!({"operation_id": n, "status": status})
     };
-    let batch = |f: &dyn Fn(&Value) -> ApiResult<Value>| -> ApiResult<Value> {
-        let list = body["searches"].as_array().ok_or_else(|| bad("`searches` is required"))?;
-        Ok(Value::Array(list.iter().map(f).collect::<ApiResult<_>>()?))
-    };
     Ok(match (method, path) {
         ("GET", ["collections"]) => {
             json!({"collections": db.names().iter().map(|n| json!({"name": n})).collect::<Vec<_>>()})
@@ -177,6 +173,8 @@ pub fn handle(
             db.change_settings(c, &Value::Object(new))?;
             json!(true)
         }
+        ("PUT", ["collections", c, "vectors", name]) => done(db.add_vector(c, name, &body)?),
+        ("DELETE", ["collections", c, "vectors", name]) => done(db.remove_vector(c, name)?),
         ("DELETE", ["collections", c]) => json!(db.delete(c)?),
         ("GET", ["collections", c, "exists"]) => json!({"exists": db.get(c).is_ok()}),
         ("GET", ["collections", c, "aliases"]) => aliases(db, Some(c)),
@@ -229,27 +227,26 @@ pub fn handle(
         ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner.read(), &body)?,
         ("POST", ["collections", c, "facet"]) => query::facet(&db.get(c)?.inner.read(), &body)?,
         ("POST", ["collections", c, "points", "query"]) => {
-            json!({"points": query::query(&db.get(c)?.inner.read(), &body)?})
+            json!({"points": query::query(db, c, &body)?})
         }
-        ("POST", ["collections", c, "points", "query", "batch"]) => {
-            let c = db.get(c)?;
-            batch(&|b| Ok(json!({"points": query::query(&c.inner.read(), b)?})))?
-        }
-        ("POST", ["collections", c, "points", "query", "groups"]) => {
-            query::groups(&db.get(c)?.inner.read(), &body)?
+        ("POST", ["collections", c, "points", "query", "batch"]) => query::batch(db, c, &body)?,
+        ("POST", ["collections", c, "points", "query", "groups"]) => query::groups(db, c, &body)?,
+        ("POST", ["collections", c, "points", "search", "matrix", kind @ ("pairs" | "offsets")]) => {
+            query::matrix(db, c, &body, *kind == "offsets")?
         }
         ("POST", ["collections", c, "points", "search"]) => {
-            Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_search(&body)?)?)
+            Value::Array(query::query(db, c, &query::from_search(&body)?)?)
         }
         ("POST", ["collections", c, "points", "search", "batch"]) => {
-            let c = db.get(c)?;
-            batch(&|b| Ok(Value::Array(query::query(&c.inner.read(), &query::from_search(b)?)?)))?
+            let list = body["searches"].as_array().ok_or_else(|| bad("`searches` is required"))?;
+            let one = |b: &Value| Ok(Value::Array(query::query(db, c, &query::from_search(b)?)?));
+            Value::Array(list.iter().map(one).collect::<ApiResult<_>>()?)
         }
         ("POST", ["collections", c, "points", "search", "groups"]) => {
-            query::groups(&db.get(c)?.inner.read(), &query::from_search(&body)?)?
+            query::groups(db, c, &query::from_search(&body)?)?
         }
         ("POST", ["collections", c, "points", "recommend"]) => {
-            Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_recommend(&body))?)
+            Value::Array(query::query(db, c, &query::from_recommend(&body))?)
         }
         ("GET", ["backups"]) => backup(db)?.list()?,
         ("POST", ["backups"]) => backup(db)?.run(db)?,

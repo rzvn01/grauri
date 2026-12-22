@@ -1,7 +1,7 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
 use crate::index::{Field, FieldIndex, Found};
-use crate::text::Analyzer;
+use crate::text::{Analyzer, Use};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,11 @@ enum Cond {
     IsNull(String),
     HasId(HashSet<PointId>),
     HasVector(String),
+    /// One of `total` equal parts of all points, by a hash of the id.
+    Slice {
+        total: u64,
+        index: u64,
+    },
     Nested(String, Filter),
     Sub(Filter),
 }
@@ -75,6 +80,18 @@ pub fn parse_date(s: &str) -> Option<f64> {
     }
     let day = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
     Some(micros(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_micros()))
+}
+
+/// SipHash-2-4 with a key of zeros, the same on every machine and version.
+#[allow(deprecated)] // The successor promises no fixed algorithm.
+fn hash(id: PointId) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::SipHasher::new();
+    match id {
+        PointId::Num(n) => h.write(&n.to_le_bytes()),
+        PointId::Uuid(u) => h.write(u.as_bytes()),
+    }
+    h.finish()
 }
 
 impl Filter {
@@ -170,6 +187,16 @@ impl Cond {
         if let Some(x) = obj.get("has_vector") {
             return Ok(Cond::HasVector(x.as_str().unwrap_or_default().to_string()));
         }
+        if let Some(x) = obj.get("slice") {
+            let part = |k: &str| x[k].as_u64().filter(|n| *n <= u32::MAX as u64);
+            let (Some(total), Some(index)) = (part("total"), part("index")) else {
+                return Err(bad("`slice` needs `total` and `index`"));
+            };
+            if index >= total {
+                return Err(bad("the `index` of a slice must be less than `total`"));
+            }
+            return Ok(Cond::Slice { total, index });
+        }
         if let Some(x) = obj.get("nested") {
             let inner = Filter::parse_one(x.get("filter").unwrap_or(&Value::Null))?;
             return Ok(Cond::Nested(key_of(x)?.trim_end_matches("[]").to_string(), inner));
@@ -205,6 +232,7 @@ impl Cond {
             }),
             Cond::HasId(ids) => ids.contains(&c.id),
             Cond::HasVector(name) => (c.has_vector)(name),
+            Cond::Slice { total, index } => hash(c.id) % total == *index,
             Cond::Nested(key, f) => values_at(p, key).iter().flat_map(|v| flat(v)).any(|v| match v {
                 Value::Object(o) => f.matches(o, c),
                 _ => false,
@@ -312,9 +340,12 @@ impl Test {
             Test::Except(list) => !v.is_null() && !list.iter().any(|x| same(x, v)),
             Test::Text { text, any, phrase } => v.as_str().is_some_and(|s| match analyzer {
                 Some(a) => {
-                    let (have, want) = (a.terms(s, false), a.terms(text, true));
-                    if *phrase {
-                        want.is_empty() || have.windows(want.len()).any(|w| w == want)
+                    let want = a.terms(text, Use::Filter);
+                    let have = a.terms(s, Use::Document);
+                    if want.is_empty() {
+                        false
+                    } else if *phrase {
+                        have.windows(want.len()).any(|w| w == want)
                     } else if *any {
                         want.iter().any(|t| have.contains(t))
                     } else {

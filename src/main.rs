@@ -7,7 +7,7 @@ use grauri::access::{only_reads, Access, Keys, Secure, Tls};
 use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{Relay, RETRY};
-use grauri::types::ApiError;
+use grauri::types::{ApiError, Fault};
 use grauri::{api, db::Db, grpc, s3, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +115,8 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),
+        Ok(Err(ApiError::Query(f))) if f.code == "bad_request" => (StatusCode::BAD_REQUEST, f.message),
+        Ok(Err(ApiError::Query(f))) => (StatusCode::NOT_FOUND, format!("Not found: {}", f.message)),
         Ok(Err(ApiError::Conflict(m))) => (StatusCode::CONFLICT, m),
         Ok(Err(ApiError::Outside(m))) => (StatusCode::BAD_GATEWAY, m),
         Ok(Err(ApiError::Standby)) => return elsewhere("no"),
@@ -175,7 +177,8 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
                 ApiError::BadRequest(m)
                 | ApiError::Conflict(m)
                 | ApiError::NotFound(m)
-                | ApiError::Outside(m),
+                | ApiError::Outside(m)
+                | ApiError::Query(Fault { message: m, .. }),
             )) => error(StatusCode::BAD_REQUEST, m),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
         };

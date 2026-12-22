@@ -5,7 +5,8 @@ use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
 use crate::index::{Field, FieldIndex, Found};
-use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
+use crate::text::Use;
+use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -73,7 +74,11 @@ pub enum Change {
 }
 
 #[derive(Default, Clone, Copy)]
-pub struct SearchParams {
+pub struct SearchParams<'a> {
+    /// The request names a source for the IDF statistics.
+    pub idf: bool,
+    /// Only these points count for the statistics.
+    pub corpus: Option<&'a HashSet<u32>>,
     pub exact: bool,
     pub ef: Option<usize>,
     /// Skip re-scoring with the original vectors.
@@ -109,6 +114,26 @@ impl Inner {
                 .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
                 .collect(),
             indexes: Indexes(HashMap::new(), HashMap::new()),
+        }
+    }
+
+    /// Adds and removes vector names. Existing points have no vector under a new name.
+    pub fn change_names(&mut self, dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) {
+        let slots = self.slots.len();
+        self.dense.retain(|n, _| dense.get(n).is_some_and(|p| !p.multi));
+        self.multi.retain(|n, _| dense.get(n).is_some_and(|p| p.multi));
+        self.sparse.retain(|n, _| sparse.contains_key(n));
+        for (n, p) in dense {
+            let (n, params) = (n.clone(), p.clone());
+            if p.multi {
+                self.multi.entry(n).or_insert_with(|| Multi { params, vectors: vec![None; slots] });
+            } else {
+                self.dense.entry(n).or_insert_with(|| Column::absent(params, slots));
+            }
+        }
+        for (n, idf) in sparse {
+            let new = || Sparse { idf: *idf, vectors: vec![None; slots], ..Sparse::default() };
+            self.sparse.entry(n.clone()).or_insert_with(new);
         }
     }
 
@@ -233,19 +258,19 @@ impl Inner {
         &self,
         path: &str,
         q: &str,
-        k: f32,
-        b: f32,
+        (k, b): (f32, f32),
         take: usize,
+        corpus: Option<&HashSet<u32>>,
         allowed: &Allowed,
     ) -> ApiResult<Vec<(u32, f32)>> {
         let index = self.indexes.0.get(path).and_then(|i| i.scores.as_ref());
         let analyzer = self.indexes.1.get(path).and_then(|f| f.analyzer.as_ref());
         let (Some(scores), Some(a)) = (index, analyzer) else {
             let msg = format!("a `text` query needs a text index with `scoring` on `{path}`");
-            return Err(ApiError::BadRequest(msg));
+            return Err(Fault::unfit(msg));
         };
         let mut top = Top::new(take);
-        let found = scores.search(&a.terms(q, true), k, b, &|s| self.is_allowed(s, allowed));
+        let found = scores.search(&a.terms(q, Use::Ranking), k, b, corpus, &|s| self.is_allowed(s, allowed));
         found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
         Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
     }
@@ -463,6 +488,11 @@ impl Inner {
         allowed: &Allowed,
         p: SearchParams,
     ) -> ApiResult<Vec<(u32, f32)>> {
+        if p.idf && !self.sparse.get(name).is_some_and(|s| s.idf) {
+            return Err(ApiError::BadRequest(format!(
+                "Wrong input: the search parameter `idf` needs a sparse vector with the modifier `idf`, which `{name}` is not"
+            )));
+        }
         let mut top = Top::new(k);
         match q {
             Vector::Multi(..) => {
@@ -475,10 +505,16 @@ impl Inner {
             Vector::Sparse(terms, weights) => {
                 let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
                 let mut scores: HashMap<u32, f32> = HashMap::new();
+                let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
+                let documents = p.corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
                 for (t, w) in terms.iter().zip(weights) {
                     let Some(list) = s.lists.get(t) else { continue };
                     let w = if s.idf {
-                        let (n, df) = (s.live as f32, s.counts[t] as f32);
+                        let having = match p.corpus {
+                            None => s.counts[t],
+                            Some(c) => list.iter().filter(|x| c.contains(&x.0)).count(),
+                        };
+                        let (n, df) = (documents as f32, having as f32);
                         w * ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
                     } else {
                         *w
@@ -779,9 +815,6 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
     let name = v["distance"].as_str().unwrap_or_default();
     let hnsw = &whole["hnsw_config"];
     let multi = v.get("multivector_config").is_some_and(|x| !x.is_null());
-    if multi && !matches!(name, "Cosine" | "Dot") {
-        return Err(bad("multi-vectors need the distance Cosine or Dot".into()));
-    }
     let own =
         |k: &str, default: u64| v["hnsw_config"][k].as_u64().or(hnsw[k].as_u64()).unwrap_or(default) as usize;
     Ok(Params {

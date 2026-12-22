@@ -26,6 +26,9 @@ pub struct Collection {
     /// The settings as the client sent them.
     pub config: RwLock<Value>,
     pub inner: RwLock<Inner>,
+    /// How often a vector name was added later. Points keep the vectors of names
+    /// that were removed, so a name that returns is stored under a new version.
+    versions: RwLock<BTreeMap<String, u64>>,
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
     operations: AtomicU64,
@@ -141,10 +144,6 @@ fn number_of(k: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(raw.try_into().unwrap()))
 }
 
-fn point_of(k: &[u8], v: &[u8]) -> Result<Point, Error> {
-    PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, v)).ok_or_else(|| damaged(k))
-}
-
 impl Contents {
     /// Entries arrive in key order, settings before points.
     fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
@@ -158,7 +157,7 @@ impl Contents {
         } else {
             let number = number_of(&k)?;
             match self.by_number.get(&number) {
-                Some(c) => c.inner.write().apply(Change::Put(point_of(&k, &v)?)),
+                Some(c) => c.inner.write().apply(Change::Put(c.point_of(&k, &v)?)),
                 None => drop(self.early.entry(number).or_default().insert(k, v)),
             }
         }
@@ -213,6 +212,7 @@ impl Collection {
         Ok(Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
             config: RwLock::new(meta["config"].clone()),
+            versions: RwLock::new(versions_of(meta)),
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
@@ -220,12 +220,56 @@ impl Collection {
     }
 
     fn meta(&self) -> Vec<u8> {
-        let inner = self.inner.read();
+        self.meta_of(&self.inner.read())
+    }
+
+    fn meta_of(&self, inner: &Inner) -> Vec<u8> {
         let schema: Map<String, Value> =
             inner.schema().iter().map(|(k, f)| (k.clone(), f.spec.clone())).collect();
-        serde_json::to_vec(&json!({"number": self.number, "config": *self.config.read(), "schema": schema}))
-            .unwrap()
+        let mut out = json!({"number": self.number, "config": *self.config.read(), "schema": schema});
+        let versions = self.versions.read();
+        if !versions.is_empty() {
+            out["versions"] = json!(*versions);
+        }
+        serde_json::to_vec(&out).unwrap()
     }
+
+    /// A stored point, without vectors of names that were removed.
+    fn point_of(&self, k: &[u8], v: &[u8]) -> Result<Point, Error> {
+        let p = PointId::from_key(&k[10..]).and_then(|id| Point::decode(id, v));
+        let mut p = p.ok_or_else(|| damaged(k))?;
+        self.current(&mut p);
+        Ok(p)
+    }
+
+    fn current(&self, p: &mut Point) {
+        let versions = self.versions.read();
+        if versions.is_empty() {
+            return;
+        }
+        p.vectors.retain_mut(|(stored, _)| {
+            let (name, version) = match stored.split_once('\0') {
+                Some((name, v)) => (name, v.parse().unwrap_or(0)),
+                None => (stored.as_str(), 0),
+            };
+            let current = versions.get(name).copied().unwrap_or(0) == version;
+            *stored = name.to_string();
+            current
+        });
+    }
+
+    fn encode(&self, p: &Point) -> Vec<u8> {
+        let versions = self.versions.read();
+        p.encode_as(&|name| match versions.get(name) {
+            Some(v) => format!("{name}\0{v}").into(),
+            None => name.into(),
+        })
+    }
+}
+
+fn versions_of(meta: &Value) -> BTreeMap<String, u64> {
+    let all = meta["versions"].as_object().into_iter().flatten();
+    all.filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect()
 }
 
 pub enum Selector {
@@ -488,7 +532,8 @@ impl Db {
                 open = Some((number, self.begin(name, meta.clone())?));
             }
             let (_, r) = open.as_mut().expect("just opened");
-            r.add(self, point_of(&k, &v)?, v)
+            let p = r.collection.point_of(&k, &v)?;
+            r.add(self, p, v)
         };
         let read = merged(dir, files, &Default::default(), &mut |k, v| match v {
             Some(v) if k.starts_with(b"p/") => step(k, v).map_err(|e| {
@@ -600,7 +645,7 @@ impl Db {
                     if group.as_ref().is_some_and(|g| g.0 != number) {
                         self.absorb_points(group.take());
                     }
-                    if self.by_number(number).is_none() {
+                    let Some(c) = self.by_number(number) else {
                         self.used(number);
                         let mut early = self.early.lock();
                         let points = early.entry(number).or_default();
@@ -609,9 +654,9 @@ impl Db {
                             None => drop(points.remove(&k)),
                         }
                         continue;
-                    }
+                    };
                     let change = match v {
-                        Some(v) => point_of(&k, &v).ok().map(Change::Follow),
+                        Some(v) => c.point_of(&k, &v).ok().map(Change::Follow),
                         None => PointId::from_key(&k[10..]).map(Change::Delete),
                     };
                     group.get_or_insert((number, Vec::new())).1.extend(change);
@@ -665,16 +710,18 @@ impl Db {
         let Some(c) = old.as_ref().filter(|c| c.number == number) else {
             let c = Arc::new(Collection::new(&meta, &self.cache).map_err(|_| damaged(k))?);
             for (k, v) in self.early.lock().remove(&number).unwrap_or_default() {
-                c.inner.write().apply(Change::Put(point_of(&k, &v)?));
+                c.inner.write().apply(Change::Put(c.point_of(&k, &v)?));
             }
             self.collections.write().insert(name, c);
             old.into_iter().for_each(|c| *c.dropped.lock() = true);
             return Ok(());
         };
         let _changes = c.dropped.lock();
-        let (dense, _) = parse_config(&meta["config"]).map_err(|_| damaged(k))?;
+        let (dense, sparse) = self.names_in(&meta["config"]).map_err(|_| damaged(k))?;
         *c.config.write() = meta["config"].clone();
+        *c.versions.write() = versions_of(&meta);
         let mut inner = c.inner.write();
+        inner.change_names(&dense, &sparse);
         inner.change_index(&dense);
         let new = meta["schema"].as_object().cloned().unwrap_or_default();
         let gone: Vec<String> = inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
@@ -740,6 +787,84 @@ impl Db {
         Ok(())
     }
 
+    fn names_in(&self, config: &Value) -> ApiResult<Names> {
+        let (mut dense, sparse) = parse_config(config)?;
+        dense.values_mut().for_each(|p| p.cache = self.cache.to_path_buf());
+        Ok((dense, sparse))
+    }
+
+    /// Existing points have no vector under the new name.
+    pub fn add_vector(&self, name: &str, vector: &str, spec: &Value) -> ApiResult<u64> {
+        let odd = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
+        if vector.len() > 200 || vector.contains(odd) || [".", ".."].contains(&vector) {
+            return Err(bad(format!("invalid vector name `{vector}`")));
+        }
+        let (kind, given) = match (&spec["dense"], &spec["sparse"]) {
+            (Value::Object(d), Value::Null) => ("vectors", d),
+            (Value::Null, Value::Object(s)) => ("sparse_vectors", s),
+            _ => return Err(bad("either `dense` or `sparse` is required")),
+        };
+        let keys = ["size", "distance", "datatype", "multivector_config", "modifier"];
+        let given: Map<String, Value> =
+            given.clone().into_iter().filter(|(k, v)| keys.contains(&k.as_str()) && !v.is_null()).collect();
+        self.change_vectors(name, |config, versions| {
+            if config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
+                config["vectors"] = json!({"": config["vectors"]});
+            }
+            for k in ["vectors", "sparse_vectors"] {
+                let Some(have) = config[k].get(vector) else { continue };
+                if k == kind && keys.iter().all(|x| have[*x] == *given.get(*x).unwrap_or(&Value::Null)) {
+                    return Ok(false);
+                }
+                return Err(bad(format!(
+                    "Wrong input: Vector `{vector}` already exists with a different configuration"
+                )));
+            }
+            if !config[kind].is_object() {
+                config[kind] = json!({});
+            }
+            config[kind][vector] = Value::Object(given);
+            *versions.entry(vector.to_string()).or_default() += 1;
+            Ok(true)
+        })
+    }
+
+    pub fn remove_vector(&self, name: &str, vector: &str) -> ApiResult<u64> {
+        self.change_vectors(name, |config, _| {
+            if vector.is_empty() && config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
+                config["vectors"] = json!({});
+                return Ok(true);
+            }
+            let mut lists = ["vectors", "sparse_vectors"].into_iter();
+            Ok(lists.any(|k| config[k].as_object_mut().is_some_and(|o| o.remove(vector).is_some())))
+        })
+    }
+
+    /// `edit` returns false if nothing changes.
+    fn change_vectors(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut Value, &mut BTreeMap<String, u64>) -> ApiResult<bool>,
+    ) -> ApiResult<u64> {
+        let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
+        let c = self.get(name)?;
+        let _changes = self.lock(&c, name)?;
+        let old = (c.config.read().clone(), c.versions.read().clone());
+        let (mut config, mut versions) = old.clone();
+        if edit(&mut config, &mut versions)? {
+            let (dense, sparse) = self.names_in(&config)?;
+            *c.config.write() = config;
+            *c.versions.write() = versions;
+            let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
+            if let Err(e) = written {
+                (*c.config.write(), *c.versions.write()) = old;
+                return Err(e);
+            }
+            c.inner.write().change_names(&dense, &sparse);
+        }
+        Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub fn delete(&self, name: &str) -> ApiResult<bool> {
         let _admin = self.admin.lock();
         let Some(c) = self.collections.read().get(name).cloned() else {
@@ -765,8 +890,8 @@ impl Db {
     /// settings first, then the points, then their number.
     pub fn export(&self, name: &str) -> ApiResult<Vec<u8>> {
         let c = self.get(name)?;
-        let meta = c.meta();
         let inner = c.inner.read();
+        let meta = c.meta_of(&inner);
         let mut out = Vec::new();
         frame::encode(&mut out, SNAPSHOT, &meta)?;
         for slot in inner.scan(None, None) {
@@ -774,7 +899,7 @@ impl Db {
             let mut row = Vec::new();
             p.id.key(&mut row);
             let mut row = [vec![row.len() as u8], row].concat();
-            row.extend(p.encode());
+            row.extend(c.encode(&p));
             frame::encode(&mut out, SNAPSHOT, &row)?;
         }
         frame::encode(&mut out, SNAPSHOT, &(inner.len() as u64).to_le_bytes())?;
@@ -803,7 +928,9 @@ impl Db {
         for row in rows {
             let (id, point) =
                 row.split_first().and_then(|(n, r)| r.split_at_checked(*n as usize)).ok_or_else(damaged)?;
-            let p = PointId::from_key(id).and_then(|id| Point::decode(id, point)).ok_or_else(damaged)?;
+            let p = PointId::from_key(id).and_then(|id| Point::decode(id, point));
+            let mut p = p.ok_or_else(damaged)?;
+            new.collection.current(&mut p);
             new.add(self, p, point.to_vec())?;
         }
         new.finish(self)
@@ -887,7 +1014,7 @@ impl Db {
         if !changes.is_empty() {
             let ops = changes.iter().map(|x| match x {
                 Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
-                    Op::Put(point_key(c.number, p.id), p.encode())
+                    Op::Put(point_key(c.number, p.id), c.encode(p))
                 }
                 Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
             });

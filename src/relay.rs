@@ -26,6 +26,8 @@ use tokio_rustls::rustls::{self, DigitallySignedStruct, SignatureScheme};
 /// was tried, `maybe` that the write may or may not have been stored.
 pub const RETRY: &str = "x-grauri-retry";
 const FORWARDED: &str = "x-grauri-forwarded";
+/// Asks for the newest state.
+pub const NEWEST: &str = "consistency";
 /// Log position after a write.
 const AT: &str = "x-grauri-at";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -48,6 +50,15 @@ enum Sent {
     Unreached,
     /// The connection broke or another instance leads now.
     Unknown,
+}
+
+fn rebuild(head: &axum::http::request::Parts, body: &Bytes) -> Request {
+    let mut r = Request::new(Body::from(body.clone()));
+    *r.method_mut() = head.method.clone();
+    *r.uri_mut() = head.uri.clone();
+    *r.version_mut() = head.version;
+    *r.headers_mut() = head.headers.clone();
+    r
 }
 
 fn text(h: &HeaderMap, name: &str) -> Option<String> {
@@ -75,7 +86,7 @@ impl Relay {
     /// Reads that must see the newest state go to the leader.
     fn strict(&self, r: &Request) -> bool {
         let query = r.uri().query().unwrap_or("");
-        query.split('&').any(|p| p.starts_with("consistency=")) || r.headers().contains_key("consistency")
+        query.split('&').any(|p| p.starts_with("consistency=")) || r.headers().contains_key(NEWEST)
     }
 
     fn refuse(&self, message: &str, retry: Option<&'static str>) -> Response {
@@ -95,25 +106,31 @@ impl Relay {
     pub async fn handle(self, r: Request, next: Next) -> Response {
         let path = r.uri().path();
         let own = path == "/" || path == "/metrics" || path.ends_with("z") || path.ends_with("/HealthCheck");
-        let local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
+        let mut local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
+        // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
+        let ask = local && self.grpc;
+        local &= !ask;
         if own || local || self.keys.check(r.headers()) == Access::Denied {
             return next.run(r).await;
         }
         let forwarded = r.headers().contains_key(FORWARDED);
         // Repeating these gives the same result.
-        let repeatable = self.reads(&r) || path.contains("/points") || path.starts_with("/qdrant.Points/");
-        let (head, body) = r.into_parts();
+        let repeatable = self.reads(&r)
+            || path.contains("/points")
+            || path.starts_with("/qdrant.Points/")
+            || path.contains("/vectors/");
+        let (mut head, body) = r.into_parts();
         let Ok(body) = to_bytes(body, usize::MAX).await else {
             return self.refuse("the request is incomplete", None);
         };
-        let build = || {
-            let mut r = Request::new(Body::from(body.clone()));
-            *r.method_mut() = head.method.clone();
-            *r.uri_mut() = head.uri.clone();
-            *r.version_mut() = head.version;
-            *r.headers_mut() = head.headers.clone();
-            r
-        };
+        if ask {
+            let answer = next.clone().run(rebuild(&head, &body)).await;
+            if !answer.headers().contains_key(RETRY) {
+                return answer;
+            }
+            head.headers.insert(NEWEST, HeaderValue::from_static("all"));
+        }
+        let build = || rebuild(&head, &body);
         let start = Instant::now();
         while start.elapsed() < PATIENCE {
             let state = self.ha.state();

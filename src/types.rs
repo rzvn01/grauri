@@ -1,5 +1,6 @@
 use crate::engine;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -8,10 +9,35 @@ pub enum ApiError {
     NotFound(String),
     Conflict(String),
     Storage(engine::Error),
+    /// Something a query refers to is missing or does not suit it. In a batch, only
+    /// this query fails if the client wants that.
+    Query(Fault),
     /// This instance does not lead.
     Standby,
     /// A server that Grauri depends on, such as the backup storage, failed.
     Outside(String),
+}
+
+#[derive(Debug)]
+pub struct Fault {
+    pub code: &'static str,
+    pub message: String,
+    pub point: Option<PointId>,
+}
+
+impl Fault {
+    pub fn no_point(id: PointId) -> ApiError {
+        let message = format!("No point with id {} found", id.json());
+        ApiError::Query(Fault { code: "point_not_found", message, point: Some(id) })
+    }
+
+    pub fn missing(message: String) -> ApiError {
+        ApiError::Query(Fault { code: "not_found", message, point: None })
+    }
+
+    pub fn unfit(message: String) -> ApiError {
+        ApiError::Query(Fault { code: "bad_request", message, point: None })
+    }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -139,10 +165,16 @@ pub struct Point {
 impl Point {
     /// `payload len u32 | payload json | { kind u8 | name len u16 | name | count u32 | data }`
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(&|name| Cow::Borrowed(name))
+    }
+
+    /// Stores the vectors under other names.
+    pub fn encode_as(&self, stored: &dyn for<'a> Fn(&'a str) -> Cow<'a, str>) -> Vec<u8> {
         let payload = serde_json::to_vec(&self.payload).expect("payload is valid json");
         let mut out = (payload.len() as u32).to_le_bytes().to_vec();
         out.extend(payload);
         for (name, v) in &self.vectors {
+            let name = stored(name);
             let size;
             let (kind, ids, values): (u8, &[u32], &[f32]) = match v {
                 Vector::Dense(v) => (0, &[], v),

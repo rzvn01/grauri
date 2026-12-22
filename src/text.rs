@@ -2,6 +2,7 @@
 use crate::types::{ApiError, ApiResult, Vector};
 use rust_stemmers::{Algorithm, Stemmer};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -17,6 +18,27 @@ fn stopwords(language: &str) -> Option<&'static Vec<&'static str>> {
         STOPWORDS.lines().filter_map(line).collect()
     };
     ALL.get_or_init(load).get(language)
+}
+
+/// Unicode characters and their closest ASCII text, see NOTICE.
+static FOLDING: &str = include_str!("folding.tsv");
+
+/// Removes accents: `mașină` becomes `masina`.
+fn fold(text: &str) -> String {
+    static ALL: OnceLock<HashMap<char, &str>> = OnceLock::new();
+    let load = || {
+        let lines = FOLDING.lines().filter_map(|l| l.split_once('\t'));
+        lines.flat_map(|(to, from)| from.chars().map(move |c| (c, to))).collect()
+    };
+    let table = ALL.get_or_init(load);
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match table.get(&c).filter(|_| !c.is_ascii()) {
+            Some(to) => out.push_str(to),
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 fn algorithm(language: &str) -> Option<Algorithm> {
@@ -50,11 +72,23 @@ enum Tokenizer {
     Whitespace,
     Prefix,
     Multilingual,
+    Code,
+}
+
+/// What the terms of a text are needed for.
+#[derive(PartialEq, Clone, Copy)]
+pub enum Use {
+    Document,
+    /// A query whose terms must be found.
+    Filter,
+    /// A query that scores documents.
+    Ranking,
 }
 
 pub struct Analyzer {
     tokenizer: Tokenizer,
     lowercase: bool,
+    folding: bool,
     stopwords: HashSet<String>,
     stemmer: Option<Stemmer>,
     min: usize,
@@ -74,11 +108,9 @@ impl Analyzer {
             "whitespace" => Tokenizer::Whitespace,
             "prefix" => Tokenizer::Prefix,
             "multilingual" => Tokenizer::Multilingual,
+            "code" => Tokenizer::Code,
             t => return Err(bad(format!("tokenizer `{t}` is not supported"))),
         };
-        if o["ascii_folding"] == Value::Bool(true) {
-            return Err(bad("`ascii_folding` is not supported"));
-        }
         let lowercase = o["lowercase"].as_bool().unwrap_or(true);
         let mut words: HashSet<String> = HashSet::new();
         let mut add = |name: &str, needed: bool| match stopwords(name) {
@@ -113,6 +145,7 @@ impl Analyzer {
         Ok(Analyzer {
             tokenizer,
             lowercase,
+            folding: o["ascii_folding"] == Value::Bool(true),
             stopwords: words,
             stemmer: stemmer.map(Stemmer::create),
             min: length("min_token_len", 0),
@@ -120,21 +153,35 @@ impl Analyzer {
         })
     }
 
-    pub fn terms(&self, text: &str, query: bool) -> Vec<String> {
+    pub fn terms(&self, text: &str, purpose: Use) -> Vec<String> {
+        let query = purpose != Use::Document;
         let mut out = Vec::new();
-        let mut parts: Box<dyn Iterator<Item = &str>> = match self.tokenizer {
-            Tokenizer::Whitespace => Box::new(text.split_whitespace()),
+        let mut parts: Box<dyn Iterator<Item = Cow<str>>> = match self.tokenizer {
+            Tokenizer::Whitespace => Box::new(text.split_whitespace().map(Cow::Borrowed)),
+            Tokenizer::Code => {
+                let parts = code_words(text).flat_map(|w| identifier(w).0);
+                // Whole names come last, so that phrases only see the parts.
+                let whole = code_words(text).flat_map(|w| identifier(w).1);
+                let joined = self.lowercase && purpose != Use::Filter;
+                Box::new(parts.chain(whole.filter(move |_| joined)))
+            }
             // Word boundaries of Unicode: scripts without spaces, such as Chinese,
             // give one term per character.
             Tokenizer::Multilingual => Box::new(
                 text.unicode_words()
                     .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
-                    .filter(|t| !t.is_empty()),
+                    .filter(|t| !t.is_empty())
+                    .map(Cow::Borrowed),
             ),
-            _ => Box::new(text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty())),
+            _ => Box::new(
+                text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(Cow::Borrowed),
+            ),
         };
         for part in &mut parts {
             let mut term: String = part.chars().take(1024).collect();
+            if self.folding {
+                term = fold(&term);
+            }
             if self.lowercase {
                 term = term.to_lowercase();
             }
@@ -159,6 +206,47 @@ impl Analyzer {
         }
         out
     }
+}
+
+fn code_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+}
+
+type Names<'a> = Vec<Cow<'a, str>>;
+
+/// Parts of a name in program code, and the names without separators:
+/// `test_getUserName` gives `test`, `get`, `User` and `Name`, and then
+/// `getUserName` and `testgetUserName`.
+fn identifier(word: &str) -> (Names<'_>, Names<'_>) {
+    if word.starts_with(|c: char| c.is_numeric()) {
+        return (vec![Cow::Owned(word.replace('_', ""))], Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut whole = Vec::new();
+    let runs: Vec<&str> = word.split('_').filter(|r| !r.is_empty()).collect();
+    for run in &runs {
+        let c: Vec<(usize, char)> = run.char_indices().collect();
+        let upper = |i: usize| c.get(i).is_some_and(|x| x.1.is_uppercase());
+        let lower = |i: usize| c.get(i).is_some_and(|x| x.1.is_lowercase());
+        // The `s` in `URLs` belongs to the capitals before it.
+        let plural = |i: usize| c.get(i).is_some_and(|x| x.1 == 's') && !lower(i + 1);
+        let mut from = 0;
+        for i in 1..c.len() {
+            let starts = upper(i) && (!upper(i - 1) || (lower(i + 1) && !plural(i + 1)));
+            if starts {
+                out.push(Cow::Borrowed(&run[from..c[i].0]));
+                from = c[i].0;
+            }
+        }
+        out.push(Cow::Borrowed(&run[from..]));
+        if from > 0 {
+            whole.push(Cow::Borrowed(*run));
+        }
+    }
+    if runs.len() > 1 {
+        whole.push(Cow::Owned(runs.concat()));
+    }
+    (out, whole)
 }
 
 /// MurmurHash3, 32 bit, seed 0.
@@ -193,7 +281,8 @@ pub fn embed(v: &Value, query: bool) -> ApiResult<Vector> {
     }
     let o = &v["options"];
     let language = o["language"].as_str().unwrap_or("english");
-    let terms = Analyzer::new(o, Some(language))?.terms(v["text"].as_str().unwrap_or_default(), query);
+    let purpose = if query { Use::Ranking } else { Use::Document };
+    let terms = Analyzer::new(o, Some(language))?.terms(v["text"].as_str().unwrap_or_default(), purpose);
     let number = |k: &str, default: f64| o[k].as_f64().unwrap_or(default);
     let (k, b, average) = (number("k", 1.2), number("b", 0.75), number("avg_len", 256.0));
     let length = terms.len() as f64;
@@ -261,13 +350,27 @@ impl Scores {
         terms: &[String],
         k: f32,
         b: f32,
+        corpus: Option<&HashSet<u32>>,
         allowed: &dyn Fn(u32) -> bool,
     ) -> HashMap<u32, f32> {
         let mut out: HashMap<u32, f32> = HashMap::new();
-        let average = self.total as f32 / self.count.max(1) as f32;
+        let (documents, total) = match corpus {
+            None => (self.count, self.total),
+            Some(c) => {
+                let lengths =
+                    c.iter().filter_map(|s| Some(self.slots.get(*s as usize)?.0)).filter(|n| *n > 0);
+                lengths.fold((0, 0), |(n, sum), length| (n + 1, sum + length as u64))
+            }
+        };
+        let average = total as f32 / documents.max(1) as f32;
         for t in terms.iter().collect::<HashSet<_>>() {
             let Some(list) = self.lists.get(t.as_str()) else { continue };
-            let (n, df) = (self.count as f32, self.documents[t.as_str()] as f32);
+            let live = |e: &&(u32, u32, u32)| self.slots[e.0 as usize].1 == e.2;
+            let having = match corpus {
+                None => self.documents[t.as_str()] as usize,
+                Some(c) => list.iter().filter(live).filter(|e| c.contains(&e.0)).count(),
+            };
+            let (n, df) = (documents as f32, having as f32);
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
             for (slot, count, version) in list {
                 let (length, now) = self.slots[*slot as usize];
@@ -290,9 +393,25 @@ mod tests {
     fn multilingual_terms() {
         let a = Analyzer::new(&serde_json::json!({"tokenizer": "multilingual"}), None).unwrap();
         assert_eq!(
-            a.terms("Roboter-Arm 机器人 don't", false),
+            a.terms("Roboter-Arm 机器人 don't", Use::Document),
             ["roboter", "arm", "机", "器", "人", "don", "t"]
         );
+    }
+
+    #[test]
+    fn code_terms() {
+        let a = Analyzer::new(&serde_json::json!({"tokenizer": "code"}), None).unwrap();
+        let all = a.terms("test_getUserName(HTTPServer, parseURLs, x86_64, 1_000)", Use::Document);
+        let want = "test get user name http server parse urls x86 64 1000 getusername testgetusername \
+                    httpserver parseurls x8664";
+        assert_eq!(all.join(" "), want);
+        assert_eq!(a.terms("getUserName", Use::Filter), ["get", "user", "name"]);
+    }
+
+    #[test]
+    fn accents_are_removed() {
+        let a = Analyzer::new(&serde_json::json!({"ascii_folding": true}), None).unwrap();
+        assert_eq!(a.terms("Mașină STRAẞE Œuvre", Use::Document), ["masina", "strasse", "oeuvre"]);
     }
 
     #[test]

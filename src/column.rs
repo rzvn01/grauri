@@ -14,6 +14,8 @@ const CHUNK: usize = 1024;
 enum Rows {
     Memory(Vec<f32>),
     Cached,
+    /// No slot of the chunk has a vector.
+    Absent,
 }
 
 pub struct Column {
@@ -83,6 +85,21 @@ impl Column {
         self.present.push(v.is_some());
     }
 
+    /// A column for points that have no such vector so far.
+    pub fn absent(params: Params, slots: usize) -> Column {
+        let mut c = Column::new(params);
+        for _ in 0..slots / CHUNK {
+            c.rows.push(Rows::Absent);
+            if c.params.quantized {
+                c.bytes.push(Vec::new());
+                c.scales.resize(c.scales.len() + CHUNK, (0.0, 0.0));
+            }
+        }
+        c.present.resize(slots / CHUNK * CHUNK, false);
+        (0..slots % CHUNK).for_each(|_| c.push(None));
+        c
+    }
+
     /// Writes the newest full chunk to the cache file.
     fn move_to_cache(&mut self) {
         if !self.params.quantized || self.cache_failed {
@@ -123,6 +140,7 @@ impl Column {
         match &self.rows[slot / CHUNK] {
             Rows::Memory(rows) => Cow::Borrowed(&rows[slot % CHUNK * size..][..size]),
             Rows::Cached => Cow::Owned(self.read(slot, 1)),
+            Rows::Absent => Cow::Owned(vec![0.0; size]),
         }
     }
 
@@ -156,7 +174,7 @@ impl Column {
             while let Some(s) = slots.next_if(|s| *s as usize / CHUNK == chunk) {
                 group.push(s);
             }
-            if matches!(self.rows[chunk], Rows::Memory(_)) || group.len() < 32 {
+            if !matches!(self.rows[chunk], Rows::Cached) || group.len() < 32 {
                 group.iter().for_each(|s| f(*s, &self.at(*s)));
             } else {
                 let rows = self.read(chunk * CHUNK, CHUNK);

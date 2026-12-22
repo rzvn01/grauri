@@ -1,7 +1,7 @@
 //! Payload indexes. They only suggest candidates: entries of changed or deleted
 //! points stay behind, so every candidate is checked against its real payload.
 use crate::filter::{parse_date, values_at, Payload, Test};
-use crate::text::{Analyzer, Scores};
+use crate::text::{Analyzer, Scores, Use};
 use crate::types::ApiResult;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -51,7 +51,7 @@ pub fn field_terms(payload: &Payload, path: &str, a: &Analyzer) -> Vec<String> {
     let mut out = Vec::new();
     for v in values_at(payload, path) {
         for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
-            out.extend(v.as_str().map(|s| a.terms(s, false)).unwrap_or_default());
+            out.extend(v.as_str().map(|s| a.terms(s, Use::Document)).unwrap_or_default());
         }
     }
     out
@@ -202,7 +202,7 @@ impl FieldIndex {
                 keys.map_or(Found::Unknown, |k| Found::of(k.into_iter().map(list), limit))
             }
             (Test::Text { text, any, .. }, "text") => {
-                let terms = analyzer.map(|a| a.terms(text, true)).unwrap_or_default();
+                let terms = analyzer.map(|a| a.terms(text, Use::Filter)).unwrap_or_default();
                 let lists = terms.into_iter().map(|t| list(Key::Text(t.into())));
                 if *any {
                     return Found::of(lists, limit);
@@ -210,7 +210,8 @@ impl FieldIndex {
                 // All words are required, so the rarest one decides.
                 match lists.min_by_key(|l| l.len()) {
                     Some(l) => Found::of(std::iter::once(l), limit),
-                    None => Found::Unknown,
+                    // No words match no point.
+                    None => Found::of(std::iter::empty(), limit),
                 }
             }
             (Test::Range(b), "integer" | "float") | (Test::Dates(b), "datetime") => {

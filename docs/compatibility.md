@@ -9,12 +9,15 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Area | Details |
 | --- | --- |
 | Collections | Create, change settings, delete, aliases, exists, info |
-| Vectors | Dense (Cosine, Dot, Euclid, Manhattan), named, sparse with IDF, multi-vectors with MaxSim (Cosine and Dot) |
+| Vectors | Dense (Cosine, Dot, Euclid, Manhattan), named, sparse with IDF, multi-vectors with MaxSim; named vectors can be added and removed later |
 | Points | Upsert (also insert only, update only and with a filter), delete, retrieve, scroll, count, facets, batches |
 | Payload | Set, overwrite, delete keys, clear; indexes for keyword, integer, float, bool, datetime, uuid, geo and text |
-| Queries | Nearest, recommend (all strategies), discover, context, order by, random sample, MMR, formula, `text` (BM25), prefetch at any depth |
+| Queries | Nearest, recommend (all strategies), discover, context, order by, random sample, MMR, formula, relevance feedback, `text` (BM25), prefetch at any depth; examples from another collection (`lookup_from`), IDF statistics of a part of the points (`idf`), batches in which a query can fail alone (`on_error`) |
+| Groups | By a payload field, with data from another collection (`with_lookup`) |
+| Distance matrix | Pairs and offsets |
 | Fusion | RRF with `k` and weights, DBSF with weights |
-| Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector |
+| Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector, slice |
+| Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
 | Text to vector | The model `qdrant/bm25`, computed by the server |
 
 ## Not supported
@@ -23,18 +26,15 @@ These requests get an error that names the feature:
 
 - Splitting a collection across nodes, shard keys and moving shards
 - Models other than `qdrant/bm25`
-- `lookup_from`, `with_lookup`, relevance feedback, the condition `slice` and the search parameter `idf`
-- Distance matrix
-- Adding or removing named vectors of an existing collection
-- The tokenizer `code`, and `ascii_folding`
 - Snapshots of the whole storage; use backups instead
 
 ## Differences
 
 - Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data, scroll through the points and upsert them.
 - Writes are always durable when the answer arrives, also without `wait=true`.
-- `consistency` in the query of a REST request, or as gRPC metadata, with any value: the leader answers. The field `read_consistency` of gRPC messages has no effect.
+- `consistency` in the query of a REST request, as gRPC metadata, or `read_consistency` in a gRPC message, with any value: the leader answers.
 - Every quantization method is stored as int8. The data types `uint8` and `float16` are stored as `float32`.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
+- After a named vector is removed, its values stay in the files until the point is written again. Memory is free at once.
 - `version` in search results is always 0.

@@ -63,6 +63,8 @@ impl Service {
             Ok(v) => Ok((v, start.elapsed().as_secs_f64())),
             Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
             Err(ApiError::NotFound(m)) => Err(Status::not_found(m)),
+            Err(ApiError::Query(f)) if f.code == "bad_request" => Err(Status::invalid_argument(f.message)),
+            Err(ApiError::Query(f)) => Err(Status::not_found(f.message)),
             Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
             Err(ApiError::Outside(m)) => Err(Status::unavailable(m)),
             Err(ApiError::Standby) => Err(elsewhere("no")),
@@ -100,11 +102,60 @@ impl Service {
     }
 
     async fn batch(&self, collection: &str, bodies: Vec<Json>) -> Result<(Vec<BatchResult>, f64), Status> {
+        self.batch_with(collection, bodies, false).await
+    }
+
+    /// `alone` lets a query fail without the others.
+    async fn batch_with(
+        &self,
+        collection: &str,
+        bodies: Vec<Json>,
+        alone: bool,
+    ) -> Result<(Vec<BatchResult>, f64), Status> {
         let path = ["collections", collection, "points", "query", "batch"];
-        let (v, time) = self.call("POST", &path, None, json!({"searches": bodies})).await?;
-        let one =
-            |r: &Json| BatchResult { result: list(&r["points"]).iter().map(scored).collect(), error: None };
+        let (v, time) = self
+            .call(
+                "POST",
+                &path,
+                None,
+                json!({"searches": bodies, "on_error": if alone { "fail_query" } else { "fail_batch" }}),
+            )
+            .await?;
+        let error = |e: &Json| {
+            let code = match e["code"].as_str() {
+                Some("point_not_found") => QueryBatchErrorCode::PointNotFound,
+                Some("not_found") => QueryBatchErrorCode::NotFound,
+                Some("bad_request") => QueryBatchErrorCode::BadRequest,
+                _ => QueryBatchErrorCode::Other,
+            };
+            QueryBatchError {
+                code: code as i32,
+                message: text(&e["message"]),
+                point_id: to_id(&e["point_id"]),
+            }
+        };
+        let one = |r: &Json| BatchResult {
+            result: list(&r["points"]).iter().map(scored).collect(),
+            error: r.get("error").map(error),
+        };
         Ok((list(&v).iter().map(one).collect(), time))
+    }
+
+    /// A standby may be slightly behind, so requests for the newest state go to the
+    /// leader. The relay repeats them there with a header.
+    fn newest(&self, head: &tonic::metadata::MetadataMap, wanted: bool) -> Result<(), Status> {
+        let asked = head.contains_key(crate::relay::NEWEST);
+        if wanted && !asked && self.db.ha.is_some() {
+            return Err(elsewhere("no"));
+        }
+        Ok(())
+    }
+
+    async fn matrix(&self, r: SearchMatrixPoints, kind: &str) -> Result<(Json, f64), Status> {
+        let path = ["collections", &r.collection_name, "points", "search", "matrix", kind];
+        let body =
+            json!({"filter": filter(r.filter)?, "sample": r.sample, "limit": r.limit, "using": r.using});
+        self.call("POST", &path, None, body).await
     }
 
     async fn groups(&self, collection: &str, body: Json) -> Result<(GroupsResult, f64), Status> {
@@ -119,7 +170,11 @@ impl Service {
                 },
             };
             let hits = list(&g["hits"]).iter().map(scored).collect();
-            PointGroup { id: Some(GroupId { kind: Some(kind) }), hits, lookup: None }
+            PointGroup {
+                id: Some(GroupId { kind: Some(kind) }),
+                hits,
+                lookup: g.get("lookup").map(retrieved),
+            }
         };
         Ok((GroupsResult { groups: list(&v["groups"]).iter().map(group).collect() }, time))
     }
@@ -310,7 +365,7 @@ fn conditions(list: Vec<Condition>) -> Result<Vec<Json>, Status> {
             Filter(f) => filter(Some(f))?,
             Nested(n) => json!({"nested": {"key": n.key, "filter": filter(n.filter)?}}),
             HasVector(h) => json!({"has_vector": h.has_vector}),
-            Slice(_) => return unsupported("the condition `slice`"),
+            Slice(s) => json!({"slice": {"total": s.total, "index": s.index}}),
         })
     };
     list.into_iter().map(one).collect()
@@ -416,11 +471,10 @@ fn with_vector(s: Option<WithVectorsSelector>) -> Json {
 
 fn params(p: Option<SearchParams>) -> Result<Json, Status> {
     let Some(p) = p else { return Ok(Json::Null) };
-    if p.idf.is_some() {
-        return unsupported("the search parameter `idf`");
-    }
+    let idf = p.idf.map(|i| Ok::<_, Status>(json!({"corpus": filter(i.corpus)?}))).transpose()?;
     let q = p.quantization.map(|q| json!({"rescore": q.rescore, "oversampling": q.oversampling}));
-    Ok(json!({"hnsw_ef": p.hnsw_ef, "exact": p.exact, "indexed_only": p.indexed_only, "quantization": q}))
+    Ok(json!({"hnsw_ef": p.hnsw_ef, "exact": p.exact, "indexed_only": p.indexed_only, "quantization": q,
+        "idf": idf}))
 }
 
 fn order(o: OrderBy) -> Json {
@@ -474,7 +528,15 @@ fn from_query(q: Option<Query>) -> Result<Json, Status> {
         Formula(f) => {
             json!({"formula": expression(f.expression.map(Box::new))?, "defaults": from_map(f.defaults)})
         }
-        RelevanceFeedback(_) => return unsupported("the query type `relevance_feedback`"),
+        RelevanceFeedback(r) => {
+            let one = |f: FeedbackItem| Ok(json!({"example": from_input(f.example)?, "score": f.score}));
+            let feedback = r.feedback.into_iter().map(one).collect::<Result<Vec<_>, Status>>()?;
+            let Some(feedback_strategy::Variant::Naive(n)) = r.strategy.and_then(|s| s.variant) else {
+                return Err(bad("`strategy` is required"));
+            };
+            json!({"relevance_feedback": {"target": from_input(r.target)?, "feedback": feedback,
+                "strategy": {"naive": {"a": n.a, "b": n.b, "c": n.c}}}})
+        }
         Text(t) => {
             let text_query::Scoring::Bm25(p) =
                 t.scoring.unwrap_or(text_query::Scoring::Bm25(Bm25Params::default()));
@@ -553,30 +615,40 @@ fn text_index(p: TextIndexParams) -> Json {
     out
 }
 
-fn no_lookup(l: Option<LookupLocation>) -> Result<(), Status> {
-    if l.is_some() {
-        unsupported("`lookup_from`")
-    } else {
-        Ok(())
-    }
+fn lookup_from(l: Option<LookupLocation>) -> Json {
+    l.map_or(Json::Null, |l| json!({"collection": l.collection_name, "vector": l.vector_name}))
+}
+
+/// The older requests look for the unnamed vector unless told otherwise.
+fn old_lookup_from(l: Option<LookupLocation>) -> Json {
+    lookup_from(l.map(|l| LookupLocation { vector_name: l.vector_name.or(Some(String::new())), ..l }))
+}
+
+fn with_lookup(w: Option<WithLookup>) -> Json {
+    w.map_or(Json::Null, |w| {
+        json!({"collection": w.collection, "with_payload": with_payload(w.with_payload),
+            "with_vector": with_vector(w.with_vectors)})
+    })
 }
 
 fn prefetch(list: Vec<PrefetchQuery>) -> Result<Vec<Json>, Status> {
     let one = |p: PrefetchQuery| {
-        no_lookup(p.lookup_from)?;
-        Ok(json!({"prefetch": prefetch(p.prefetch)?, "query": from_query(p.query)?, "using": p.using,
+        Ok(
+            json!({"lookup_from": lookup_from(p.lookup_from), "prefetch": prefetch(p.prefetch)?, "query": from_query(p.query)?, "using": p.using,
             "filter": filter(p.filter)?, "params": params(p.params)?, "score_threshold": p.score_threshold,
-            "limit": p.limit}))
+            "limit": p.limit}),
+        )
     };
     list.into_iter().map(one).collect()
 }
 
 fn query_body(q: QueryPoints) -> Result<Json, Status> {
-    no_lookup(q.lookup_from)?;
-    Ok(json!({"prefetch": prefetch(q.prefetch)?, "query": from_query(q.query)?, "using": q.using,
+    Ok(
+        json!({"lookup_from": lookup_from(q.lookup_from), "prefetch": prefetch(q.prefetch)?, "query": from_query(q.query)?, "using": q.using,
         "filter": filter(q.filter)?, "params": params(q.params)?, "score_threshold": q.score_threshold,
         "limit": q.limit, "offset": q.offset, "with_payload": with_payload(q.with_payload),
-        "with_vector": with_vector(q.with_vectors)}))
+        "with_vector": with_vector(q.with_vectors)}),
+    )
 }
 
 fn old_vector(data: Vec<f32>, indices: Option<SparseIndices>) -> Json {
@@ -603,11 +675,10 @@ fn examples(ids_: Vec<PointId>, vectors: Vec<Vector>) -> Result<Vec<Json>, Statu
 }
 
 fn recommend_body(r: RecommendPoints) -> Result<Json, Status> {
-    no_lookup(r.lookup_from)?;
     let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
         "negative": examples(r.negative, r.negative_vectors)?, "strategy": strategy(r.strategy)}});
     Ok(
-        json!({"query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit, "offset": r.offset,
+        json!({"lookup_from": old_lookup_from(r.lookup_from), "query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit, "offset": r.offset,
         "params": params(r.params)?, "score_threshold": r.score_threshold,
         "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)}),
     )
@@ -621,7 +692,6 @@ fn example(v: Option<VectorExample>) -> Result<Json, Status> {
 }
 
 fn discover_body(d: DiscoverPoints) -> Result<Json, Status> {
-    no_lookup(d.lookup_from)?;
     let pair = |p: ContextExamplePair| {
         Ok(json!({"positive": example(p.positive)?, "negative": example(p.negative)?}))
     };
@@ -633,7 +703,7 @@ fn discover_body(d: DiscoverPoints) -> Result<Json, Status> {
         None => json!({"context": context}),
     };
     Ok(
-        json!({"query": query, "using": d.using, "filter": filter(d.filter)?, "limit": d.limit, "offset": d.offset,
+        json!({"lookup_from": old_lookup_from(d.lookup_from), "query": query, "using": d.using, "filter": filter(d.filter)?, "limit": d.limit, "offset": d.offset,
         "params": params(d.params)?, "with_payload": with_payload(d.with_payload),
         "with_vector": with_vector(d.with_vectors)}),
     )
@@ -1039,6 +1109,7 @@ impl points_server::Points for Service {
     }
 
     async fn get(&self, r: Request<GetPoints>) -> Reply<GetResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"ids": ids(r.ids)?, "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
         let (v, time) = self.call("POST", &["collections", &r.collection_name, "points"], None, body).await?;
@@ -1106,6 +1177,7 @@ impl points_server::Points for Service {
     }
 
     async fn search(&self, r: Request<SearchPoints>) -> Reply<SearchResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let name = r.collection_name.clone();
         let (result, time) = self.query(&name, search_body(r)?).await?;
@@ -1113,6 +1185,7 @@ impl points_server::Points for Service {
     }
 
     async fn search_batch(&self, r: Request<SearchBatchPoints>) -> Reply<SearchBatchResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.search_points.into_iter().map(search_body).collect::<Result<_, _>>()?;
         let (result, time) = self.batch(&r.collection_name, bodies).await?;
@@ -1120,11 +1193,9 @@ impl points_server::Points for Service {
     }
 
     async fn search_groups(&self, r: Request<SearchPointGroups>) -> Reply<SearchGroupsResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        if r.with_lookup.is_some() {
-            return unsupported("`with_lookup`");
-        }
-        let body = json!({"query": old_vector(r.vector, r.sparse_indices), "using": r.vector_name,
+        let body = json!({"with_lookup": with_lookup(r.with_lookup), "query": old_vector(r.vector, r.sparse_indices), "using": r.vector_name,
             "filter": filter(r.filter)?, "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
             "params": params(r.params)?, "score_threshold": r.score_threshold,
             "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
@@ -1133,6 +1204,7 @@ impl points_server::Points for Service {
     }
 
     async fn scroll(&self, r: Request<ScrollPoints>) -> Reply<ScrollResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let offset = r.offset.map(from_id).transpose()?;
         let body = json!({"filter": filter(r.filter)?, "offset": offset, "limit": r.limit,
@@ -1150,6 +1222,7 @@ impl points_server::Points for Service {
     }
 
     async fn recommend(&self, r: Request<RecommendPoints>) -> Reply<RecommendResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let name = r.collection_name.clone();
         let (result, time) = self.query(&name, recommend_body(r)?).await?;
@@ -1157,6 +1230,7 @@ impl points_server::Points for Service {
     }
 
     async fn recommend_batch(&self, r: Request<RecommendBatchPoints>) -> Reply<RecommendBatchResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.recommend_points.into_iter().map(recommend_body).collect::<Result<_, _>>()?;
         let (result, time) = self.batch(&r.collection_name, bodies).await?;
@@ -1164,14 +1238,11 @@ impl points_server::Points for Service {
     }
 
     async fn recommend_groups(&self, r: Request<RecommendPointGroups>) -> Reply<RecommendGroupsResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        no_lookup(r.lookup_from)?;
-        if r.with_lookup.is_some() {
-            return unsupported("`with_lookup`");
-        }
         let query = json!({"recommend": {"positive": examples(r.positive, r.positive_vectors)?,
             "negative": examples(r.negative, r.negative_vectors)?, "strategy": strategy(r.strategy)}});
-        let body = json!({"query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit,
+        let body = json!({"with_lookup": with_lookup(r.with_lookup), "lookup_from": old_lookup_from(r.lookup_from), "query": query, "using": r.using, "filter": filter(r.filter)?, "limit": r.limit,
             "group_size": r.group_size, "group_by": r.group_by, "params": params(r.params)?,
             "score_threshold": r.score_threshold, "with_payload": with_payload(r.with_payload),
             "with_vector": with_vector(r.with_vectors)});
@@ -1180,6 +1251,7 @@ impl points_server::Points for Service {
     }
 
     async fn discover(&self, r: Request<DiscoverPoints>) -> Reply<DiscoverResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let name = r.collection_name.clone();
         let (result, time) = self.query(&name, discover_body(r)?).await?;
@@ -1187,6 +1259,7 @@ impl points_server::Points for Service {
     }
 
     async fn discover_batch(&self, r: Request<DiscoverBatchPoints>) -> Reply<DiscoverBatchResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.discover_points.into_iter().map(discover_body).collect::<Result<_, _>>()?;
         let (result, time) = self.batch(&r.collection_name, bodies).await?;
@@ -1194,6 +1267,7 @@ impl points_server::Points for Service {
     }
 
     async fn count(&self, r: Request<CountPoints>) -> Reply<CountResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let path = ["collections", &r.collection_name, "points", "count"];
         let (v, time) = self.call("POST", &path, None, json!({"filter": filter(r.filter)?})).await?;
@@ -1214,6 +1288,7 @@ impl points_server::Points for Service {
     }
 
     async fn query(&self, r: Request<QueryPoints>) -> Reply<QueryResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let name = r.collection_name.clone();
         let (result, time) = Service::query(self, &name, query_body(r)?).await?;
@@ -1221,22 +1296,18 @@ impl points_server::Points for Service {
     }
 
     async fn query_batch(&self, r: Request<QueryBatchPoints>) -> Reply<QueryBatchResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        if r.on_error == Some(BatchErrorMode::FailQuery as i32) {
-            return unsupported("the batch error mode `FailQuery`");
-        }
+        let alone = r.on_error == Some(BatchErrorMode::FailQuery as i32);
         let bodies = r.query_points.into_iter().map(query_body).collect::<Result<_, _>>()?;
-        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        let (result, time) = self.batch_with(&r.collection_name, bodies, alone).await?;
         Ok(Response::new(QueryBatchResponse { result, time, usage: None }))
     }
 
     async fn query_groups(&self, r: Request<QueryPointGroups>) -> Reply<QueryGroupsResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        no_lookup(r.lookup_from)?;
-        if r.with_lookup.is_some() {
-            return unsupported("`with_lookup`");
-        }
-        let body = json!({"prefetch": prefetch(r.prefetch)?, "query": from_query(r.query)?, "using": r.using,
+        let body = json!({"with_lookup": with_lookup(r.with_lookup), "lookup_from": lookup_from(r.lookup_from), "prefetch": prefetch(r.prefetch)?, "query": from_query(r.query)?, "using": r.using,
             "filter": filter(r.filter)?, "params": params(r.params)?, "score_threshold": r.score_threshold,
             "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
             "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
@@ -1245,6 +1316,7 @@ impl points_server::Points for Service {
     }
 
     async fn facet(&self, r: Request<FacetCounts>) -> Reply<FacetResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"key": r.key, "filter": filter(r.filter)?, "limit": r.limit});
         let (v, time) = self.call("POST", &["collections", &r.collection_name, "facet"], None, body).await?;
@@ -1266,11 +1338,62 @@ impl points_server::Points for Service {
         }))
     }
 
-    unavailable! {
-        create_vector_name(CreateVectorNameRequest) -> PointsOperationResponse;
-        delete_vector_name(DeleteVectorNameRequest) -> PointsOperationResponse;
-        search_matrix_pairs(SearchMatrixPoints) -> SearchMatrixPairsResponse;
-        search_matrix_offsets(SearchMatrixPoints) -> SearchMatrixOffsetsResponse;
+    async fn create_vector_name(
+        &self,
+        r: Request<CreateVectorNameRequest>,
+    ) -> Reply<PointsOperationResponse> {
+        use create_vector_name_request::VectorConfig::*;
+        let r = r.into_inner();
+        let datatype = |d: Option<i32>| d.and_then(|d| DATATYPES.get(d as usize));
+        let body = match r.vector_config.ok_or_else(|| bad("`vector_config` is required"))? {
+            DenseConfig(d) => {
+                let multi = d.multivector_config.map(|_| json!({"comparator": "max_sim"}));
+                let distance = Distance::try_from(d.distance).map_or("", |d| d.as_str_name());
+                json!({"dense": {"size": d.size, "distance": distance, "datatype": datatype(d.datatype),
+                    "multivector_config": multi}})
+            }
+            SparseConfig(s) => {
+                let idf = s.modifier == Some(Modifier::Idf as i32);
+                json!({"sparse": {"modifier": idf.then_some("idf"), "datatype": datatype(s.datatype)}})
+            }
+        };
+        self.points("PUT", &r.collection_name, &["vectors", &r.vector_name], r.wait, body).await
+    }
+
+    async fn delete_vector_name(
+        &self,
+        r: Request<DeleteVectorNameRequest>,
+    ) -> Reply<PointsOperationResponse> {
+        let r = r.into_inner();
+        self.points("DELETE", &r.collection_name, &["vectors", &r.vector_name], r.wait, Json::Null).await
+    }
+
+    async fn search_matrix_pairs(&self, r: Request<SearchMatrixPoints>) -> Reply<SearchMatrixPairsResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
+        let (v, time) = self.matrix(r.into_inner(), "pairs").await?;
+        let pair = |p: &Json| SearchMatrixPair {
+            a: to_id(&p["a"]),
+            b: to_id(&p["b"]),
+            score: p["score"].as_f64().unwrap_or_default() as f32,
+        };
+        let result = Some(SearchMatrixPairs { pairs: list(&v["pairs"]).iter().map(pair).collect() });
+        Ok(Response::new(SearchMatrixPairsResponse { result, time, usage: None }))
+    }
+
+    async fn search_matrix_offsets(
+        &self,
+        r: Request<SearchMatrixPoints>,
+    ) -> Reply<SearchMatrixOffsetsResponse> {
+        self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
+        let (v, time) = self.matrix(r.into_inner(), "offsets").await?;
+        let numbers = |k: &str| list(&v[k]).iter().map(|x| x.as_u64().unwrap_or_default()).collect();
+        let result = Some(SearchMatrixOffsets {
+            offsets_row: numbers("offsets_row"),
+            offsets_col: numbers("offsets_col"),
+            scores: floats(&v["scores"]),
+            ids: list(&v["ids"]).iter().filter_map(to_id).collect(),
+        });
+        Ok(Response::new(SearchMatrixOffsetsResponse { result, time, usage: None }))
     }
 }
 
