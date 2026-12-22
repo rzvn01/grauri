@@ -167,3 +167,14 @@ BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A m
 ## Dashboard
 
 `http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, and handles snapshots and backups. It asks for the API key or a token and can do what that key allows. It loads nothing from other servers.
+
+## Alerts
+
+With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These are worth an alert:
+
+| Problem | Expression |
+| --- | --- |
+| No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
+| A pod is missing | `count(up == 1)` below the number of pods for 10 minutes |
+| The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
+| The volume is nearly full | `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > 0.85` |

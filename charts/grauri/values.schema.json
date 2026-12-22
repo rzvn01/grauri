@@ -29,6 +29,11 @@
         "existingClaim": {"type": "string"}
       }
     },
+    "serviceMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}, "labels": {"type": "object"}}
+    },
     "models": {
       "type": "object",
       "additionalProperties": false,
