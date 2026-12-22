@@ -1,4 +1,5 @@
 //! Collections on top of the storage engine.
+use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 use crate::collection::{self, Change, Inner, Params};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options};
@@ -131,6 +132,7 @@ pub struct Db {
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
     aliases: RwLock<BTreeMap<String, String>>,
     admin: Mutex<u64>,
+    pub accounts: RwLock<Accounts>,
 }
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -149,6 +151,7 @@ struct Contents {
     aliases: BTreeMap<String, String>,
     by_number: BTreeMap<u64, Arc<Collection>>,
     early: Early,
+    accounts: Accounts,
 }
 
 fn check_name(name: &str) -> ApiResult<()> {
@@ -177,6 +180,10 @@ impl Contents {
             let c = Arc::new(Collection::new(&meta, cache).map_err(|_| damaged(&k))?);
             self.by_number.insert(c.number, c.clone());
             self.collections.insert(String::from_utf8_lossy(name).into_owned(), c);
+        } else if let Some(name) = k.strip_prefix(accounts::PREFIX.as_bytes()) {
+            if !self.accounts.apply(&String::from_utf8_lossy(name), Some(&v)) {
+                return Err(damaged(&k));
+            }
         } else {
             let number = number_of(&k)?;
             match self.by_number.get(&number) {
@@ -482,6 +489,7 @@ impl Db {
             collections: RwLock::default(),
             aliases: RwLock::default(),
             admin: Mutex::new(0),
+            accounts: RwLock::default(),
         })
     }
 
@@ -638,6 +646,7 @@ impl Db {
         *self.aliases.write() = new.aliases;
         *self.early.lock() = new.early;
         *self.collections.write() = new.collections;
+        *self.accounts.write() = new.accounts;
     }
 
     pub(crate) fn load_as_leader(&self, only_new: bool) -> Result<Engine, Error> {
@@ -751,6 +760,10 @@ impl Db {
             *self.aliases.write() = new.unwrap_or_default();
             return Ok(());
         }
+        if let Some(name) = k.strip_prefix(accounts::PREFIX.as_bytes()) {
+            let known = self.accounts.write().apply(&String::from_utf8_lossy(name), v.as_deref());
+            return if known { Ok(()) } else { Err(damaged(k)) };
+        }
         let Some(name) = k.strip_prefix(META.as_bytes()) else { return Err(damaged(k)) };
         let name = String::from_utf8_lossy(name).into_owned();
         let old = self.collections.read().get(&name).cloned();
@@ -787,6 +800,27 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    /// Changes accounts: `f` decides from the current state what to store.
+    pub fn change_accounts<T>(&self, f: impl FnOnce(&Accounts) -> ApiResult<(T, Save)>) -> ApiResult<T> {
+        let _admin = self.admin.lock();
+        // Passwords take a while; nobody waits for the lock meanwhile.
+        let current = self.accounts.read().clone();
+        let (told, save) = f(&current)?;
+        let ops = save.iter().map(|(k, v)| {
+            let k = format!("{}{k}", accounts::PREFIX).into_bytes();
+            match v {
+                Some(v) => Op::Put(k, v.clone()),
+                None => Op::Delete(k),
+            }
+        });
+        self.write(ops.collect())?;
+        let mut now = self.accounts.write();
+        for (k, v) in &save {
+            now.apply(k, v.as_deref());
+        }
+        Ok(told)
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -998,7 +1032,7 @@ impl Db {
                     let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
                     metas.insert(meta["number"].as_u64().ok_or_else(|| damaged(&k))?, (name, v));
                 }
-            } else {
+            } else if k.starts_with(b"p/") {
                 if !std::mem::replace(&mut listed, true) {
                     put(CONTENTS, &contents(&metas, &aliases).map_err(|_| damaged(ALIASES))?)?;
                 }

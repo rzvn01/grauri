@@ -1,4 +1,5 @@
 //! API keys and encrypted connections.
+use crate::accounts::{self, same, Accounts, Person};
 use crate::db::Db;
 use crate::token::{self, Token};
 use crate::types::{ApiError, ApiResult};
@@ -26,6 +27,8 @@ pub enum Access {
     Full,
     ReadOnly,
     Token(Arc<Token>),
+    /// Somebody who signed in to the dashboard.
+    Person(Arc<Person>),
     /// A token that is not valid, and why.
     Invalid(String),
     Denied,
@@ -42,6 +45,14 @@ impl Access {
         matches!(self, Access::Invalid(_) | Access::Denied)
     }
 
+    /// Name of the person, for the record.
+    pub fn name(&self) -> (&str, &str) {
+        match self {
+            Access::Person(p) => (&p.username, &p.name),
+            _ => ("", "API key"),
+        }
+    }
+
     /// Checks one request, wherever it came from. See `Token::allow`.
     pub fn allow(
         &self,
@@ -52,27 +63,48 @@ impl Access {
     ) -> ApiResult<Option<Vec<&str>>> {
         match self {
             Access::Full => Ok(None),
-            Access::ReadOnly if only_reads(method, path) => Ok(None),
+            Access::ReadOnly if only_reads(method, path) && !matches!(path, ["users" | "keys", ..]) => {
+                Ok(None)
+            }
             Access::ReadOnly => Err(ApiError::Forbidden("this API key can only read".into())),
             Access::Token(t) => t.allow(db, method, path, body),
+            Access::Person(p) if p.must_change => {
+                Err(ApiError::Forbidden("set your own password first".into()))
+            }
+            Access::Person(p) => p.rights.allow(db, method, path, body),
             Access::Invalid(why) => Err(ApiError::Forbidden(why.clone())),
             Access::Denied => Err(ApiError::Unauthorized("Must provide an API key".into())),
         }
     }
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 impl Keys {
-    pub fn check(&self, headers: &axum::http::HeaderMap) -> Access {
+    /// The session in the cookie of a browser.
+    fn person(&self, db: &Db, headers: &axum::http::HeaderMap) -> Option<Person> {
+        let cookie = session_of(headers)?;
+        let p = db.accounts.read().session(cookie)?;
+        if p.username.is_empty() {
+            let own = accounts::digest_of(self.full.as_ref()?);
+            return Accounts::key_of(cookie).filter(|k| same(k, &own)).map(|_| p);
+        }
+        Some(p)
+    }
+
+    pub fn check(&self, db: &Db, headers: &axum::http::HeaderMap) -> Access {
         let Some(full) = &self.full else { return Access::Full };
         let text = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
         let given = text("api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "));
+        if given.is_none() {
+            if let Some(p) = self.person(db, headers) {
+                return Access::Person(Arc::new(p));
+            }
+        }
         match (given, &self.read_only) {
             (Some(g), _) if same(g, full) => Access::Full,
             (Some(g), Some(r)) if same(g, r) => Access::ReadOnly,
+            (Some(g), _) if g.starts_with("grk_") => {
+                db.accounts.read().key(g).map_or(Access::Denied, Access::Token)
+            }
             (Some(g), _) if self.tokens && token::looks_like(g) => match Token::read(g, full) {
                 Ok(t) => Access::Token(Arc::new(t)),
                 Err(why) if why.is_empty() => Access::Denied,
@@ -81,6 +113,12 @@ impl Keys {
             _ => Access::Denied,
         }
     }
+}
+
+pub fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let all = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok());
+    let mut parts = all.flat_map(|v| v.split(';')).filter_map(|p| p.trim().split_once('='));
+    parts.find(|(k, _)| *k == accounts::COOKIE).map(|(_, v)| v)
 }
 
 /// Requests that only read are small. Their JSON needs many times its size in memory.

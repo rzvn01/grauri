@@ -4,6 +4,24 @@ Please report a vulnerability in Grauri privately: open the **Security** tab of 
 
 Say which version you use (`GET /` shows it as `build`) and how to reproduce the problem. Fixes go into the `main` branch.
 
+## Users and API keys
+
+People sign in to the dashboard with a user name, applications send an API key. Administrators manage both in the dashboard.
+
+| Role | May |
+| --- | --- |
+| Reader | Search and read |
+| Editor | Also change points, collections, indexes and snapshots, and start backups |
+| Administrator | Everything: also users, keys and restoring backups |
+
+Readers and editors can be limited to some collections. They then see nothing of the others and cannot create collections. A key can have an end date and works over REST and gRPC like the main key, but with fewer rights.
+
+- Passwords have at least 12 characters and are stored as PBKDF2-SHA256 with 600,000 rounds. Of keys only a hash is stored, so they are shown once.
+- After 10 wrong passwords, an account is locked for 15 minutes on that instance. Administrators can unlock it.
+- A session ends after 12 hours, and at once when the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
+- Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
+- `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
+
 ## Tokens
 
 A token gives access to some collections only, and can expire. Turn tokens on with `GRAURI_TOKENS=true` (Helm: `tokens: true`). They are JSON Web Tokens signed with HS256 and the API key, and are sent in place of the key. Everyone who knows the API key can create them:

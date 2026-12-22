@@ -1,5 +1,6 @@
 //! Signed tokens (JWT, HS256) that limit access to some collections.
 use crate::access::only_reads;
+use crate::accounts::Role;
 use crate::db::Db;
 use crate::filter::Filter;
 use crate::types::{ApiError, ApiResult};
@@ -22,6 +23,8 @@ enum Right {
 #[derive(Debug)]
 enum Scope {
     Manage,
+    /// Everything except accounts, and what replaces all data.
+    Edit,
     Read,
     Collections(BTreeMap<String, Right>),
 }
@@ -61,6 +64,18 @@ pub fn looks_like(text: &str) -> bool {
 }
 
 impl Token {
+    /// The rights of a person or of a key.
+    pub fn of(role: Role, collections: Option<&[String]>) -> Token {
+        let right = if role == Role::Reader { Right::Read } else { Right::Write };
+        let scope = match (role, collections) {
+            (Role::Admin, _) => Scope::Manage,
+            (_, Some(names)) => Scope::Collections(names.iter().map(|n| (n.clone(), right)).collect()),
+            (Role::Editor, None) => Scope::Edit,
+            (Role::Reader, None) => Scope::Read,
+        };
+        Token { scope, exists: None }
+    }
+
     /// The error is empty if the text is no usable token at all.
     pub fn read(text: &str, key: &str) -> Result<Token, String> {
         let damaged = String::new;
@@ -149,6 +164,16 @@ impl Token {
         let refuse = |what: &str| Err(ApiError::Forbidden(format!("this token does not allow {what}")));
         let names = match &self.scope {
             Scope::Manage => return Ok(None),
+            Scope::Edit => {
+                return match (method, path) {
+                    (_, ["users" | "keys", ..]) => refuse("managing accounts"),
+                    ("POST" | "PUT", ["backups", "restore"] | ["snapshots", "recover" | "upload"]) => {
+                        refuse("replacing all data")
+                    }
+                    _ => Ok(None),
+                };
+            }
+            Scope::Read if matches!(path, ["users" | "keys", ..]) => return refuse("managing accounts"),
             Scope::Read if only_reads(method, path) => return Ok(None),
             Scope::Read => return refuse("changes"),
             Scope::Collections(names) => names,

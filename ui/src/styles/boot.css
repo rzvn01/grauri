@@ -1,0 +1,283 @@
+/* The loading page, exactly as on the sign-in page and before the app took over. Its colours and faces stay inside it. */
+#boot,
+.boot {
+  --canvas: oklch(93.6% 0.016 295);
+  --panel: oklch(99% 0.014 295);
+  --line: oklch(87% 0.017 295);
+  --fg: oklch(23% 0.028 295);
+  --muted: oklch(46% 0.028 295);
+  --din: Bahnschrift, 'Barlow Semi', 'Roboto Condensed', 'Arial Narrow', sans-serif;
+  color: var(--fg);
+  font: 0.9375rem/1.45 'Segoe UI', Selawik, system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+}
+[data-theme='dark'] :is(#boot, .boot) {
+  --canvas: oklch(17% 0.018 295);
+  --panel: oklch(21% 0.019 295);
+  --line: oklch(30% 0.020 295);
+  --fg: oklch(94% 0.017 295);
+  --muted: oklch(72% 0.024 295);
+}
+.boot * {
+  box-sizing: border-box;
+}
+@property --ring-turn {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+/* Drifting colour light and a slowly moving grid behind everything */
+.sky {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.orb {
+  position: absolute;
+  width: 46vmax;
+  height: 46vmax;
+  border-radius: 50%;
+  filter: blur(70px);
+  opacity: 0.28;
+  animation: drift 26s ease-in-out infinite alternate;
+}
+[data-theme='dark'] .orb {
+  opacity: 0.26;
+}
+[data-theme='dark'] .o3,
+[data-theme='dark'] .o4 {
+  opacity: 0.11;
+}
+.o1 {
+  background: var(--glow-l);
+  left: -12vmax;
+  top: -14vmax;
+}
+.o2 {
+  background: var(--glow-c);
+  right: -16vmax;
+  top: 10vmax;
+  animation-duration: 31s;
+  animation-delay: -8s;
+}
+.o3 {
+  background: var(--glow-m);
+  left: 22vmax;
+  bottom: -26vmax;
+  opacity: 0.18;
+  animation-duration: 23s;
+  animation-delay: -4s;
+}
+@keyframes drift {
+  0% {
+    transform: translate(0, 0) scale(1);
+  }
+  50% {
+    transform: translate(6vmax, 4vmax) scale(1.12);
+  }
+  100% {
+    transform: translate(-5vmax, 7vmax) scale(0.94);
+  }
+}
+.mesh {
+  position: absolute;
+  inset: -64px;
+  background-image:
+    linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(ellipse at 50% 45%, black 20%, transparent 72%);
+  opacity: 0.55;
+  animation: pan 40s linear infinite;
+}
+@keyframes pan {
+  to {
+    transform: translate(64px, 64px);
+  }
+}
+@keyframes edge {
+  to {
+    --ring-turn: 360deg;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.98);
+  }
+}
+/* The mark */
+.mark {
+  display: block;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  box-shadow: 0 6px 18px -6px rgb(0 0 0 / 0.5);
+}
+/* The purple light of the sign-in page and the loading screen */
+:root {
+  --glow-c: oklch(60% 0.24 300);
+  --glow-h: oklch(68% 0.2 325);
+  --glow-m: oklch(78% 0.13 285);
+  --glow-l: oklch(58% 0.2 275);
+}
+/* Loading screen: a full-screen card over drifting colour light, like the sign-in page */
+.boot {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  background: var(--canvas);
+  animation: fade-in 0.4s ease both;
+}
+.boot .sky {
+  position: absolute;
+}
+.boot-card {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  width: min(380px, calc(100vw - 32px));
+  padding: 34px 32px 30px;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  box-shadow: 0 30px 60px -24px rgb(0 0 0 / 0.35);
+  text-align: center;
+  animation: rise 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.boot-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: conic-gradient(from var(--ring-turn), var(--glow-l), var(--glow-c), var(--glow-h), var(--glow-m), var(--glow-l));
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0.75;
+  animation: edge 6s linear infinite;
+  pointer-events: none;
+}
+.boot .mark {
+  width: 58px;
+  height: 58px;
+  border-radius: 15px;
+}
+.boot-name {
+  margin: 4px 0 0;
+  font: 700 1.6rem/1.1 var(--din);
+  letter-spacing: 0.01em;
+}
+.boot-bar {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  margin: 6px 0 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+}
+.boot-bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--glow-l), var(--glow-c), var(--glow-h), var(--glow-m));
+  animation: slide 1.5s cubic-bezier(0.45, 0, 0.25, 1) infinite;
+}
+.boot-title {
+  margin: 0;
+  font-weight: 600;
+}
+.boot-line {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot,
+  .boot-card,
+  .boot-card::before,
+  .boot-bar i,
+  .boot .orb,
+  .boot .mesh {
+    animation: none !important;
+  }
+}
+
+/* The sign-in form in the card */
+.sign {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+  margin-top: 6px;
+  text-align: left;
+}
+.sign label {
+  display: grid;
+  gap: 5px;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.sign input {
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--fg) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 80%, transparent);
+  color: var(--fg);
+  font: inherit;
+  font-weight: 400;
+}
+.sign input:focus-visible,
+.sign button:focus-visible {
+  outline: 2px solid var(--glow-c);
+  outline-offset: 1px;
+}
+.sign .go {
+  height: 42px;
+  border: 0;
+  border-radius: 8px;
+  background: linear-gradient(100deg, oklch(52% 0.22 285), oklch(54% 0.24 312));
+  color: #fff;
+  font: inherit;
+  font-weight: 650;
+}
+.sign .go:hover {
+  filter: brightness(1.08);
+}
+.sign .other {
+  justify-self: center;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sign .wrong {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, oklch(60% 0.2 20) 16%, transparent);
+}

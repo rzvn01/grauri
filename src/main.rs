@@ -3,7 +3,8 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
-use grauri::access::{only_reads, Keys, Secure, Tls, READ_LIMIT};
+use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
+use grauri::accounts;
 use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, Relay, RETRY};
@@ -22,6 +23,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct App {
     db: Arc<Db>,
     keys: Keys,
+    /// Connections are encrypted by this server itself.
+    tls: bool,
     limit: usize,
 }
 
@@ -29,6 +32,9 @@ struct App {
 static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12_000_000);
 /// Files that are being downloaded.
 static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+// PAGES: the files of the dashboard, from web/.
+include!(concat!(env!("OUT_DIR"), "/pages.rs"));
+
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +60,104 @@ fn elsewhere(tried: &'static str) -> Response {
     r
 }
 
+/// Sent by the dashboard with every change.
+const PAGE: &str = "x-grauri-page";
+/// Sign-ins that are being checked. Every one keeps a processor busy for a moment.
+static SIGNINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// Signing in and out of the dashboard, and the own password.
+async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) -> Response {
+    let say = |code: StatusCode, m: &str| reply(code, &json!({"status": {"error": m}}));
+    let person = match &who {
+        Access::Person(p) => Some(p.clone()),
+        _ => None,
+    };
+    let open = app.keys.full.is_none();
+    if req.method() == "GET" && what == "me" {
+        let me = person.map(|p| {
+            json!({"username": p.username, "name": p.name, "role": p.role, "collections": p.collections,
+                "mustChange": p.must_change})
+        });
+        let any = !app.db.accounts.read().users.is_empty();
+        return reply(
+            StatusCode::OK,
+            &json!({"result": {"user": me, "open": open, "users": any}, "status": "ok"}),
+        );
+    }
+    if req.method() != "POST" || !req.headers().contains_key(PAGE) {
+        return say(StatusCode::NOT_FOUND, "unknown path");
+    }
+    let secure = app.tls || req.headers().get("x-forwarded-proto").is_some_and(|v| v == "https");
+    let cookie = |value: &str, seconds: u64| {
+        let name = accounts::COOKIE;
+        let secure = if secure { "; Secure" } else { "" };
+        format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={seconds}{secure}")
+    };
+    let with = |cookie: String, v: Value| {
+        let mut r = reply(StatusCode::OK, &json!({"result": v, "status": "ok"}));
+        if let Ok(c) = cookie.parse() {
+            r.headers_mut().insert(header::SET_COOKIE, c);
+        }
+        r
+    };
+    if what == "logout" {
+        return with(cookie("", 0), json!(true));
+    }
+    let Ok(bytes) = to_bytes(req.into_body(), 16 << 10).await else {
+        return say(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+    };
+    let Ok(ask) = serde_json::from_slice::<Value>(&bytes) else {
+        return say(StatusCode::BAD_REQUEST, "the body is not valid JSON");
+    };
+    let Ok(_turn) = SIGNINS.try_acquire() else {
+        return say(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many people sign in right now. Try again in a moment.",
+        );
+    };
+    let text = |k: &str| ask[k].as_str().unwrap_or_default().to_string();
+    let (key, name, password, new) = (text("key"), text("username"), text("password"), text("new"));
+    let name = name.trim().to_lowercase();
+    let work = app.clone();
+    // A session as an answer, or why there is none.
+    let done = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
+        let db = &work.db;
+        let wrong = |m: String| ApiError::Unauthorized(m);
+        if db.accounts.read().need_secret().is_some() {
+            db.change_accounts(|a| Ok(((), a.need_secret().unwrap_or_default())))?;
+        }
+        match what.as_str() {
+            "login" if !key.is_empty() => {
+                if !work.keys.full.as_ref().is_some_and(|k| accounts::same(k, &key)) {
+                    return Err(wrong("This key is not accepted.".into()));
+                }
+                db.accounts.read().start_with_key(&key)
+            }
+            "login" => {
+                db.change_accounts(|a| Ok(((), a.sign_in(&name, &password).map_err(wrong)?)))?;
+                db.accounts.read().start(&name)
+            }
+            "password" => {
+                let p = person.ok_or_else(|| wrong("sign in first".into()))?;
+                db.change_accounts(|a| Ok(((), a.change_password(&p.username, &password, &new)?)))?;
+                db.accounts.read().start(&p.username)
+            }
+            _ => Err(ApiError::NotFound("unknown path".into())),
+        }
+    });
+    match done.await {
+        Ok(Ok(session)) => with(cookie(&session, accounts::SESSION), json!(true)),
+        Ok(Err(ApiError::Unauthorized(m))) => say(StatusCode::UNAUTHORIZED, &m),
+        Ok(Err(ApiError::BadRequest(m))) => say(StatusCode::BAD_REQUEST, &m),
+        Ok(Err(ApiError::NotFound(m))) => say(StatusCode::NOT_FOUND, &m),
+        Ok(Err(ApiError::Standby)) => elsewhere("no"),
+        Ok(Err(ApiError::Storage(Error::Fenced | Error::Stopped(_)))) if app.db.ha.is_some() => {
+            elsewhere("maybe")
+        }
+        _ => say(StatusCode::INTERNAL_SERVER_ERROR, "signing in failed, see the server log"),
+    }
+}
+
 /// Without an API key, any page in a browser could send requests to this server.
 fn from_a_website(r: &Request<Body>) -> bool {
     let text = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok());
@@ -70,27 +174,35 @@ fn from_a_website(r: &Request<Body>) -> bool {
 
 /// The dashboard. It uses the REST interface with the key of the person.
 fn page(path: &str) -> Response {
-    let (kind, text) = match path.rsplit('.').next() {
-        Some("js") => ("text/javascript; charset=utf-8", include_str!("../web/app.js")),
-        Some("css") => ("text/css; charset=utf-8", include_str!("../web/app.css")),
-        Some("svg") => ("image/svg+xml", include_str!("../web/mark.svg")),
+    let Some(file) = path.strip_prefix("/dashboard/") else {
         // Addresses in the page are relative, so that it also works below a path.
-        _ if path.ends_with('/') => {
-            return (StatusCode::SEE_OTHER, [(header::LOCATION, "../dashboard")]).into_response()
-        }
-        _ => ("text/html; charset=utf-8", include_str!("../web/index.html")),
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, "dashboard/")]).into_response();
     };
+    let file = if file.is_empty() { "index.html" } else { file };
+    let Some((_, content)) = PAGES.iter().find(|(name, _)| *name == file) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let kind = match file.rsplit('.').next() {
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "text/html; charset=utf-8",
+    };
+    // Names in this folder contain a hash of the contents.
+    let keep = if file.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
     let rules =
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; \
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; \
                  base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
     let head = [
         (header::CONTENT_TYPE, kind),
         (header::CONTENT_SECURITY_POLICY, rules),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CACHE_CONTROL, "no-cache"),
+        (header::CACHE_CONTROL, keep),
     ];
-    (head, text).into_response()
+    (head, *content).into_response()
 }
 
 fn decode(s: &str) -> String {
@@ -109,12 +221,14 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             let v = json!({"title": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
             return reply(StatusCode::OK, &v);
         }
-        "/dashboard" | "/dashboard/" | "/dashboard/app.js" | "/dashboard/app.css" | "/dashboard/mark.svg" => {
-            return page(&path);
-        }
+        p if p == "/dashboard" || p.starts_with("/dashboard/") => return page(p),
         _ => {}
     }
-    let who = app.keys.check(req.headers());
+    let who = app.keys.check(&app.db, req.headers());
+    if let Some(what) = path.strip_prefix("/auth/") {
+        let what = what.to_string();
+        return signin(app, who, req, what).await;
+    }
     let refuse = |e: ApiError| {
         let (code, m) = match e {
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
@@ -138,6 +252,10 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     if app.keys.full.is_none() && from_a_website(&req) {
         let m = "requests of other websites are refused. Set an API key to use a browser under this name";
         return refuse(ApiError::Forbidden(m.into()));
+    }
+    // Other pages can make a browser send the cookie, but not this header.
+    if matches!(who, Access::Person(_)) && method != "GET" && !req.headers().contains_key(PAGE) {
+        return refuse(ApiError::Forbidden(format!("changes with a session need the header `{PAGE}`")));
     }
     if path == "/metrics" {
         return metrics(&app).into_response();
@@ -506,7 +624,7 @@ async fn main() {
         let _ = db.backup.set(b.clone());
         b.schedule(Arc::downgrade(&db));
     }
-    let app = Arc::new(App { db, keys: keys.clone(), limit });
+    let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit });
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",
         app.db.names().len(),

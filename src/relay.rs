@@ -78,12 +78,16 @@ impl Relay {
 
     /// Refused requests are answered here, before their body is read.
     fn refused(&self, r: &Request) -> bool {
-        let who = self.keys.check(r.headers());
+        let who = self.keys.check(&self.db, r.headers());
         if self.grpc {
             return who.refused() || (matches!(who, Access::ReadOnly) && !only_reads_grpc(r.uri().path()));
         }
         let parts = parts_of(r.uri().path());
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        if matches!(parts[..], ["auth", ..]) {
+            // These check for themselves.
+            return false;
+        }
         who.allow(&self.db, r.method().as_str(), &parts, &serde_json::Value::Null).is_err()
     }
 
@@ -92,10 +96,13 @@ impl Relay {
         if self.grpc {
             return only_reads_grpc(path);
         }
-        !["/collections", "/backups", "/snapshots"].iter().any(|p| path.starts_with(p)) || {
-            let parts = parts_of(path);
-            only_reads(r.method().as_str(), &parts.iter().map(String::as_str).collect::<Vec<_>>())
-        }
+        !["/collections", "/backups", "/snapshots", "/auth", "/users", "/keys"]
+            .iter()
+            .any(|p| path.starts_with(p))
+            || {
+                let parts = parts_of(path);
+                only_reads(r.method().as_str(), &parts.iter().map(String::as_str).collect::<Vec<_>>())
+            }
     }
 
     /// Reads that must see the newest state go to the leader.
@@ -138,7 +145,13 @@ impl Relay {
             || path.contains("/points")
             || path.starts_with("/qdrant.Points/")
             || path.contains("/vectors/");
-        let limit = if self.reads(&r) { self.limit.min(READ_LIMIT) } else { self.limit };
+        let limit = if path.starts_with("/auth/") {
+            16 << 10
+        } else if self.reads(&r) {
+            self.limit.min(READ_LIMIT)
+        } else {
+            self.limit
+        };
         let (mut head, body) = r.into_parts();
         let Ok(body) = to_bytes(body, limit).await else {
             return self.too_large(limit);

@@ -159,7 +159,20 @@ pub fn handle(
         // Reads compute queries, writes compute documents.
         crate::models::fill(&mut body, only_reads(method, path))?;
     }
-    let mut answer = route(db, method, path, args, body)?;
+    let (username, name) = who.name();
+    let mut answer = match (method, path) {
+        ("GET", ["users"]) => db.accounts.read().list_users(),
+        ("POST", ["users"]) => db.change_accounts(|a| a.change_user(&body, username))?,
+        ("GET", ["keys"]) => db.accounts.read().list_keys(),
+        ("POST", ["keys"]) => db.change_accounts(|a| a.create_key(&body, name))?,
+        ("DELETE", ["keys", id]) => db.change_accounts(|a| {
+            if !a.keys.contains_key(*id) {
+                return Err(ApiError::NotFound(format!("Not found: there is no key `{id}`")));
+            }
+            Ok((json!(true), vec![(format!("key/{id}"), None)]))
+        })?,
+        _ => route(db, method, path, args, body)?,
+    };
     if let Some(names) = visible {
         let known = |v: &Value| v.as_str().is_some_and(|n| names.contains(&n));
         if let Some(all) = answer["collections"].as_array_mut() {
@@ -182,9 +195,16 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["collections"]) => {
             json!({"collections": db.names().iter().map(|n| json!({"name": n})).collect::<Vec<_>>()})
         }
-        ("GET", ["info"]) => json!({
-            "version": env!("CARGO_PKG_VERSION"), "models": crate::models::list(), "backups": db.backup.get().is_some(),
-            "leader": db.ha.as_ref().map(|ha| ha.state().leading)}),
+        ("GET", ["info"]) => {
+            let pages = std::fs::read_to_string("/proc/self/statm").ok();
+            let pages = pages.and_then(|s| s.split(' ').nth(1)?.parse::<u64>().ok());
+            let last = db.backup.get().map(|b| b.last.load(std::sync::atomic::Ordering::Relaxed));
+            json!({
+                "version": env!("CARGO_PKG_VERSION"), "models": crate::models::list(),
+                "backups": last.is_some(), "last_backup": last.filter(|t| *t > 0),
+                "leader": db.ha.as_ref().map(|ha| ha.state().leading), "memory": pages.map(|n| n * 4096),
+                "instance": std::env::var("HOSTNAME").ok(), "now": crate::accounts::now()})
+        }
         ("GET", ["aliases"]) => aliases(db, None),
         ("POST", ["collections", "aliases"]) => {
             db.change_aliases(&body["actions"])?;

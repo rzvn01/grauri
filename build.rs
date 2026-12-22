@@ -1,4 +1,37 @@
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for f in std::fs::read_dir(dir)? {
+        let p = f?.path();
+        if p.is_dir() {
+            files(&p, out)?;
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// Puts the files of the dashboard into the program.
+fn pages() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rerun-if-changed=web");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("web");
+    let mut all = Vec::new();
+    files(&root, &mut all)?;
+    all.sort();
+    let mut out = String::from("static PAGES: &[(&str, &[u8])] = &[\n");
+    for p in all {
+        let name = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+        writeln!(out, "    ({name:?}, include_bytes!({:?})),", p.to_string_lossy())?;
+    }
+    out += "];\n";
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR")?).join("pages.rs"), out)?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    pages()?;
     println!("cargo::rerun-if-changed=proto");
     let files =
         ["collections_service.proto", "points_service.proto", "snapshots_service.proto", "health.proto"];

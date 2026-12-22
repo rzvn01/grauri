@@ -1,0 +1,519 @@
+//! People who sign in to the dashboard, and API keys for single applications.
+//! Both are stored with the data, so every instance knows them.
+use crate::token::Token;
+use crate::types::{ApiError, ApiResult};
+use parking_lot::Mutex;
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::{digest, hmac, pbkdf2};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const PREFIX: &str = "m/account/";
+pub const COOKIE: &str = "grauri";
+/// A session ends after this time at the latest.
+pub const SESSION: u64 = 12 * 3600;
+const ROUNDS: u32 = 600_000;
+const SHORTEST: usize = 12;
+const LONGEST: usize = 200;
+/// Wrong passwords in a row before an account is locked for a while.
+const TRIES: u32 = 10;
+const LOCK: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Everything, users and keys included.
+    Admin,
+    /// Changes data and collections.
+    Editor,
+    Reader,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct User {
+    #[serde(default)]
+    pub name: String,
+    pub role: Role,
+    /// None: all collections.
+    #[serde(default)]
+    pub collections: Option<Vec<String>>,
+    password: String,
+    #[serde(default)]
+    pub disabled: bool,
+    /// The password is temporary.
+    #[serde(default)]
+    pub must_change: bool,
+    /// Sessions carry this number. A new one ends them all.
+    #[serde(default)]
+    stamp: u64,
+    pub created: u64,
+    #[serde(default)]
+    pub last_login: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ApiKey {
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub collections: Option<Vec<String>>,
+    /// SHA-256 of the key. The key itself is long and random, so this is enough.
+    hash: String,
+    pub by: String,
+    pub created: u64,
+    pub expires: Option<u64>,
+}
+
+#[derive(Default, Clone)]
+pub struct Accounts {
+    pub users: BTreeMap<String, User>,
+    pub keys: BTreeMap<String, ApiKey>,
+    /// Signs sessions.
+    secret: Option<Vec<u8>>,
+}
+
+/// Somebody with a valid session.
+#[derive(Clone)]
+pub struct Person {
+    pub username: String,
+    pub name: String,
+    pub role: Role,
+    pub collections: Option<Vec<String>>,
+    pub must_change: bool,
+    pub rights: Arc<Token>,
+}
+
+fn bad(m: impl Into<String>) -> ApiError {
+    ApiError::BadRequest(m.into())
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn random(bytes: usize) -> Vec<u8> {
+    let mut out = vec![0; bytes];
+    SystemRandom::new().fill(&mut out).expect("the system gives random numbers");
+    out
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..b.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+/// Readable, without letters that look alike: about 80 random bits.
+fn temporary_password() -> String {
+    const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let letters: Vec<char> =
+        random(16).iter().map(|b| LETTERS[*b as usize % LETTERS.len()] as char).collect();
+    letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
+}
+
+/// One at a time: a hash is slow on purpose, and many sign-ins must not take all processors.
+static HASHING: Mutex<()> = Mutex::new(());
+
+fn hash(password: &str) -> String {
+    let _turn = HASHING.lock();
+    let salt = random(16);
+    let mut out = [0; 32];
+    let rounds = NonZeroU32::new(ROUNDS).expect("not zero");
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, &salt, password.as_bytes(), &mut out);
+    format!("pbkdf2-sha256${ROUNDS}${}${}", hex(&salt), hex(&out))
+}
+
+fn verify(password: &str, stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    let ["pbkdf2-sha256", rounds, salt, want] = parts[..] else { return false };
+    let (Ok(rounds), Some(salt), Some(want)) = (rounds.parse::<NonZeroU32>(), unhex(salt), unhex(want))
+    else {
+        return false;
+    };
+    let _turn = HASHING.lock();
+    pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, rounds, &salt, password.as_bytes(), &want).is_ok()
+}
+
+fn check_password(password: &str, username: &str) -> ApiResult<()> {
+    let n = password.chars().count();
+    if !(SHORTEST..=LONGEST).contains(&n) {
+        return Err(bad(format!("a password needs {SHORTEST} to {LONGEST} characters")));
+    }
+    // Very short names are part of many words.
+    if username.len() > 3 && password.to_lowercase().contains(&username.to_lowercase()) {
+        return Err(bad("the password must not contain the user name"));
+    }
+    Ok(())
+}
+
+fn role_of(v: &Value) -> ApiResult<Role> {
+    serde_json::from_value(v.clone()).map_err(|_| bad("`role` must be admin, editor or reader"))
+}
+
+/// A list limits access; null or nothing means all collections.
+fn collections_of(v: &Value) -> ApiResult<Option<Vec<String>>> {
+    let Some(list) = v.as_array() else {
+        return if v.is_null() { Ok(None) } else { Err(bad("`collections` must be a list")) };
+    };
+    let names: Option<Vec<String>> = list.iter().map(|x| x.as_str().map(String::from)).collect();
+    let mut names = names.ok_or_else(|| bad("`collections` must be a list of names"))?;
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return Err(bad("choose at least one collection, or all"));
+    }
+    Ok(Some(names))
+}
+
+/// Failed sign-ins of this instance.
+static FAILED: Mutex<BTreeMap<String, (u32, Instant)>> = Mutex::new(BTreeMap::new());
+
+fn locked(username: &str) -> bool {
+    let failed = FAILED.lock();
+    failed.get(username).is_some_and(|(n, at)| *n >= TRIES && at.elapsed() < LOCK)
+}
+
+/// Changes to store: the key below `PREFIX` and the new value, None to delete.
+pub type Save = Vec<(String, Option<Vec<u8>>)>;
+
+fn stored<T: Serialize>(kind: &str, name: &str, v: &T) -> (String, Option<Vec<u8>>) {
+    (format!("{kind}/{name}"), Some(serde_json::to_vec(v).expect("accounts are valid json")))
+}
+
+impl Accounts {
+    /// Takes over what was read from the storage. False if it is not understood.
+    pub fn apply(&mut self, key: &str, value: Option<&[u8]>) -> bool {
+        let Some((kind, name)) = key.split_once('/') else { return false };
+        match (kind, value) {
+            ("user", Some(v)) => serde_json::from_slice(v).map(|u| self.users.insert(name.into(), u)).is_ok(),
+            ("key", Some(v)) => serde_json::from_slice(v).map(|k| self.keys.insert(name.into(), k)).is_ok(),
+            ("secret", Some(v)) => {
+                self.secret = Some(v.to_vec());
+                true
+            }
+            ("user", None) => {
+                self.users.remove(name);
+                true
+            }
+            ("key", None) => {
+                self.keys.remove(name);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn person(&self, username: &str) -> Option<Person> {
+        let u = self.users.get(username).filter(|u| !u.disabled)?;
+        Some(Person {
+            username: username.into(),
+            name: if u.name.is_empty() { username.into() } else { u.name.clone() },
+            role: u.role,
+            collections: u.collections.clone(),
+            must_change: u.must_change,
+            rights: Arc::new(Token::of(u.role, u.collections.as_deref())),
+        })
+    }
+
+    /// The person of a session, or None if it is not valid any more.
+    pub fn session(&self, cookie: &str) -> Option<Person> {
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_ref()?);
+        let (text, mac) = cookie.rsplit_once('.')?;
+        hmac::verify(&secret, text.as_bytes(), &unhex(mac)?).ok()?;
+        let v: Value = serde_json::from_slice(&unhex(text)?).ok()?;
+        if v["until"].as_u64()? <= now() {
+            return None;
+        }
+        let username = v["user"].as_str()?;
+        if username.is_empty() {
+            // Signed in with the API key of the server. A new key ends the session.
+            v["key"].as_str()?;
+            return Some(Person {
+                username: String::new(),
+                name: "API key".into(),
+                role: Role::Admin,
+                collections: None,
+                must_change: false,
+                rights: Arc::new(Token::of(Role::Admin, None)),
+            });
+        }
+        let u = self.users.get(username)?;
+        (v["stamp"].as_u64()? == u.stamp).then(|| self.person(username))?
+    }
+
+    /// Part of a session that belongs to the API key of the server.
+    pub fn key_of(cookie: &str) -> Option<String> {
+        let v: Value = serde_json::from_slice(&unhex(cookie.rsplit_once('.')?.0)?).ok()?;
+        v["key"].as_str().map(String::from)
+    }
+
+    /// The secret for sessions, made when it is needed first.
+    pub fn need_secret(&self) -> Option<Save> {
+        self.secret.is_none().then(|| vec![("secret/session".into(), Some(random(32)))])
+    }
+
+    fn sign(&self, v: &Value) -> ApiResult<String> {
+        let secret = self.secret.as_ref().ok_or_else(|| bad("sessions are not ready"))?;
+        let text = hex(v.to_string().as_bytes());
+        let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), text.as_bytes());
+        Ok(format!("{text}.{}", hex(mac.as_ref())))
+    }
+
+    pub fn start(&self, username: &str) -> ApiResult<String> {
+        let stamp = self.users.get(username).map(|u| u.stamp);
+        self.sign(&json!({"user": username, "stamp": stamp, "until": now() + SESSION}))
+    }
+
+    /// A session for somebody who knows the API key of the server.
+    pub fn start_with_key(&self, key: &str) -> ApiResult<String> {
+        self.sign(&json!({"user": "", "key": digest_of(key), "until": now() + SESSION}))
+    }
+
+    /// The rights of an API key that was made here.
+    pub fn key(&self, given: &str) -> Option<Arc<Token>> {
+        let id = given.strip_prefix("grk_")?.split('_').next()?;
+        let k = self.keys.get(id)?;
+        let valid = k.expires.is_none_or(|e| e > now()) && same(&k.hash, &digest_of(given));
+        valid.then(|| Arc::new(Token::of(k.role, k.collections.as_deref())))
+    }
+
+    /// Everything except secrets.
+    pub fn list_users(&self) -> Value {
+        let one = |(username, u): (&String, &User)| {
+            json!({"username": username, "name": u.name, "role": u.role, "collections": u.collections,
+                "disabled": u.disabled, "mustChange": u.must_change, "locked": locked(username),
+                "created": u.created, "lastLogin": u.last_login})
+        };
+        json!({"users": self.users.iter().map(one).collect::<Vec<_>>()})
+    }
+
+    pub fn list_keys(&self) -> Value {
+        let one = |(id, k): (&String, &ApiKey)| {
+            json!({"id": id, "name": k.name, "role": k.role, "collections": k.collections, "by": k.by,
+                "created": k.created, "expires": k.expires})
+        };
+        json!({"keys": self.keys.iter().map(one).collect::<Vec<_>>()})
+    }
+
+    /// A change by an administrator. Also returns what to tell them.
+    pub fn change_user(&self, ask: &Value, who: &str) -> ApiResult<(Value, Save)> {
+        let username = ask["username"].as_str().unwrap_or_default().trim().to_lowercase();
+        let known =
+            |u: Option<&User>| u.cloned().ok_or_else(|| bad(format!("there is no user `{username}`")));
+        let mut told = json!({});
+        let mut user = match ask["action"].as_str() {
+            Some("create") => {
+                let fine = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
+                if username.is_empty() || username.len() > 64 || !username.chars().all(fine) {
+                    return Err(bad(
+                        "a user name has 1 to 64 letters, digits, dots, dashes, underscores or @",
+                    ));
+                }
+                if self.users.contains_key(&username) {
+                    return Err(ApiError::Conflict(format!("the user `{username}` exists already")));
+                }
+                let password = temporary_password();
+                told = json!({"password": password});
+                User {
+                    name: String::new(),
+                    role: role_of(&ask["role"])?,
+                    collections: None,
+                    password: hash(&password),
+                    disabled: false,
+                    must_change: true,
+                    stamp: now(),
+                    created: now(),
+                    last_login: None,
+                }
+            }
+            Some("update") => known(self.users.get(&username))?,
+            Some("reset") => {
+                let mut u = known(self.users.get(&username))?;
+                let password = temporary_password();
+                told = json!({"password": password});
+                (u.password, u.must_change, u.stamp) = (hash(&password), true, u.stamp + 1);
+                FAILED.lock().remove(&username);
+                u
+            }
+            Some("delete") => {
+                known(self.users.get(&username))?;
+                if username == who {
+                    return Err(bad("you cannot delete your own account"));
+                }
+                return Ok((told, vec![(format!("user/{username}"), None)]));
+            }
+            _ => return Err(bad("`action` must be create, update, reset or delete")),
+        };
+        if let Some(name) = ask["name"].as_str() {
+            user.name = name.trim().chars().take(120).collect();
+        }
+        if !ask["role"].is_null() {
+            user.role = role_of(&ask["role"])?;
+        }
+        if ask.get("collections").is_some() {
+            user.collections = collections_of(&ask["collections"])?;
+        }
+        if user.role == Role::Admin && user.collections.is_some() {
+            return Err(bad("an administrator always has access to all collections"));
+        }
+        if let Some(disabled) = ask["disabled"].as_bool() {
+            if disabled && username == who {
+                return Err(bad("you cannot disable your own account"));
+            }
+            user.disabled = disabled;
+        }
+        if username == who && user.role != Role::Admin {
+            return Err(bad("you cannot take away your own administrator role"));
+        }
+        if ask["unlock"] == json!(true) {
+            FAILED.lock().remove(&username);
+        }
+        Ok((told, vec![stored("user", &username, &user)]))
+    }
+
+    pub fn create_key(&self, ask: &Value, by: &str) -> ApiResult<(Value, Save)> {
+        let name: String = ask["name"].as_str().unwrap_or_default().trim().chars().take(120).collect();
+        if name.is_empty() {
+            return Err(bad("a key needs a name"));
+        }
+        let role = role_of(&ask["role"])?;
+        if role == Role::Admin {
+            return Err(bad("a key can be for an editor or a reader"));
+        }
+        let expires = match &ask["days"] {
+            Value::Null => None,
+            d => match d.as_u64() {
+                Some(d @ 1..=3650) => Some(now() + d * 86400),
+                _ => return Err(bad("`days` must be from 1 to 3650")),
+            },
+        };
+        let id = hex(&random(6));
+        let key = format!("grk_{id}_{}", hex(&random(24)));
+        let (collections, hash) = (collections_of(&ask["collections"])?, digest_of(&key));
+        let new = ApiKey { name, role, collections, hash, by: by.into(), created: now(), expires };
+        Ok((json!({"id": id, "key": key}), vec![stored("key", &id, &new)]))
+    }
+
+    /// Checks a sign-in. The reason for a refusal is the same for unknown names.
+    pub fn sign_in(&self, username: &str, password: &str) -> Result<Save, String> {
+        let wrong = || "User name or password is wrong.".to_string();
+        if locked(username) {
+            return Err("Too many wrong passwords. Try again in 15 minutes, or ask an administrator.".into());
+        }
+        let user = self.users.get(username);
+        // Takes as long for a name that does not exist.
+        const NOBODY: &str = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
+        let right = verify(password, user.map_or(NOBODY, |u| &u.password));
+        let Some(user) = user.filter(|u| right && !u.disabled) else {
+            let mut failed = FAILED.lock();
+            failed.retain(|_, (_, at)| at.elapsed() < LOCK);
+            if failed.len() < 10_000 && username.len() <= 64 {
+                let e = failed.entry(username.into()).or_insert((0, Instant::now()));
+                *e = (e.0 + 1, Instant::now());
+            }
+            return Err(wrong());
+        };
+        FAILED.lock().remove(username);
+        Ok(vec![stored("user", username, &User { last_login: Some(now()), ..user.clone() })])
+    }
+
+    pub fn change_password(&self, username: &str, old: &str, new: &str) -> ApiResult<Save> {
+        let user = self.users.get(username).ok_or_else(|| bad("this sign-in has no password"))?;
+        if locked(username) || !verify(old, &user.password) {
+            let mut failed = FAILED.lock();
+            let e = failed.entry(username.into()).or_insert((0, Instant::now()));
+            *e = (e.0 + 1, Instant::now());
+            return Err(bad("the current password is wrong"));
+        }
+        check_password(new, username)?;
+        if old == new {
+            return Err(bad("the new password must be different"));
+        }
+        let user = User { password: hash(new), must_change: false, stamp: user.stamp + 1, ..user.clone() };
+        Ok(vec![stored("user", username, &user)])
+    }
+}
+
+pub fn digest_of(text: &str) -> String {
+    hex(digest::digest(&digest::SHA256, text.as_bytes()).as_ref())
+}
+
+pub fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn save(a: &mut Accounts, s: Save) {
+        s.iter().for_each(|(k, v)| assert!(a.apply(k, v.as_deref())));
+    }
+
+    #[test]
+    fn a_session_ends_with_a_new_password_and_when_disabled() {
+        let mut a = Accounts::default();
+        let s = a.need_secret().unwrap();
+        save(&mut a, s);
+        let ask = json!({"action": "create", "username": "Anna", "role": "reader", "collections": ["x"]});
+        let (told, s) = a.change_user(&ask, "").unwrap();
+        save(&mut a, s);
+        let first = told["password"].as_str().unwrap().to_string();
+        assert!(a.sign_in("anna", "wrong").is_err() && a.sign_in("nobody", &first).is_err());
+        let s = a.sign_in("anna", &first).unwrap();
+        save(&mut a, s);
+        let session = a.start("anna").unwrap();
+        assert!(a.session(&session).unwrap().must_change);
+        assert!(a.change_password("anna", &first, "short").is_err());
+        assert!(a.change_password("anna", &first, "Anna-has-a-long-one").is_err());
+        let s = a.change_password("anna", &first, "a much longer one").unwrap();
+        save(&mut a, s);
+        assert!(a.session(&session).is_none(), "an old session must end");
+        let session = a.start("anna").unwrap();
+        assert!(!a.session(&session).unwrap().must_change);
+        let forged = session.replacen(&session[..2], "7c", 1);
+        assert!(a.session(&forged).is_none() && a.session("").is_none() && a.session("7b7d.00").is_none());
+        let (_, s) =
+            a.change_user(&json!({"action": "update", "username": "anna", "disabled": true}), "").unwrap();
+        save(&mut a, s);
+        assert!(a.session(&session).is_none(), "a disabled user must be out");
+        assert!(a.sign_in("anna", "a much longer one").is_err());
+    }
+
+    #[test]
+    fn nobody_locks_themselves_out() {
+        let mut a = Accounts::default();
+        let (_, s) =
+            a.change_user(&json!({"action": "create", "username": "me", "role": "admin"}), "").unwrap();
+        save(&mut a, s);
+        for ask in [
+            json!({"action": "delete", "username": "me"}),
+            json!({"action": "update", "username": "me", "disabled": true}),
+            json!({"action": "update", "username": "me", "role": "reader"}),
+        ] {
+            assert!(a.change_user(&ask, "me").is_err(), "{ask}");
+        }
+    }
+
+    #[test]
+    fn keys_work_until_they_expire() {
+        let mut a = Accounts::default();
+        assert!(a.create_key(&json!({"name": "x", "role": "admin"}), "me").is_err());
+        let (told, s) = a.create_key(&json!({"name": "x", "role": "reader", "days": 1}), "me").unwrap();
+        save(&mut a, s);
+        let key = told["key"].as_str().unwrap();
+        assert!(a.key(key).is_some() && a.key(&key[..key.len() - 1]).is_none());
+        a.keys.values_mut().for_each(|k| k.expires = Some(now() - 1));
+        assert!(a.key(key).is_none());
+    }
+}

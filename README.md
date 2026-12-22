@@ -15,7 +15,7 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 - Embedding models inside the server: send texts instead of vectors
 - `grauri copy` moves collections from Qdrant and back
 - Scheduled backups to S3 that upload only new data
-- A dashboard in the browser, at `/dashboard`
+- A dashboard in the browser with users, roles and API keys, at `/dashboard`
 - TLS, a second API key that can only read, tokens with rights for single collections, snapshots and Prometheus metrics
 
 Every pod holds all data in memory; collections are not split across pods.

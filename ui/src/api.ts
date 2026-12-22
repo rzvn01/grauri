@@ -1,0 +1,88 @@
+import { QueryClient, useQuery } from '@tanstack/react-query'
+
+export type Role = 'admin' | 'editor' | 'reader'
+export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean }
+export interface Session { user: Me | null; open: boolean; users: boolean }
+export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number }
+export interface DenseVector { size: number; distance: string; datatype?: string; multivector_config?: object | null; hnsw_config?: object; quantization_config?: object }
+export interface Collection {
+  points_count: number
+  indexed_vectors_count: number
+  warnings?: { message: string }[]
+  config: { params: { vectors?: DenseVector | Record<string, DenseVector>; sparse_vectors?: Record<string, { modifier?: string }> }; quantization_config?: Record<string, object> | null; [k: string]: unknown }
+  payload_schema: Record<string, { data_type: string; params?: { scoring?: unknown } }>
+}
+export type Id = number | string
+export interface Point { id: Id; score?: number; payload?: Record<string, unknown>; vector?: unknown }
+export interface Snapshot { name: string; size: number; creation_time: string; of: string; path: string }
+export interface BackupEntry { name: string; size: number; collections: Record<string, number> }
+export interface Account { username: string; name: string; role: Role; collections: string[] | null; disabled: boolean; mustChange: boolean; locked: boolean; created: number; lastLogin: number | null }
+export interface ApiKey { id: string; name: string; role: Role; collections: string[] | null; by: string; created: number; expires: number | null }
+
+export class SignedOutError extends Error {}
+
+/** The dashboard is at `<server>/dashboard/`, so the interface is one step up. */
+const at = (path: string) => '..' + path
+const head = { 'content-type': 'application/json', 'x-grauri-page': '1' }
+
+export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let r: Response
+  try {
+    r = await fetch(at(path), { method, headers: head, body: body === undefined ? undefined : JSON.stringify(body) })
+  } catch {
+    throw Error('The server does not answer. It may be restarting; try again in a moment.')
+  }
+  const v = (await r.json().catch(() => ({}))) as { result?: T; status?: { error?: string } }
+  if (r.status === 401 && !path.startsWith('/auth/')) {
+    void client.invalidateQueries({ queryKey: ['me'] })
+    throw new SignedOutError('You are signed out.')
+  }
+  if (!r.ok) throw Error(v.status?.error ?? `The server answered ${r.status}.`)
+  return v.result as T
+}
+
+export async function download(path: string, name: string) {
+  const r = await fetch(at(path))
+  if (!r.ok) throw Error(r.status === 429 ? 'Too many downloads at once. Try again later.' : 'The file could not be read.')
+  const url = URL.createObjectURL(await r.blob())
+  Object.assign(document.createElement('a'), { href: url, download: name }).click()
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}
+
+export const client = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 5000, refetchOnWindowFocus: true } } })
+export const link = (name: string) => '/collections/' + encodeURIComponent(name)
+
+export const useSession = () => useQuery({ queryKey: ['me'], queryFn: () => call<Session>('GET', '/auth/me'), staleTime: 60000 })
+export const useInfo = () => useQuery({ queryKey: ['info'], queryFn: () => call<Info>('GET', '/info'), refetchInterval: 15000 })
+export const useCollections = () =>
+  useQuery({
+    queryKey: ['collections'],
+    refetchInterval: 15000,
+    queryFn: async () => {
+      const names = (await call<{ collections: { name: string }[] }>('GET', '/collections')).collections.map((c) => c.name).sort()
+      const [infos, aliases] = await Promise.all([
+        Promise.all(names.map((n) => call<Collection>('GET', link(n)).catch(() => null))),
+        call<{ aliases: { alias_name: string; collection_name: string }[] }>('GET', '/aliases').catch(() => ({ aliases: [] })),
+      ])
+      return names.map((name, i) => ({ name, info: infos[i] ?? null, aliases: aliases.aliases.filter((a) => a.collection_name === name).map((a) => a.alias_name) }))
+    },
+  })
+export const useCollection = (name: string) => useQuery({ queryKey: ['collections', name], queryFn: () => call<Collection>('GET', link(name)) })
+
+/** What this person may do. Without an API key on the server, everybody may do everything. */
+export function useRights() {
+  const { data } = useSession()
+  const role: Role = data?.open ? 'admin' : (data?.user?.role ?? 'reader')
+  const some = data?.user?.collections ?? null
+  return { admin: role === 'admin', edit: role !== 'reader', create: role !== 'reader' && !some, all: !some }
+}
+
+export type Vector = { name: string; kind: 'dense' | 'multi' | 'sparse'; size: number; text: string }
+export function vectorsOf(info: Collection): Vector[] {
+  const { vectors = {}, sparse_vectors = {} } = info.config.params
+  const dense = typeof vectors.size === 'number' ? { '': vectors as DenseVector } : (vectors as Record<string, DenseVector>)
+  return [
+    ...Object.entries(dense).map(([name, v]) => ({ name, kind: v.multivector_config ? ('multi' as const) : ('dense' as const), size: v.size, text: `${name ? name + ': ' : ''}${v.size} × ${v.distance}${v.multivector_config ? ', multi-vector' : ''}` })),
+    ...Object.entries(sparse_vectors).map(([name, v]) => ({ name, kind: 'sparse' as const, size: 0, text: `${name}: sparse${v.modifier === 'idf' ? ', IDF' : ''}` })),
+  ]
+}

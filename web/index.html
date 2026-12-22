@@ -1,24 +1,17 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Grauri</title>
-<link rel="icon" href="dashboard/mark.svg">
-<link rel="stylesheet" href="dashboard/app.css">
-<body>
-<header class="bar">
-  <a class="brand" href="#/"><img src="dashboard/mark.svg" width="28" height="28" alt="">Grauri</a>
-  <nav aria-label="Main">
-    <a href="#/">Collections</a>
-    <a href="#/copies">Snapshots and backups</a>
-    <a href="#/console">Console</a>
-  </nav>
-  <span id="state"></span>
-  <button id="theme" type="button">Theme</button>
-  <button id="leave" type="button" hidden>Sign out</button>
-</header>
-<main id="main" tabindex="-1"></main>
-<div id="notice" role="status" aria-live="polite"></div>
-<dialog id="ask"><form method="dialog"><p></p><div class="row"><button value="no">Cancel</button><button value="yes" class="danger">Delete</button></div></form></dialog>
-<noscript>This page needs JavaScript.</noscript>
-<script src="dashboard/app.js"></script>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Grauri</title>
+    <link rel="icon" href="./mark.svg" />
+    <script src="./theme.js"></script>
+    <script type="module" crossorigin src="./assets/index-Ds9W9rN5.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-Cr3sTfEL.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- Shown until the app has started. -->
+    <main id="boot"><div class="boot" role="status"><div class="sky" aria-hidden="true"><i class="orb o1"></i><i class="orb o2"></i><i class="orb o3"></i><div class="mesh"></div></div><div class="boot-card"><img class="mark" src="./mark.svg" alt="" /><p class="boot-name">Grauri</p><div class="boot-bar"><i></i></div><p class="boot-title">Opening your workspace</p><p class="boot-line">Vector database</p></div></div></main>
+  </body>
+</html>

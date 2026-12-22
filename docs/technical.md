@@ -139,7 +139,7 @@ The Python packages are in `tests/requirements.txt`. The GitHub workflow runs th
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.8.1 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.0 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
@@ -166,7 +166,9 @@ BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A m
 
 ## Dashboard
 
-`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, and handles snapshots and backups. It asks for the API key or a token and can do what that key allows. It loads nothing from other servers.
+`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, and handles snapshots, backups, users and API keys. It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
+
+The first sign-in uses the API key of the server. Then add users: each gets a role and a temporary password. See [Security](../SECURITY.md#users-and-api-keys).
 
 ## Alerts
 

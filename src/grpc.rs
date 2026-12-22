@@ -1574,14 +1574,14 @@ impl qdrant_server::Qdrant for Service {
 /// All services as one router. Keys are checked before a request is read.
 pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
     let relay = db.ha.clone().map(|ha| Relay::new(db.clone(), ha, keys.clone(), true, limit));
-    let s = Service { db };
+    let s = Service { db: db.clone() };
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
         .max_encoding_message_size(usize::MAX);
     let check = move |r: axum::extract::Request, next: axum::middleware::Next| {
         let path = r.uri().path();
         let open = path.ends_with("/HealthCheck");
-        let who = keys.check(r.headers());
+        let who = keys.check(&db, r.headers());
         let refused = match &who {
             _ if open => None,
             Access::ReadOnly if !only_reads_grpc(path) => {
