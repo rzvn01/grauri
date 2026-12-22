@@ -286,7 +286,12 @@ impl Writer {
                 other => Error::Stopped(other.to_string()),
             });
         }
-        let r = f(self);
+        let mut r = f(self);
+        // A new owner removes the old log, which can surface here as a stale
+        // file handle. Report the reason instead of the symptom.
+        if matches!(r, Err(Error::Io(_))) && matches!(self.check_owner(), Err(Error::Fenced)) {
+            r = Err(Error::Fenced);
+        }
         if let Err(e) = &r {
             self.failed = Some(e.clone());
         }

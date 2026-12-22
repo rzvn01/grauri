@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
 """Crash and takeover tests on real NFS. Run setup.sh first.
 
-usage: torture.py <torture binary> kill|points|takeover <seconds> <workers>
+usage: torture.py <torture binary> <mode> <seconds> <workers>
+
+  kill      kill the writer at random moments
+  points    crash the writer at every critical step
+  takeover  cut node1 from the network while node2 takes over
+  pause     freeze the writer while the helper on another machine takes over
+  full      fill the disk under the writer (VECSTORE_ROOTS on a small file system)
+  serve     helper for pause; listens on port 7400
+
+VECSTORE_ROOTS   the test directory as seen by two clients, comma separated
+VECSTORE_HELPER  address of the machine running "serve"
 """
-import os, random, shutil, signal, subprocess, sys, threading, time
+import json, os, random, shutil, signal, socket, subprocess, sys, threading, time
 
 BIN, MODE, SECONDS, WORKERS = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 THREADS = 4
+ROOTS = os.environ.get("VECSTORE_ROOTS", "/mnt/node1,/mnt/node2").split(",")
+ROOTS = (ROOTS * 2)[:2]
 POINTS = ["claimed", "owner-written", "manifest-before-link", "manifest-after-link",
           "log-half-written", "log-before-sync", "log-after-sync", "segment-half-written",
           "files-before-commit", "committed-before-cleanup"]
-failures, rounds, acked_total, lock = [], 0, 0, threading.Lock()
+failures, rounds, acked_total, lock, writers = [], 0, 0, threading.Lock(), []
 
 
 class Writer:
@@ -18,6 +30,7 @@ class Writer:
         env = dict(os.environ, **({"VECSTORE_CRASH_AT": crash} if crash else {}))
         self.p = subprocess.Popen([BIN, "write", path, str(THREADS)], env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        writers.append(self.p)
         self.ready, self.sent, self.acked, self.errors = threading.Event(), {}, {}, []
         self.t = threading.Thread(target=self.read, daemon=True)
         self.t.start()
@@ -70,7 +83,7 @@ def crash_worker(i, end):
         crash = None
         if MODE == "points":
             crash = f"{POINTS[(n + i) % len(POINTS)]}:{random.choice((1, 1, 2, 3, 5))}"
-        w = Writer(f"/mnt/node{node}/{rel}", crash)
+        w = Writer(f"{ROOTS[node - 1]}/{rel}", crash)
         if MODE == "kill":
             time.sleep(random.uniform(0.02, 1.2))
             w.p.send_signal(signal.SIGKILL)
@@ -80,7 +93,7 @@ def crash_worker(i, end):
             except subprocess.TimeoutExpired:
                 w.p.kill()
         w.finish()
-        done(rel, state, w, recover(f"/mnt/node{3 - node}/{rel}"), crash)
+        done(rel, state, w, recover(f"{ROOTS[-node]}/{rel}"), crash)
 
 
 def done(rel, state, w, after, note=None):
@@ -120,22 +133,97 @@ def takeover(end):
                 raise AssertionError(f"takeover-{i}: data changed after the takeover")
 
 
+def pause_worker(i, end):
+    rel, state = f"pause-{i}", {}
+    while time.time() < end and not failures:
+        w = Writer(f"{ROOTS[0]}/{rel}")
+        assert w.ready.wait(60), w.p.stderr.read()
+        time.sleep(random.uniform(0.1, 1.5))
+        w.p.send_signal(signal.SIGSTOP)
+        with socket.create_connection((os.environ["VECSTORE_HELPER"], 7400), 90) as s:
+            s.sendall((rel + "\n").encode())
+            reply = json.loads(s.makefile().readline())
+        if "error" in reply:
+            raise AssertionError(reply["error"])
+        after = {int(k): v for k, v in reply.items()}
+        w.p.send_signal(signal.SIGCONT)
+        w.finish()
+        if not w.errors or "took over" not in w.errors[0]:
+            raise AssertionError(f"{rel}: old writer was not stopped: {w.errors}")
+        done(rel, state, w, after)
+        if recover(f"{ROOTS[0]}/{rel}") != after:
+            raise AssertionError(f"{rel}: data changed after the takeover")
+
+
+def serve():
+    def handle(c):
+        rel = c.makefile().readline().strip()
+        try:
+            reply = recover(f"{ROOTS[0]}/{rel}")
+        except Exception as e:
+            reply = {"error": str(e)}
+        c.sendall((json.dumps(reply) + "\n").encode())
+        c.close()
+
+    srv = socket.create_server(("", 7400), backlog=16)
+    while True:
+        threading.Thread(target=handle, args=(srv.accept()[0],), daemon=True).start()
+
+
+def full_worker(_, end):
+    """One worker per file system. Writes must fail cleanly on a full disk and
+    everything acknowledged must be there once space is available again."""
+    state, filler = {}, f"{ROOTS[0]}/filler"
+    while time.time() < end and not failures:
+        w = Writer(f"{ROOTS[0]}/full-0")
+        assert w.ready.wait(60), w.p.stderr.read()
+        fs = os.statvfs(ROOTS[0])
+        try:
+            with open(filler, "wb") as f:
+                f.write(bytes(max(0, fs.f_bavail * fs.f_frsize - random.randrange(300_000))))
+        except OSError:
+            pass  # the writer took the rest first
+        # Cleanup inside the writer frees space, so keep taking it away.
+        while w.p.poll() is None:
+            try:
+                with open(filler, "ab") as f:
+                    f.write(bytes(4096))
+            except OSError:
+                time.sleep(0.01)
+        w.finish()
+        if w.p.returncode or not w.errors:
+            raise AssertionError(f"writer died instead of reporting: {w.p.returncode} {w.p.stderr.read()}")
+        os.remove(filler)
+        done("full-0", state, w, recover(f"{ROOTS[0]}/full-0"))
+
+
 def guarded(f, *a):
     try:
         f(*a)
     except Exception as e:
-        failures.append(f"{type(e).__name__}: {e}")
+        failures.append(f"{type(e).__name__}: {e} (line {e.__traceback__.tb_next.tb_lineno})")
 
 
+if MODE == "serve":
+    serve()
+marker = f"marker-{os.getpid()}"
+open(f"{ROOTS[0]}/{marker}", "w").close()
+if not os.path.exists(f"{ROOTS[1]}/{marker}"):
+    sys.exit("both roots must show the same directory; is it mounted?")
+os.remove(f"{ROOTS[0]}/{marker}")
 for i in range(WORKERS):
-    shutil.rmtree(f"/srv/vecstore-test/{MODE}-{i}", ignore_errors=True)
+    shutil.rmtree(f"{ROOTS[-1]}/{MODE}-{i}", ignore_errors=True)
 end = time.time() + SECONDS
 if MODE == "takeover":
     guarded(takeover, end)
 else:
-    ts = [threading.Thread(target=guarded, args=(crash_worker, i, end)) for i in range(WORKERS)]
+    worker = {"pause": pause_worker, "full": full_worker}.get(MODE, crash_worker)
+    ts = [threading.Thread(target=guarded, args=(worker, i, end)) for i in range(WORKERS)]
     [t.start() for t in ts]
     [t.join() for t in ts]
+for p in writers:
+    if p.poll() is None:
+        p.kill()
 print(f"{MODE}: {rounds} rounds, {acked_total} acknowledged batches, {len(failures)} failures")
 for f in failures[:5]:
     print("  " + f)

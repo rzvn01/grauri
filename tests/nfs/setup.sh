@@ -4,7 +4,7 @@
 set -e
 EXPORT=/srv/vecstore-test
 mkdir -p /etc/exports.d $EXPORT /mnt/node1 /mnt/node2
-modprobe nfsd
+modprobe -a nfs nfsd
 mountpoint -q /proc/fs/nfsd || mount -t nfsd nfsd /proc/fs/nfsd
 if ! mountpoint -q /mnt/node1; then
     systemctl stop nfs-server
