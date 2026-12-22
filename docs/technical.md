@@ -7,7 +7,7 @@ All settings are in [settings.md](settings.md), differences to Qdrant in [compat
 NFS differs from a local disk in three ways: writes can be lost between the client's memory and the server, two machines can open the same files, and writing through memory maps fails without an error. Grauri is built around these.
 
 1. A write goes to an append-only log and is synced. Writes that arrive together are synced together.
-2. After the sync, Grauri reads the file `OWNER` again. If another instance has taken over, the write is refused and the process stops. Only then is the write acknowledged.
+2. After the sync, Grauri reads the file `OWNER` again, directly from the server: a copy in the memory of the NFS client can be outdated. If another instance has taken over, the write is refused and the process stops. Only then is the write acknowledged.
 3. When the log reaches 64 MiB, its changes are written as an immutable, sorted segment. Segments of similar size are merged.
 4. A manifest lists the current segments and the log. Each version is created with a hard link, which fails on the server if that version exists, so two instances can never both publish.
 
@@ -46,7 +46,7 @@ All instances depend on the one volume. High availability does not replace backu
 - Exit code 3 means that the data could not be opened, 2 that a setting is wrong.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment; until the index is built again after a start, they compare more vectors and take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), and per collection `grauri_points` and `grauri_indexed_vectors`.
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
 
 ## Memory
 
@@ -82,6 +82,27 @@ Create a payload index for the fields you filter on. Without one, a filter that 
 
 ## Backups
 
+With `GRAURI_BACKUP_URL` set, the leader backs up everything to S3 on a schedule: all collections, their settings and the aliases, as they were at one moment. Writes and searches continue meanwhile.
+
+Segments never change, so only those that the bucket does not have are uploaded. Each upload is read back and compared. Every backup also checks one older file and stores it again if it is damaged. Large files are uploaded in parts; set a rule in the bucket that removes unfinished uploads after a few days.
+
+| Request | Effect |
+| --- | --- |
+| `POST /backups` | Makes a backup now |
+| `GET /backups` | Lists the backups with their collections and number of points |
+| `POST /backups/restore` with `{"backup": "latest"}` | Restores everything, for example into a new, empty installation |
+| the same with `"collection": "docs"` | Restores one collection |
+| `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
+| `"replace": true` | Replaces collections that exist. Without it, the request is refused |
+
+Instead of `latest`, use a name from the list. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. A restore needs free space in the cache directory for the whole backup.
+
+To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
+
+Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example with the alert `time() - max(grauri_backup_last_success_timestamp_seconds) > 2 * 86400`.
+
+### Snapshots of single collections
+
 Create a snapshot of a collection with `POST /collections/{name}/snapshots`. The file is in the data directory under `snapshots/{name}` and can be downloaded with `GET /collections/{name}/snapshots/{file}`. Copy it to another system.
 
 Restore it with `PUT /collections/{name}/snapshots/recover` and `{"location": "file:///data/snapshots/{name}/{file}"}`, or upload a file to `POST /collections/{name}/snapshots/upload` as the form field `snapshot`. The collection is replaced only when the whole file has been checked and stored.
@@ -104,6 +125,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` saves memory in Grauri |
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
+| `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
 | `tests/compat/million.py` | Speed and accuracy with many points |

@@ -1,6 +1,6 @@
 # Settings
 
-Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files and the request size are checked at start; a wrong value stops the process with a message.
+Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files, backup settings and the request size are checked at start; a wrong value stops the process with a message.
 
 | Variable | Helm value | Default | Meaning |
 | --- | --- | --- | --- |
@@ -12,6 +12,13 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
 | `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
 | `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections. It is emptied and filled again at every start, so a local disk is a good place |
+| `GRAURI_BACKUP_URL` | `backup.url` | empty | Turns on backups: `https://server/bucket/folder`. The folder is required and must belong to this installation alone |
+| `GRAURI_BACKUP_ACCESS_KEY` | Secret | empty | S3 access key. It needs to read, write, list and delete objects in the folder |
+| `GRAURI_BACKUP_SECRET_KEY` | Secret | empty | S3 secret key |
+| `GRAURI_BACKUP_REGION` | `backup.region` | `us-east-1` | Region for the signature |
+| `GRAURI_BACKUP_HOURS` | `backup.hours` | `24` | Hours between two backups, 1 to 744 |
+| `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | Older backups are removed, except the newest three |
+| `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |
 | `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Uploaded snapshots are not limited |
 | `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
 | `GRAURI_GRPC_ADDRESS` | fixed | `0.0.0.0:6334` | Address of the gRPC interface |

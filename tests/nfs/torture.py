@@ -127,6 +127,10 @@ def takeover(end):
             w.finish()
             if not w.errors:
                 raise AssertionError(f"takeover-{i}: old writer was not stopped")
+            # Acknowledged after the takeover: the old writer trusted an outdated copy of OWNER.
+            late = [(t, w.acked[t], afters[i][t]) for t in w.acked if w.acked[t] > afters[i][t]]
+            if late:
+                raise AssertionError(f"takeover-{i}: acknowledged after the takeover (thread, number, found): {late}")
             done(f"takeover-{i}", states[i], w, afters[i], w.errors[0])
             again = recover(f"/mnt/node1/takeover-{i}")
             if again != afters[i]:

@@ -33,6 +33,20 @@
       "additionalProperties": false,
       "properties": {"nodeDiskSize": {"type": "string", "pattern": "^([0-9.]+(Mi|Gi|Ti))?$"}}
     },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type": "string", "pattern": "^(https?://[^/]+/[^/]+/.+)?$"},
+        "region": {"type": "string", "minLength": 1},
+        "hours": {"type": "integer", "minimum": 1, "maximum": 744},
+        "keepDays": {"type": "integer", "minimum": 1, "maximum": 3650},
+        "existingSecret": {"type": "string"},
+        "accessKeyName": {"type": "string", "minLength": 1},
+        "secretKeyName": {"type": "string", "minLength": 1},
+        "caConfigMap": {"type": "string"}
+      }
+    },
     "tlsSecret": {"type": "string"},
     "maxBodyMb": {"type": "integer", "minimum": 1, "maximum": 4096},
     "service": {

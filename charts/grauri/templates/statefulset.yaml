@@ -85,6 +85,32 @@ spec:
                   key: read-only-api-key
                   optional: true
             {{- end }}
+            {{- with .Values.backup }}
+            {{- if .url }}
+            - name: GRAURI_BACKUP_URL
+              value: {{ .url | quote }}
+            - name: GRAURI_BACKUP_REGION
+              value: {{ .region | quote }}
+            - name: GRAURI_BACKUP_HOURS
+              value: {{ .hours | quote }}
+            - name: GRAURI_BACKUP_KEEP_DAYS
+              value: {{ .keepDays | quote }}
+            - name: GRAURI_BACKUP_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "backup.url needs backup.existingSecret" .existingSecret }}
+                  key: {{ .accessKeyName }}
+            - name: GRAURI_BACKUP_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .secretKeyName }}
+            {{- if .caConfigMap }}
+            - name: GRAURI_BACKUP_CA
+              value: /backup-ca/ca.pem
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.cache.nodeDiskSize }}
             - name: GRAURI_CACHE
               value: /cache
@@ -135,6 +161,11 @@ spec:
             - name: cache
               mountPath: /cache
             {{- end }}
+            {{- if .Values.backup.caConfigMap }}
+            - name: backup-ca
+              mountPath: /backup-ca
+              readOnly: true
+            {{- end }}
             {{- if .Values.tlsSecret }}
             - name: tls
               mountPath: /tls
@@ -148,6 +179,11 @@ spec:
         - name: cache
           emptyDir:
             sizeLimit: {{ . }}
+        {{- end }}
+        {{- with .Values.backup.caConfigMap }}
+        - name: backup-ca
+          configMap:
+            name: {{ . }}
         {{- end }}
         {{- with .Values.tlsSecret }}
         - name: tls

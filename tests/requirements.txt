@@ -1,3 +1,4 @@
+boto3
 haystack-ai
 langchain-qdrant
 llama-index-vector-stores-qdrant

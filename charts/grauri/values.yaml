@@ -27,6 +27,21 @@ storage:
 # Empty keeps them on the data volume; a size puts them on the disk of the node.
 cache:
   nodeDiskSize: ""
+# Backups to S3 (AWS, NetApp, SeaweedFS and others). Only data that is not in the bucket yet is uploaded.
+backup:
+  # https://server/bucket/folder. The folder must belong to this installation alone. Empty: no backups.
+  url: ""
+  region: us-east-1
+  # Hours between two backups, 1 to 744.
+  hours: 24
+  # Older backups are removed, except the newest three.
+  keepDays: 14
+  # Secret with the access key, and the names of its two entries.
+  existingSecret: ""
+  accessKeyName: access-key
+  secretKeyName: secret-key
+  # ConfigMap with ca.pem, for a server with a certificate of a private authority.
+  caConfigMap: ""
 # Secret with tls.crt and tls.key, for example from cert-manager. A renewed certificate is loaded without a restart.
 tlsSecret: ""
 # Largest request in MiB.

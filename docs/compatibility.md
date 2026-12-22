@@ -27,7 +27,7 @@ These requests get an error that names the feature:
 - Distance matrix
 - Adding or removing named vectors of an existing collection
 - The tokenizer `code`, and `ascii_folding`
-- Snapshots of the whole storage
+- Snapshots of the whole storage; use backups instead
 
 ## Differences
 

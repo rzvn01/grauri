@@ -1,6 +1,6 @@
 [package]
 name = "grauri"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vector database designed for network file systems"
@@ -11,6 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 http-body-util = "0.1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 prost = "0.14"

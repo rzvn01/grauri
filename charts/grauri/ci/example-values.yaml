@@ -13,3 +13,7 @@ ingress:
   tlsSecret: grauri-public
 podAnnotations:
   prometheus.io/scrape: "true"
+backup:
+  url: https://s3.example.com/backups/grauri
+  existingSecret: s3
+  caConfigMap: ca

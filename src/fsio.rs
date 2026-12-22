@@ -1,7 +1,8 @@
 //! File system primitives. Every durable step goes through here so that crash
 //! points can be injected in one place.
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Aborts the process when `GRAURI_CRASH_AT=<name>` or `<name>:<nth hit>` matches.
@@ -28,21 +29,47 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Opening the file again (instead of reusing a handle) makes an NFS client
-/// revalidate its cache with the server.
+/// Asks the server for the contents, never a local copy.
+///
+/// Opening a file again is not enough on NFS: with a delegation, the client
+/// answers from memory, and after a network cut it does so for a moment even
+/// though the server has revoked the delegation. Direct reads are always sent.
 pub fn read_fresh(path: &Path) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    File::open(path)?.read_to_end(&mut buf)?;
-    Ok(buf)
+    read_from(path, 0)
 }
 
 /// The same, starting at `offset`.
 pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    io::Seek::seek(&mut f, io::SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
+    let direct = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path);
+    let file = match direct {
+        Ok(f) => f,
+        // Some local file systems, such as older tmpfs, have no direct reads.
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => File::open(path)?,
+        Err(e) => return Err(e),
+    };
+    // Local file systems need aligned addresses, offsets and lengths.
+    const BLOCK: usize = 4096;
+    let mut space = vec![0u8; (256 << 10) + BLOCK];
+    let shift = space.as_ptr().align_offset(BLOCK);
+    let buf = &mut space[shift..][..256 << 10];
+    let mut at = offset - offset % BLOCK as u64;
+    let mut skip = (offset - at) as usize;
+    let mut out = Vec::new();
+    loop {
+        let n = match file.read_at(buf, at) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // An odd offset is only reached at the end of the file.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) && !at.is_multiple_of(BLOCK as u64) => 0,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[skip.min(n)..n]);
+        skip = skip.saturating_sub(n);
+        at += n as u64;
+    }
 }
 
 pub fn create_new(path: &Path) -> io::Result<File> {
