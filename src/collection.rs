@@ -1,0 +1,506 @@
+//! In-memory view of one collection. All durable state lives in the engine.
+use crate::distance::Distance;
+use crate::filter::{Ctx, Filter, Payload};
+use crate::hnsw::{Hit, Hnsw};
+use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+
+const CHUNK: usize = 1024;
+/// Vectors waiting for the index are compared one by one, so a few are fine.
+const INDEX_FROM: usize = 2000;
+pub const FULL_SCAN_KB: u64 = 64 << 10;
+const SEARCH_EF: usize = 200;
+
+#[derive(Clone)]
+pub struct Params {
+    pub size: usize,
+    pub distance: Distance,
+    pub m: usize,
+    pub ef_construct: usize,
+    /// Vector data up to this many bytes is compared completely.
+    pub full_scan: usize,
+}
+
+struct Dense {
+    params: Params,
+    chunks: Vec<Vec<f32>>,
+    present: Vec<bool>,
+    graph: Hnsw,
+    indexed: usize,
+}
+
+impl Dense {
+    fn new(params: Params) -> Dense {
+        let graph = Hnsw::new(params.m, params.ef_construct);
+        Dense { params, chunks: Vec::new(), present: Vec::new(), graph, indexed: 0 }
+    }
+
+    fn push(&mut self, v: Option<&[f32]>) {
+        if self.present.len().is_multiple_of(CHUNK) {
+            self.chunks.push(Vec::with_capacity(CHUNK * self.params.size));
+        }
+        let last = self.chunks.last_mut().unwrap();
+        match v {
+            Some(v) => last.extend_from_slice(v),
+            None => last.resize(last.len() + self.params.size, 0.0),
+        }
+        self.present.push(v.is_some());
+    }
+
+    fn at(&self, slot: u32) -> &[f32] {
+        let (c, i) = (slot as usize / CHUNK, slot as usize % CHUNK);
+        &self.chunks[c][i * self.params.size..][..self.params.size]
+    }
+}
+
+#[derive(Default)]
+struct Sparse {
+    idf: bool,
+    lists: HashMap<u32, Vec<(u32, f32)>>,
+    /// Live points per term; the lists may still name deleted ones.
+    counts: HashMap<u32, usize>,
+    vectors: Vec<Option<(Vec<u32>, Vec<f32>)>>,
+    live: usize,
+}
+
+struct Slot {
+    id: PointId,
+    payload: Payload,
+}
+
+pub struct Inner {
+    ids: BTreeMap<PointId, u32>,
+    slots: Vec<Option<Slot>>,
+    dense: BTreeMap<String, Dense>,
+    sparse: BTreeMap<String, Sparse>,
+    pub schema: HashMap<String, String>,
+}
+
+pub enum Change {
+    Put(Point),
+    Delete(PointId),
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct SearchParams {
+    pub exact: bool,
+    pub ef: Option<usize>,
+}
+
+/// Points a search may return.
+pub struct Allowed(Option<(Vec<bool>, usize)>);
+
+impl Inner {
+    pub fn new(dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> Inner {
+        Inner {
+            ids: BTreeMap::new(),
+            slots: Vec::new(),
+            dense: dense.iter().map(|(n, p)| (n.clone(), Dense::new(p.clone()))).collect(),
+            sparse: sparse
+                .iter()
+                .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
+                .collect(),
+            schema: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn indexed(&self) -> usize {
+        self.dense.values().map(|d| d.indexed).sum()
+    }
+
+    /// Checks names and sizes, and normalises vectors where the metric needs it.
+    pub fn prepare(&self, vectors: &mut [(String, Vector)]) -> ApiResult<()> {
+        for (name, v) in vectors {
+            match v {
+                Vector::Dense(v) => self.prepare_dense(name, v)?,
+                Vector::Sparse(..) if self.sparse.contains_key(name) => {}
+                Vector::Sparse(..) => return Err(unknown(name)),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_size(&self, name: &str, v: &[f32]) -> ApiResult<()> {
+        let size = self.dense.get(name).ok_or_else(|| unknown(name))?.params.size;
+        if v.len() != size {
+            let msg = format!("Wrong input: Vector dimension error: expected dim: {size}, got {}", v.len());
+            return Err(ApiError::BadRequest(msg));
+        }
+        Ok(())
+    }
+
+    fn prepare_dense(&self, name: &str, v: &mut [f32]) -> ApiResult<()> {
+        self.check_size(name, v)?;
+        self.dense[name].params.distance.prepare(v);
+        Ok(())
+    }
+
+    pub fn distance(&self, name: &str) -> Option<Distance> {
+        self.dense.get(name).map(|d| d.params.distance)
+    }
+
+    pub fn has_vector_name(&self, name: &str) -> bool {
+        self.dense.contains_key(name) || self.sparse.contains_key(name)
+    }
+
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::Delete(id) => {
+                if let Some(slot) = self.ids.remove(&id) {
+                    self.kill(slot);
+                }
+            }
+            Change::Put(p) => {
+                if let Some(&slot) = self.ids.get(&p.id) {
+                    if self.vectors(slot) == p.vectors {
+                        self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
+                        return;
+                    }
+                    self.kill(slot);
+                }
+                self.append(p);
+            }
+        }
+    }
+
+    fn kill(&mut self, slot: u32) {
+        self.slots[slot as usize] = None;
+        for s in self.sparse.values_mut() {
+            if let Some((terms, _)) = s.vectors[slot as usize].take() {
+                s.live -= 1;
+                for t in terms {
+                    *s.counts.get_mut(&t).unwrap() -= 1;
+                }
+            }
+        }
+    }
+
+    fn append(&mut self, p: Point) {
+        let slot = self.slots.len() as u32;
+        let find = |name: &str| p.vectors.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        for (name, d) in &mut self.dense {
+            d.push(match find(name) {
+                Some(Vector::Dense(v)) => Some(v),
+                _ => None,
+            });
+        }
+        for (name, s) in &mut self.sparse {
+            let v = match find(name) {
+                Some(Vector::Sparse(i, v)) => Some((i.clone(), v.clone())),
+                _ => None,
+            };
+            if let Some((terms, values)) = &v {
+                s.live += 1;
+                for (t, x) in terms.iter().zip(values) {
+                    s.lists.entry(*t).or_default().push((slot, *x));
+                    *s.counts.entry(*t).or_default() += 1;
+                }
+            }
+            s.vectors.push(v);
+        }
+        self.ids.insert(p.id, slot);
+        self.slots.push(Some(Slot { id: p.id, payload: p.payload }));
+    }
+
+    /// Drops the room taken by deleted points once they are the majority.
+    pub fn compact(&mut self) {
+        let dead = self.slots.len() - self.ids.len();
+        if dead < 5000 || dead < self.ids.len() {
+            return;
+        }
+        let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).collect();
+        let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
+        let mut fresh = Inner::new(&dense, &sparse);
+        fresh.schema = std::mem::take(&mut self.schema);
+        for &slot in self.ids.values() {
+            fresh.append(self.point(slot));
+        }
+        *self = fresh;
+    }
+
+    pub fn slot(&self, id: PointId) -> Option<u32> {
+        self.ids.get(&id).copied()
+    }
+
+    pub fn id(&self, slot: u32) -> PointId {
+        self.slots[slot as usize].as_ref().expect("slot is live").id
+    }
+
+    pub fn payload(&self, slot: u32) -> &Payload {
+        &self.slots[slot as usize].as_ref().expect("slot is live").payload
+    }
+
+    pub fn vector(&self, slot: u32, name: &str) -> Option<Vector> {
+        if let Some(d) = self.dense.get(name) {
+            return d.present[slot as usize].then(|| Vector::Dense(d.at(slot).to_vec()));
+        }
+        let (i, v) = self.sparse.get(name)?.vectors[slot as usize].clone()?;
+        Some(Vector::Sparse(i, v))
+    }
+
+    pub fn vectors(&self, slot: u32) -> Vec<(String, Vector)> {
+        let names = self.dense.keys().chain(self.sparse.keys());
+        names.filter_map(|n| Some((n.clone(), self.vector(slot, n)?))).collect()
+    }
+
+    pub fn point(&self, slot: u32) -> Point {
+        Point { id: self.id(slot), payload: self.payload(slot).clone(), vectors: self.vectors(slot) }
+    }
+
+    pub fn matches(&self, slot: u32, f: Option<&[&Filter]>) -> bool {
+        let Some(s) = &self.slots[slot as usize] else { return false };
+        let has = |name: &str| match self.dense.get(name) {
+            Some(d) => d.present[slot as usize],
+            None => self.sparse.get(name).is_some_and(|x| x.vectors[slot as usize].is_some()),
+        };
+        let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.schema };
+        f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
+    }
+
+    /// Matching points in id order.
+    pub fn scan<'a>(
+        &'a self,
+        from: Option<PointId>,
+        f: Option<&'a [&'a Filter]>,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+        self.ids
+            .range((start, std::ops::Bound::Unbounded))
+            .map(|(_, s)| *s)
+            .filter(move |s| self.matches(*s, f))
+    }
+
+    pub fn allowed(
+        &self,
+        f: Option<&[&Filter]>,
+        without: &HashSet<u32>,
+        among: Option<&HashSet<u32>>,
+    ) -> Allowed {
+        if f.is_none() && without.is_empty() && among.is_none() {
+            return Allowed(None);
+        }
+        let mut mask = vec![false; self.slots.len()];
+        let mut count = 0;
+        let mut test = |s: u32| {
+            if !without.contains(&s) && self.matches(s, f) {
+                mask[s as usize] = true;
+                count += 1;
+            }
+        };
+        match among {
+            Some(set) => set.iter().for_each(|s| test(*s)),
+            None => (0..self.slots.len() as u32).for_each(test),
+        }
+        Allowed(Some((mask, count)))
+    }
+
+    /// Closest `k` points. The hits carry similarities, see `Distance::score`.
+    pub fn search(
+        &self,
+        name: &str,
+        q: &Vector,
+        k: usize,
+        allowed: &Allowed,
+        p: SearchParams,
+    ) -> ApiResult<Vec<(u32, f32)>> {
+        let ok = |s: u32| match &allowed.0 {
+            Some((mask, _)) => mask[s as usize],
+            None => self.slots[s as usize].is_some(),
+        };
+        let mut top = Top::new(k);
+        match q {
+            Vector::Sparse(terms, weights) => {
+                let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
+                let mut scores: HashMap<u32, f32> = HashMap::new();
+                for (t, w) in terms.iter().zip(weights) {
+                    let Some(list) = s.lists.get(t) else { continue };
+                    let w = if s.idf {
+                        let (n, df) = (s.live as f32, s.counts[t] as f32);
+                        w * ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+                    } else {
+                        *w
+                    };
+                    for (slot, x) in list {
+                        if ok(*slot) {
+                            *scores.entry(*slot).or_default() += w * x;
+                        }
+                    }
+                }
+                scores.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
+                Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+            }
+            Vector::Dense(q) => {
+                let mut q = q.clone();
+                self.prepare_dense(name, &mut q)?;
+                let d = &self.dense[name];
+                let metric = d.params.distance;
+                let near = |s: u32| metric.sim(&q, d.at(s));
+                let ok = |s: u32| d.present[s as usize] && ok(s);
+                let total = self.slots.len();
+                // With few candidates comparing them all is both faster and exact.
+                let few = allowed.0.as_ref().is_some_and(|(_, n)| *n < 2000 || *n < total / 10);
+                let small = total * d.params.size * 4 <= d.params.full_scan;
+                let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
+                if start > 0 {
+                    let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
+                    d.graph.search(ef, &near, &ok).into_iter().for_each(|h| top.add(h));
+                }
+                for s in (start as u32..total as u32).filter(|s| ok(*s)) {
+                    top.add(Hit(near(s), s));
+                }
+                Ok(top.finish().into_iter().map(|h| (h.1, metric.score(h.0))).collect())
+            }
+        }
+    }
+
+    /// Reserves graph nodes for vectors that are not indexed yet.
+    pub fn index_reserve(&mut self) -> bool {
+        let total = self.slots.len();
+        let mut any = false;
+        for d in self.dense.values_mut() {
+            if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= INDEX_FROM / 4) {
+                d.graph.grow(total);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Inserts the next vectors with several threads. Runs beside searches.
+    pub fn index_step(&self, threads: usize) -> Vec<(String, usize)> {
+        let mut done = Vec::new();
+        for (name, d) in &self.dense {
+            let end = (d.indexed + 64 * threads).min(d.graph.len());
+            if end <= d.indexed {
+                continue;
+            }
+            let next = std::sync::atomic::AtomicUsize::new(d.indexed);
+            let metric = d.params.distance;
+            let sim = |a: u32, b: u32| metric.sim(d.at(a), d.at(b));
+            let work = || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= end {
+                    break;
+                }
+                if d.present[i] && self.slots[i].is_some() {
+                    d.graph.insert(i as u32, &sim);
+                }
+            };
+            // The first nodes would not see each other when added in parallel.
+            if threads == 1 || d.indexed < 64 * threads {
+                work();
+            } else {
+                std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(work))));
+            }
+            done.push((name.clone(), end));
+        }
+        done
+    }
+
+    pub fn index_commit(&mut self, done: Vec<(String, usize)>) {
+        for (name, end) in done {
+            self.dense.get_mut(&name).unwrap().indexed = end;
+        }
+    }
+
+    pub fn sparse_or_dense(&self, name: &str) -> ApiResult<bool> {
+        if self.sparse.contains_key(name) {
+            return Ok(true);
+        }
+        self.dense.get(name).map(|_| false).ok_or_else(|| unknown(name))
+    }
+}
+
+struct Top {
+    k: usize,
+    heap: BinaryHeap<std::cmp::Reverse<Hit>>,
+}
+
+impl Top {
+    fn new(k: usize) -> Top {
+        Top { k, heap: BinaryHeap::new() }
+    }
+
+    fn add(&mut self, h: Hit) {
+        if self.heap.len() < self.k {
+            self.heap.push(std::cmp::Reverse(h));
+        } else if self.heap.peek().is_some_and(|w| h > w.0) {
+            self.heap.pop();
+            self.heap.push(std::cmp::Reverse(h));
+        }
+    }
+
+    fn finish(self) -> Vec<Hit> {
+        self.heap.into_sorted_vec().into_iter().map(|r| r.0).collect()
+    }
+}
+
+fn unknown(name: &str) -> ApiError {
+    ApiError::BadRequest(format!("Wrong input: Not existing vector name error: {name}"))
+}
+
+/// Combined query for the `average_vector` recommendation strategy.
+pub fn average(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
+    let mean = |list: &[Vec<f32>]| -> Vec<f32> {
+        (0..list[0].len()).map(|i| list.iter().map(|v| v[i]).sum::<f32>() / list.len() as f32).collect()
+    };
+    let p = mean(positive);
+    if negative.is_empty() {
+        return p;
+    }
+    p.iter().zip(mean(negative)).map(|(p, n)| p + p - n).collect()
+}
+
+pub fn parse_params(v: &Value, hnsw: &Value) -> ApiResult<Params> {
+    let bad = |m: String| ApiError::BadRequest(m);
+    let size = v["size"].as_u64().filter(|s| (1..=65536).contains(s));
+    let name = v["distance"].as_str().unwrap_or_default();
+    if v.get("multivector_config").is_some_and(|x| !x.is_null()) {
+        return Err(bad("multi-vectors are not supported".into()));
+    }
+    let own =
+        |k: &str, default: u64| v["hnsw_config"][k].as_u64().or(hnsw[k].as_u64()).unwrap_or(default) as usize;
+    Ok(Params {
+        size: size.ok_or_else(|| bad("vector size must be between 1 and 65536".into()))? as usize,
+        distance: Distance::parse(name).ok_or_else(|| bad(format!("unknown distance `{name}`")))?,
+        m: match own("m", 16) {
+            0 => return Err(bad("hnsw m = 0 is not supported".into())),
+            m => m.min(128),
+        },
+        ef_construct: own("ef_construct", 100).clamp(4, 4096),
+        full_scan: own("full_scan_threshold", FULL_SCAN_KB).saturating_mul(1024),
+    })
+}
+
+/// Settings that change resource use but not results are accepted and reported.
+pub fn ignored_settings(config: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |at: &str, v: &Value| {
+        for k in ["quantization_config", "on_disk", "datatype", "on_disk_payload"] {
+            let default = k == "on_disk_payload" || v[k] == json!(false) || v[k] == json!("float32");
+            if !v[k].is_null() && !default {
+                out.push(format!("{at}{k} has no effect: vectors are kept in memory as float32"));
+            }
+        }
+    };
+    check("", config);
+    check("vectors.", &config["vectors"]);
+    if let Some(named) = config["vectors"].as_object() {
+        named.iter().filter(|(_, v)| v.is_object()).for_each(|(n, v)| check(&format!("vectors.{n}."), v));
+    }
+    for k in ["shard_number", "replication_factor", "write_consistency_factor"] {
+        if config[k].as_u64().is_some_and(|n| n > 1) {
+            out.push(format!("{k} has no effect: the server runs as a single node"));
+        }
+    }
+    out
+}

@@ -26,8 +26,7 @@ fn survives_reopen_with_deletes() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..12 {
         let e = open(&dir).unwrap();
-        e.write(vec![put("gone", "x"), put(&format!("k{round}"), "v")])
-            .unwrap();
+        e.write(vec![put("gone", "x"), put(&format!("k{round}"), "v")]).unwrap();
         e.flush().unwrap();
         e.write(vec![Op::Delete("gone".into())]).unwrap();
     }
@@ -62,10 +61,7 @@ fn second_owner_fences_the_first() {
     old.write(vec![put("a", "1")]).unwrap();
     let new = open(&dir).unwrap();
     assert_eq!(new.get(b"a"), Some(b"1".to_vec()));
-    assert!(matches!(
-        old.write(vec![put("b", "lost")]),
-        Err(Error::Fenced)
-    ));
+    assert!(matches!(old.write(vec![put("b", "lost")]), Err(Error::Fenced)));
     assert!(matches!(old.flush(), Err(Error::Fenced)));
     assert_eq!(old.get(b"b"), None);
     new.write(vec![put("c", "2")]).unwrap();
@@ -115,15 +111,9 @@ fn every_damaged_segment_byte_is_reported() {
         let mut bad = good.clone();
         bad[i] ^= 0x10;
         fs::write(&seg, bad).unwrap();
-        assert!(
-            matches!(open(&dir), Err(Error::Corrupt(_))),
-            "byte {i} not detected"
-        );
+        assert!(matches!(open(&dir), Err(Error::Corrupt(_))), "byte {i} not detected");
         fs::write(&seg, &good[..i]).unwrap();
-        assert!(
-            matches!(open(&dir), Err(Error::Corrupt(_))),
-            "cut at {i} not detected"
-        );
+        assert!(matches!(open(&dir), Err(Error::Corrupt(_))), "cut at {i} not detected");
     }
     fs::write(&seg, &good).unwrap();
     assert_eq!(open(&dir).unwrap().len(), 2);

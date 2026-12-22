@@ -1,0 +1,248 @@
+//! HTTP routes, compatible with the REST interface of Qdrant.
+use crate::collection::{ignored_settings, FULL_SCAN_KB};
+use crate::db::{Collection, Db, Selector, Update};
+use crate::query::{self, Shape};
+use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
+use serde_json::{json, Map, Value};
+
+/// REST version this server follows. Clients compare it with their own.
+pub const API_LEVEL: &str = "1.20.0";
+
+fn bad(m: impl Into<String>) -> ApiError {
+    ApiError::BadRequest(m.into())
+}
+
+fn vectors_of(v: &Value) -> ApiResult<Vec<(String, Vector)>> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(o) if !o.contains_key("indices") => {
+            o.iter().map(|(n, v)| Ok((n.clone(), Vector::parse(v)?))).collect()
+        }
+        v => Ok(vec![(String::new(), Vector::parse(v)?)]),
+    }
+}
+
+fn payload_of(v: &Value) -> ApiResult<Map<String, Value>> {
+    match v {
+        Value::Null => Ok(Map::new()),
+        Value::Object(o) => Ok(o.clone()),
+        _ => Err(bad("payload must be an object")),
+    }
+}
+
+fn points_of(body: &Value) -> ApiResult<Vec<Point>> {
+    if let Some(list) = body["points"].as_array() {
+        let one = |p: &Value| {
+            Ok(Point {
+                id: PointId::parse(&p["id"])?,
+                payload: payload_of(&p["payload"])?,
+                vectors: vectors_of(&p["vector"])?,
+            })
+        };
+        return list.iter().map(one).collect();
+    }
+    let b = &body["batch"];
+    let ids = b["ids"].as_array().ok_or_else(|| bad("`points` or `batch` is required"))?;
+    let row = |list: &Value, i: usize| match list.as_array() {
+        Some(a) if a.len() == ids.len() => Ok(a[i].clone()),
+        _ => Err(bad("batch lists must have the same length")),
+    };
+    let one = |(i, id): (usize, &Value)| {
+        let vectors = match &b["vectors"] {
+            Value::Object(named) => named
+                .iter()
+                .map(|(n, l)| Ok((n.clone(), Vector::parse(&row(l, i)?)?)))
+                .collect::<ApiResult<_>>()?,
+            list => vectors_of(&row(list, i)?)?,
+        };
+        let payload =
+            if b["payloads"].is_null() { Map::new() } else { payload_of(&row(&b["payloads"], i)?)? };
+        Ok(Point { id: PointId::parse(id)?, payload, vectors })
+    };
+    ids.iter().enumerate().map(one).collect()
+}
+
+fn names_of(v: &Value) -> ApiResult<Vec<String>> {
+    let list = v.as_array().ok_or_else(|| bad("a list of names is required"))?;
+    list.iter().map(|x| x.as_str().map(String::from).ok_or_else(|| bad("names must be text"))).collect()
+}
+
+fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
+    if v.get("update_filter").is_some_and(|x| !x.is_null()) {
+        return Err(bad("`update_filter` is not supported"));
+    }
+    if !matches!(v["update_mode"].as_str(), None | Some("upsert")) {
+        return Err(bad("only the update mode `upsert` is supported"));
+    }
+    Ok(match kind {
+        "upsert" => Update::Upsert(points_of(v)?),
+        "delete" => Update::Delete(Selector::parse(v)?),
+        "set_payload" | "overwrite_payload" => Update::SetPayload {
+            payload: payload_of(&v["payload"])?,
+            at: v["key"].as_str().map(String::from),
+            replace: kind == "overwrite_payload",
+            to: Selector::parse(v)?,
+        },
+        "delete_payload" => Update::DeletePayload(names_of(&v["keys"])?, Selector::parse(v)?),
+        "clear_payload" => Update::ClearPayload(Selector::parse(v)?),
+        "update_vectors" => {
+            let list = v["points"].as_array().ok_or_else(|| bad("`points` is required"))?;
+            let one = |p: &Value| Ok((PointId::parse(&p["id"])?, vectors_of(&p["vector"])?));
+            Update::SetVectors(list.iter().map(one).collect::<ApiResult<_>>()?)
+        }
+        "delete_vectors" => Update::DeleteVectors(names_of(&v["vector"])?, Selector::parse(v)?),
+        _ => return Err(bad(format!("unknown update operation `{kind}`"))),
+    })
+}
+
+fn info(c: &Collection) -> Value {
+    let inner = c.inner.read();
+    let g = &c.config;
+    let or = |v: &Value, d: Value| if v.is_null() { d } else { v.clone() };
+    let schema: Map<String, Value> = inner
+        .schema
+        .iter()
+        .map(|(k, t)| (k.clone(), json!({"data_type": t, "points": inner.len()})))
+        .collect();
+    let mut params = json!({
+        "vectors": or(&g["vectors"], json!({})), "shard_number": 1, "replication_factor": 1,
+        "write_consistency_factor": 1, "on_disk_payload": false});
+    if !g["sparse_vectors"].is_null() {
+        params["sparse_vectors"] = g["sparse_vectors"].clone();
+    }
+    let warnings: Vec<_> = ignored_settings(g).into_iter().map(|m| json!({"message": m})).collect();
+    json!({
+        "status": "green", "optimizer_status": "ok", "warnings": warnings,
+        "points_count": inner.len(), "indexed_vectors_count": inner.indexed(), "segments_count": 1,
+        "config": {
+            "params": params,
+            "hnsw_config": {"m": or(&g["hnsw_config"]["m"], json!(16)),
+                "ef_construct": or(&g["hnsw_config"]["ef_construct"], json!(100)), "full_scan_threshold": or(&g["hnsw_config"]["full_scan_threshold"], json!(FULL_SCAN_KB))},
+            "optimizer_config": {"deleted_threshold": 0.5, "vacuum_min_vector_number": 5000,
+                "default_segment_number": 1, "flush_interval_sec": 0},
+            "wal_config": {"wal_capacity_mb": 64, "wal_segments_ahead": 0}},
+        "payload_schema": schema})
+}
+
+pub fn handle(
+    db: &Db,
+    method: &str,
+    path: &[&str],
+    args: &[(String, String)],
+    body: Value,
+) -> ApiResult<Value> {
+    let arg = |k: &str| args.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let done = |n: u64| {
+        let status = if arg("wait") == Some("true") { "completed" } else { "acknowledged" };
+        json!({"operation_id": n, "status": status})
+    };
+    let batch = |f: &dyn Fn(&Value) -> ApiResult<Value>| -> ApiResult<Value> {
+        let list = body["searches"].as_array().ok_or_else(|| bad("`searches` is required"))?;
+        Ok(Value::Array(list.iter().map(f).collect::<ApiResult<_>>()?))
+    };
+    Ok(match (method, path) {
+        ("GET", ["collections"]) => {
+            json!({"collections": db.names().iter().map(|n| json!({"name": n})).collect::<Vec<_>>()})
+        }
+        ("GET", ["aliases"]) => aliases(db, None),
+        ("POST", ["collections", "aliases"]) => {
+            db.change_aliases(&body["actions"])?;
+            json!(true)
+        }
+        ("GET", ["collections", c]) => info(&*db.get(c)?),
+        ("PUT", ["collections", c]) => {
+            db.create(c, body)?;
+            json!(true)
+        }
+        ("DELETE", ["collections", c]) => json!(db.delete(c)?),
+        ("GET", ["collections", c, "exists"]) => json!({"exists": db.get(c).is_ok()}),
+        ("GET", ["collections", c, "aliases"]) => aliases(db, Some(c)),
+        ("PUT", ["collections", c, "index"]) => {
+            let field = body["field_name"].as_str().ok_or_else(|| bad("`field_name` is required"))?;
+            let s = &body["field_schema"];
+            done(db.set_schema(c, field, Some(s.as_str().or(s["type"].as_str()).unwrap_or("keyword")))?)
+        }
+        ("DELETE", ["collections", c, "index", field]) => done(db.set_schema(c, field, None)?),
+        ("PUT", ["collections", c, "points"]) => done(db.update(c, update_of("upsert", &body)?)?),
+        ("POST", ["collections", c, "points", "delete"]) => done(db.update(c, update_of("delete", &body)?)?),
+        ("POST", ["collections", c, "points", "payload"]) => {
+            done(db.update(c, update_of("set_payload", &body)?)?)
+        }
+        ("PUT", ["collections", c, "points", "payload"]) => {
+            done(db.update(c, update_of("overwrite_payload", &body)?)?)
+        }
+        ("POST", ["collections", c, "points", "payload", "delete"]) => {
+            done(db.update(c, update_of("delete_payload", &body)?)?)
+        }
+        ("POST", ["collections", c, "points", "payload", "clear"]) => {
+            done(db.update(c, update_of("clear_payload", &body)?)?)
+        }
+        ("PUT", ["collections", c, "points", "vectors"]) => {
+            done(db.update(c, update_of("update_vectors", &body)?)?)
+        }
+        ("POST", ["collections", c, "points", "vectors", "delete"]) => {
+            done(db.update(c, update_of("delete_vectors", &body)?)?)
+        }
+        ("POST", ["collections", c, "points", "batch"]) => {
+            let list = body["operations"].as_array().ok_or_else(|| bad("`operations` is required"))?;
+            let parse = |o: &Value| {
+                let (k, v) =
+                    o.as_object().and_then(|o| o.iter().next()).ok_or_else(|| bad("empty operation"))?;
+                update_of(k, v)
+            };
+            let updates: Vec<Update> = list.iter().map(parse).collect::<ApiResult<_>>()?;
+            Value::Array(updates.into_iter().map(|u| Ok(done(db.update(c, u)?))).collect::<ApiResult<_>>()?)
+        }
+        ("POST", ["collections", c, "points"]) => {
+            let ids = body["ids"].as_array().ok_or_else(|| bad("`ids` is required"))?;
+            let ids: Vec<PointId> = ids.iter().map(PointId::parse).collect::<ApiResult<_>>()?;
+            let (c, shape) = (db.get(c)?, Shape::new(&body, true));
+            let inner = c.inner.read();
+            let found = ids.iter().filter_map(|i| inner.slot(*i));
+            Value::Array(found.map(|s| Value::Object(shape.point(&inner, s))).collect())
+        }
+        ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&db.get(c)?.inner.read(), &body)?,
+        ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner.read(), &body)?,
+        ("POST", ["collections", c, "facet"]) => query::facet(&db.get(c)?.inner.read(), &body)?,
+        ("POST", ["collections", c, "points", "query"]) => {
+            json!({"points": query::query(&db.get(c)?.inner.read(), &body)?})
+        }
+        ("POST", ["collections", c, "points", "query", "batch"]) => {
+            let c = db.get(c)?;
+            batch(&|b| Ok(json!({"points": query::query(&c.inner.read(), b)?})))?
+        }
+        ("POST", ["collections", c, "points", "query", "groups"]) => {
+            query::groups(&db.get(c)?.inner.read(), &body)?
+        }
+        ("POST", ["collections", c, "points", "search"]) => {
+            Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_search(&body)?)?)
+        }
+        ("POST", ["collections", c, "points", "search", "batch"]) => {
+            let c = db.get(c)?;
+            batch(&|b| Ok(Value::Array(query::query(&c.inner.read(), &query::from_search(b)?)?)))?
+        }
+        ("POST", ["collections", c, "points", "search", "groups"]) => {
+            query::groups(&db.get(c)?.inner.read(), &query::from_search(&body)?)?
+        }
+        ("POST", ["collections", c, "points", "recommend"]) => {
+            Value::Array(query::query(&db.get(c)?.inner.read(), &query::from_recommend(&body))?)
+        }
+        ("GET", ["collections", c, "points", id]) => {
+            let v = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
+            let (c, id) = (db.get(c)?, PointId::parse(&v)?);
+            let inner = c.inner.read();
+            let slot = inner.slot(id);
+            let slot = slot.ok_or_else(|| {
+                ApiError::NotFound(format!("Not found: Point with id {v} does not exists!"))
+            })?;
+            Value::Object(Shape::new(&json!({"with_vector": true}), true).point(&inner, slot))
+        }
+        _ => return Err(ApiError::NotFound(format!("{method} /{} is not supported", path.join("/")))),
+    })
+}
+
+fn aliases(db: &Db, only: Option<&str>) -> Value {
+    let all = db.aliases();
+    let list = all.iter().filter(|(_, to)| only.is_none_or(|c| c == *to));
+    json!({"aliases": list.map(|(a, c)| json!({"alias_name": a, "collection_name": c})).collect::<Vec<_>>()})
+}

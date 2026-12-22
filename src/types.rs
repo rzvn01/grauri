@@ -1,0 +1,172 @@
+use crate::engine;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum ApiError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Storage(engine::Error),
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+impl From<engine::Error> for ApiError {
+    fn from(e: engine::Error) -> Self {
+        ApiError::Storage(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PointId {
+    Num(u64),
+    Uuid(Uuid),
+}
+
+impl PointId {
+    pub fn parse(v: &Value) -> ApiResult<PointId> {
+        v.as_u64()
+            .map(PointId::Num)
+            .or_else(|| Uuid::parse_str(v.as_str()?).ok().map(PointId::Uuid))
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "{v} is not a valid point ID: use an unsigned integer or a UUID"
+                ))
+            })
+    }
+
+    pub fn json(self) -> Value {
+        match self {
+            PointId::Num(n) => json!(n),
+            PointId::Uuid(u) => json!(u.to_string()),
+        }
+    }
+
+    pub fn key(self, out: &mut Vec<u8>) {
+        match self {
+            PointId::Num(n) => {
+                out.push(0);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            PointId::Uuid(u) => {
+                out.push(1);
+                out.extend_from_slice(u.as_bytes());
+            }
+        }
+    }
+
+    pub fn from_key(b: &[u8]) -> Option<PointId> {
+        match b.split_first()? {
+            (0, n) => Some(PointId::Num(u64::from_be_bytes(n.try_into().ok()?))),
+            (1, u) => Some(PointId::Uuid(Uuid::from_slice(u).ok()?)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Vector {
+    Dense(Vec<f32>),
+    Sparse(Vec<u32>, Vec<f32>),
+}
+
+impl Vector {
+    pub fn parse(v: &Value) -> ApiResult<Vector> {
+        let bad = |m: &str| ApiError::BadRequest(m.into());
+        let floats = |v: &Value| -> ApiResult<Vec<f32>> {
+            let list = v.as_array().ok_or_else(|| bad("vector must be a list of numbers"))?;
+            if list.first().is_some_and(Value::is_array) {
+                return Err(bad("multi-vectors are not supported"));
+            }
+            let read = |x: &Value| x.as_f64().map(|x| x as f32).filter(|x| x.is_finite());
+            list.iter().map(|x| read(x).ok_or_else(|| bad("vector must contain finite numbers"))).collect()
+        };
+        if v.is_array() {
+            return Ok(Vector::Dense(floats(v)?));
+        }
+        let (Some(i), Some(x)) = (v.get("indices").and_then(Value::as_array), v.get("values")) else {
+            return Err(bad("vector must be a list of numbers or have `indices` and `values`"));
+        };
+        let index = |x: &Value| x.as_u64().and_then(|x| u32::try_from(x).ok());
+        let ids: Vec<u32> = i
+            .iter()
+            .map(|x| index(x).ok_or_else(|| bad("invalid sparse index")))
+            .collect::<ApiResult<_>>()?;
+        let values = floats(x)?;
+        if ids.len() != values.len() {
+            return Err(bad("sparse `indices` and `values` must have the same length"));
+        }
+        let mut pairs: Vec<(u32, f32)> = ids.into_iter().zip(values).collect();
+        pairs.sort_unstable_by_key(|p| p.0);
+        if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(bad("sparse `indices` must be unique"));
+        }
+        let (ids, values) = pairs.into_iter().unzip();
+        Ok(Vector::Sparse(ids, values))
+    }
+
+    pub fn json(&self) -> Value {
+        match self {
+            Vector::Dense(v) => json!(v),
+            Vector::Sparse(i, v) => json!({"indices": i, "values": v}),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Point {
+    pub id: PointId,
+    pub payload: crate::filter::Payload,
+    pub vectors: Vec<(String, Vector)>,
+}
+
+impl Point {
+    /// `payload len u32 | payload json | { kind u8 | name len u16 | name | count u32 | data }`
+    pub fn encode(&self) -> Vec<u8> {
+        let payload = serde_json::to_vec(&self.payload).expect("payload is valid json");
+        let mut out = (payload.len() as u32).to_le_bytes().to_vec();
+        out.extend(payload);
+        for (name, v) in &self.vectors {
+            let (kind, ids, values): (u8, &[u32], &[f32]) = match v {
+                Vector::Dense(v) => (0, &[], v),
+                Vector::Sparse(i, v) => (1, i, v),
+            };
+            out.push(kind);
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            ids.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+            values.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+        }
+        out
+    }
+
+    pub fn decode(id: PointId, mut b: &[u8]) -> Option<Point> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = b.split_at_checked(n)?;
+            *b = rest;
+            Some(head)
+        }
+        fn words(b: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+            b.as_chunks::<4>().0.iter().copied()
+        }
+        let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().ok()?) as usize;
+        let payload = serde_json::from_slice(take(&mut b, n)?).ok()?;
+        let mut vectors = Vec::new();
+        while !b.is_empty() {
+            let kind = take(&mut b, 1)?[0];
+            let n = u16::from_le_bytes(take(&mut b, 2)?.try_into().ok()?) as usize;
+            let name = String::from_utf8(take(&mut b, n)?.to_vec()).ok()?;
+            let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().ok()?) as usize;
+            let ids = if kind == 1 {
+                words(take(&mut b, n * 4)?).map(u32::from_le_bytes).collect()
+            } else {
+                Vec::new()
+            };
+            let values = words(take(&mut b, n * 4)?).map(f32::from_le_bytes).collect();
+            vectors.push((name, if kind == 1 { Vector::Sparse(ids, values) } else { Vector::Dense(values) }));
+        }
+        Some(Point { id, payload, vectors })
+    }
+}

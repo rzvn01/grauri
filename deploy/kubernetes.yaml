@@ -1,0 +1,73 @@
+# One pod only: a second one would take the data over and stop the first.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vecstore
+stringData:
+  api-key: change-me
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vecstore
+spec:
+  selector: {app: vecstore}
+  ports:
+    - {name: http, port: 6333, targetPort: http}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vecstore
+spec:
+  serviceName: vecstore
+  replicas: 1
+  selector:
+    matchLabels: {app: vecstore}
+  template:
+    metadata:
+      labels: {app: vecstore}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: vecstore
+          image: vecstore:0.1.0
+          ports:
+            - {name: http, containerPort: 6333}
+          env:
+            - name: VECSTORE_API_KEY
+              valueFrom:
+                secretKeyRef: {name: vecstore, key: api-key}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          # The port opens once all data is loaded.
+          startupProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+          livenessProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 1Gi}
+            limits: {memory: 2Gi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOncePod]
+        resources:
+          requests: {storage: 10Gi}

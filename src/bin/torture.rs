@@ -6,11 +6,7 @@ use std::sync::Arc;
 use vecstore::{Engine, Op, Options};
 
 fn options() -> Options {
-    Options {
-        flush_bytes: 64 << 10,
-        max_segments: 4,
-        ..Options::default()
-    }
+    Options { flush_bytes: 64 << 10, max_segments: 4, ..Options::default() }
 }
 
 fn say(line: String) {
@@ -66,28 +62,29 @@ fn main() {
     }
     say("READY\n".into());
     let threads: u64 = args[3].parse().unwrap();
+    let starts: Vec<u64> = (0..threads).map(|t| last(&engine, t)).collect();
+    // From here on merges have to read the segments back from disk.
+    engine.take_values();
     let handles: Vec<_> = (0..threads)
         .map(|t| {
             let e = engine.clone();
-            std::thread::spawn(move || {
-                let mut n = last(&e, t);
-                loop {
-                    n += 1;
-                    let mut ops = vec![
-                        Op::Put(format!("a/{t}").into(), body(n)),
-                        Op::Put(format!("h/{t}/{n}").into(), body(n)),
-                        Op::Put(format!("b/{t}").into(), body(n)),
-                    ];
-                    if n > 20 {
-                        ops.push(Op::Delete(format!("h/{t}/{}", n - 20).into()));
-                    }
-                    say(format!("S {t} {n}\n"));
-                    if let Err(e) = e.write(ops) {
-                        say(format!("E {t} {n} {e}\n"));
-                        return;
-                    }
-                    say(format!("A {t} {n}\n"));
+            let mut n = starts[t as usize];
+            std::thread::spawn(move || loop {
+                n += 1;
+                let mut ops = vec![
+                    Op::Put(format!("a/{t}").into(), body(n)),
+                    Op::Put(format!("h/{t}/{n}").into(), body(n)),
+                    Op::Put(format!("b/{t}").into(), body(n)),
+                ];
+                if n > 20 {
+                    ops.push(Op::Delete(format!("h/{t}/{}", n - 20).into()));
                 }
+                say(format!("S {t} {n}\n"));
+                if let Err(e) = e.write(ops) {
+                    say(format!("E {t} {n} {e}\n"));
+                    return;
+                }
+                say(format!("A {t} {n}\n"));
             })
         })
         .collect();

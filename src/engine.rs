@@ -69,11 +69,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options {
-            flush_bytes: 64 << 20,
-            max_segments: 8,
-            group_bytes: 8 << 20,
-        }
+        Options { flush_bytes: 64 << 20, max_segments: 8, group_bytes: 8 << 20 }
     }
 }
 
@@ -94,7 +90,7 @@ struct Checked {
     manifest: String,
 }
 
-type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+pub type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 type Delta = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 enum Msg {
@@ -103,7 +99,7 @@ enum Msg {
 }
 
 pub struct Engine {
-    state: Arc<RwLock<Map>>,
+    state: Arc<RwLock<Option<Map>>>,
     tx: Option<Sender<Msg>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -111,17 +107,12 @@ pub struct Engine {
 impl Engine {
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
         let (writer, map) = Writer::open(dir.as_ref(), options)?;
-        let state = Arc::new(RwLock::new(map));
+        let state = Arc::new(RwLock::new(Some(map)));
         let (tx, rx) = channel();
         let shared = state.clone();
-        let handle = std::thread::Builder::new()
-            .name("log-writer".into())
-            .spawn(move || writer.run(rx, shared))?;
-        Ok(Engine {
-            state,
-            tx: Some(tx),
-            writer: Some(handle),
-        })
+        let handle =
+            std::thread::Builder::new().name("log-writer".into()).spawn(move || writer.run(rx, shared))?;
+        Ok(Engine { state, tx: Some(tx), writer: Some(handle) })
     }
 
     /// Applies all operations atomically. Returns once they are durable.
@@ -135,31 +126,27 @@ impl Engine {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.state.read().unwrap().get(key).cloned()
+        self.state.read().unwrap().as_ref()?.get(key).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.state.read().unwrap().len()
+        self.state.read().unwrap().as_ref().map_or(0, Map::len)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn for_each(&self, mut f: impl FnMut(&[u8], &[u8])) {
-        for (k, v) in self.state.read().unwrap().iter() {
-            f(k, v);
-        }
+    /// Hands the contents to the caller. The engine keeps no copy afterwards, so
+    /// `get` and `len` see nothing from then on.
+    pub fn take_values(&self) -> Map {
+        self.state.write().unwrap().take().unwrap_or_default()
     }
 
     fn send(&self, msg: impl FnOnce(Sender<Result<()>>) -> Msg) -> Result<()> {
         let gone = || Error::Stopped("the writer thread ended".into());
         let (done, wait) = channel();
-        self.tx
-            .as_ref()
-            .ok_or_else(gone)?
-            .send(msg(done))
-            .map_err(|_| gone())?;
+        self.tx.as_ref().ok_or_else(gone)?.send(msg(done)).map_err(|_| gone())?;
         wait.recv().map_err(|_| gone())?
     }
 }
@@ -221,17 +208,17 @@ impl Writer {
             failed: None,
         };
         // Serving starts only if this second commit wins as well.
-        w.rotate(&map, first_log)?;
+        w.rotate(first_log)?;
         w.remove_leftovers();
         Ok((w, map))
     }
 
-    fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Map>>) {
+    fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Option<Map>>>) {
         let mut held = None;
         while let Some(msg) = held.take().or_else(|| rx.recv().ok()) {
             let (first, done) = match msg {
                 Msg::Flush(done) => {
-                    let r = self.guarded(|w| w.flush(&state));
+                    let r = self.guarded(Self::flush);
                     let _ = done.send(r);
                     continue;
                 }
@@ -262,7 +249,9 @@ impl Writer {
                         for op in &ops {
                             remember(&mut self.delta, op);
                         }
-                        apply(&mut map, ops);
+                        if let Some(map) = map.as_mut() {
+                            apply(map, ops);
+                        }
                     }
                     waiting.push(done);
                 }
@@ -272,7 +261,7 @@ impl Writer {
             }
             if ok && self.log_len >= self.options.flush_bytes {
                 // These writes are already durable; a failure stops later ones.
-                let _ = self.guarded(|w| w.flush(&state));
+                let _ = self.guarded(Self::flush);
             }
         }
     }
@@ -323,28 +312,39 @@ impl Writer {
         }
     }
 
-    fn flush(&mut self, state: &RwLock<Map>) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         if self.delta.is_empty() {
             return Ok(());
         }
         let name = self.new_name("log");
         self.log = fsio::create_new(&self.dir.join(&name))?;
         self.log_len = 0;
-        let map = state.read().unwrap();
-        self.rotate(&map, name)
+        self.rotate(name)
     }
 
     /// Writes the pending changes as a segment and publishes it together with
     /// the new, empty log.
-    fn rotate(&mut self, map: &Map, log_name: String) -> Result<()> {
+    fn rotate(&mut self, log_name: String) -> Result<()> {
         self.log.sync_all()?;
         let mut next = self.manifest.clone();
         let mut obsolete: Vec<String> = next.log.replace(log_name).into_iter().collect();
         if !self.delta.is_empty() {
             let name = self.new_name("seg");
-            if next.segments.len() + 1 > self.options.max_segments {
-                write_segment(&self.dir, &name, map.iter().map(|(k, v)| (k, Some(v))))?;
-                obsolete.append(&mut next.segments);
+            let from = self.merge_from(&next.segments)?;
+            if from < next.segments.len() {
+                let mut merged = Delta::new();
+                for old in &next.segments[from..] {
+                    for op in read_segment(&self.dir, old)? {
+                        remember(&mut merged, &op);
+                    }
+                }
+                merged.extend(self.delta.iter().map(|(k, v)| (k.clone(), v.clone())));
+                // Deletions matter only while an older segment can hold the key.
+                if from == 0 {
+                    merged.retain(|_, v| v.is_some());
+                }
+                write_segment(&self.dir, &name, merged.iter().map(|(k, v)| (k, v.as_ref())))?;
+                obsolete.extend(next.segments.drain(from..));
             } else {
                 let changes = self.delta.iter().map(|(k, v)| (k, v.as_ref()));
                 write_segment(&self.dir, &name, changes)?;
@@ -370,16 +370,34 @@ impl Writer {
         Ok(())
     }
 
+    /// Index of the first segment to merge with the pending changes. Merging only
+    /// newer segments of similar size keeps large old ones from being rewritten.
+    fn merge_from(&self, segments: &[String]) -> Result<usize> {
+        let mut size: usize = self.delta.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len)).sum();
+        let mut from = segments.len();
+        while from > 0 {
+            let older = fs::metadata(self.dir.join(&segments[from - 1]))?.len() as usize;
+            if older > size.saturating_mul(2) {
+                break;
+            }
+            size += older;
+            from -= 1;
+        }
+        let full = segments.len() >= self.options.max_segments;
+        Ok(match segments.len() - from {
+            _ if full => from.min(segments.len() - 1),
+            0..=2 => segments.len(),
+            _ => from,
+        })
+    }
+
     /// Only files from earlier owners are candidates, so a stalled cleanup can
     /// never touch files of a later owner.
     fn remove_leftovers(&self) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
-        for name in entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-        {
+        for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
             let mut parts = name.splitn(3, '-');
             let kind = parts.next().unwrap_or("");
             let number = parts.next().and_then(|n| n.parse::<u64>().ok());
@@ -413,9 +431,7 @@ fn latest_manifest(dir: &Path) -> Result<Option<Manifest>> {
     let mut latest = None;
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
-        let version = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("manifest-")?.parse::<u64>().ok());
+        let version = name.to_str().and_then(|n| n.strip_prefix("manifest-")?.parse::<u64>().ok());
         latest = latest.max(version);
     }
     let Some(version) = latest else {
@@ -438,17 +454,10 @@ fn latest_manifest(dir: &Path) -> Result<Option<Manifest>> {
 fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
     let json = |e: serde_json::Error| Error::Io(e.to_string());
     let manifest = serde_json::to_string(m).map_err(json)?;
-    let checked = Checked {
-        crc: crc32fast::hash(manifest.as_bytes()),
-        manifest,
-    };
+    let checked = Checked { crc: crc32fast::hash(manifest.as_bytes()), manifest };
     let bytes = serde_json::to_vec(&checked).map_err(json)?;
     let tmp = dir.join(format!("tmp-{}", m.token));
-    Ok(fsio::publish_exclusive(
-        &tmp,
-        &dir.join(manifest_name(m.version)),
-        &bytes,
-    )?)
+    Ok(fsio::publish_exclusive(&tmp, &dir.join(manifest_name(m.version)), &bytes)?)
 }
 
 fn claim(dir: &Path, token: &str) -> Result<Manifest> {
@@ -476,11 +485,7 @@ fn claim(dir: &Path, token: &str) -> Result<Manifest> {
 /// same file lets NFS clients revalidate it with a plain open.
 fn write_owner(dir: &Path, token: &str) -> Result<()> {
     let path = dir.join("OWNER");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
     f.write_all(token.as_bytes())?;
     f.sync_all()?;
     fsio::sync_dir(dir)?;
@@ -490,10 +495,7 @@ fn write_owner(dir: &Path, token: &str) -> Result<()> {
 fn new_token() -> Result<String> {
     let mut random = [0u8; 16];
     io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut random)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     Ok(format!("{now:016x}{:032x}", u128::from_le_bytes(random)))
 }
 
@@ -530,9 +532,7 @@ fn write_segment<'a>(
     let mut footer = Vec::new();
     frame::encode(&mut footer, frames, b"end")?;
     out.write_all(&footer)?;
-    out.into_inner()
-        .map_err(|e| Error::Io(e.to_string()))?
-        .sync_all()?;
+    out.into_inner().map_err(|e| Error::Io(e.to_string()))?.sync_all()?;
     Ok(())
 }
 
@@ -543,11 +543,7 @@ fn read_segment(dir: &Path, name: &str) -> Result<Vec<Op>> {
     loop {
         let (count, payload, next) = frame::decode(&buf, at).ok_or_else(damaged)?;
         if next == buf.len() {
-            return if payload == b"end" && count == frames {
-                Ok(ops)
-            } else {
-                Err(damaged())
-            };
+            return if payload == b"end" && count == frames { Ok(ops) } else { Err(damaged()) };
         }
         ops.append(&mut frame::decode_ops(payload).ok_or_else(damaged)?);
         frames += 1;

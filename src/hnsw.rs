@@ -1,0 +1,218 @@
+//! HNSW graph over vectors that live elsewhere. Insertion works through a
+//! shared reference so that several threads can build while others search.
+use parking_lot::RwLock;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// Similarity with a total order; larger is closer.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Hit(pub f32, pub u32);
+
+impl Eq for Hit {}
+impl PartialOrd for Hit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Hit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
+    }
+}
+
+struct Node {
+    level: usize,
+    links: RwLock<Vec<Vec<u32>>>,
+}
+
+pub struct Hnsw {
+    m: usize,
+    ef_construct: usize,
+    nodes: Vec<Node>,
+    entry: RwLock<Option<(u32, usize)>>,
+}
+
+thread_local! {
+    static VISITED: RefCell<(Vec<u32>, u32)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
+impl Hnsw {
+    pub fn new(m: usize, ef_construct: usize) -> Self {
+        Hnsw { m: m.max(2), ef_construct: ef_construct.max(8), nodes: Vec::new(), entry: RwLock::new(None) }
+    }
+
+    /// Makes room for nodes up to `len`. They are unreachable until inserted.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn grow(&mut self, len: usize) {
+        for id in self.nodes.len()..len {
+            // Deterministic level from a mixed id, distributed like -ln(u)/ln(m).
+            let mut x = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            let u = ((x >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+            let level = ((-u.ln() / (self.m as f64).ln()) as usize).min(16);
+            self.nodes.push(Node { level, links: RwLock::new(Vec::new()) });
+        }
+    }
+
+    fn cap(&self, layer: usize) -> usize {
+        if layer == 0 {
+            self.m * 2
+        } else {
+            self.m
+        }
+    }
+
+    pub fn insert(&self, id: u32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
+        let level = self.nodes[id as usize].level;
+        *self.nodes[id as usize].links.write() = vec![Vec::new(); level + 1];
+        let (mut at, top) = {
+            let mut entry = self.entry.write();
+            match *entry {
+                None => {
+                    *entry = Some((id, level));
+                    return;
+                }
+                Some(e) => e,
+            }
+        };
+        let near = |other: u32| sim(id, other);
+        for layer in (level + 1..=top).rev() {
+            at = self.greedy(at, layer, &near);
+        }
+        for layer in (0..=level.min(top)).rev() {
+            let found = self.search_layer(at, layer, self.ef_construct, &near, &|n| n != id);
+            let Some(best) = found.first() else { continue };
+            at = best.1;
+            let chosen = self.select(&found, self.m, sim);
+            {
+                let mut links = self.nodes[id as usize].links.write();
+                for c in &chosen {
+                    if !links[layer].contains(c) {
+                        links[layer].push(*c);
+                    }
+                }
+            }
+            for other in chosen {
+                let mut links = self.nodes[other as usize].links.write();
+                let Some(list) = links.get_mut(layer) else { continue };
+                if list.contains(&id) {
+                    continue;
+                }
+                list.push(id);
+                if list.len() > self.cap(layer) {
+                    let mut all: Vec<Hit> = list.iter().map(|&n| Hit(sim(other, n), n)).collect();
+                    all.sort_unstable_by(|a, b| b.cmp(a));
+                    *list = self.select(&all, self.cap(layer), sim);
+                }
+            }
+        }
+        if level > top {
+            let mut entry = self.entry.write();
+            if entry.is_none_or(|(_, t)| level > t) {
+                *entry = Some((id, level));
+            }
+        }
+    }
+
+    /// Prefers neighbours that are not already covered by a closer one.
+    fn select(&self, sorted: &[Hit], max: usize, sim: &impl Fn(u32, u32) -> f32) -> Vec<u32> {
+        let mut chosen: Vec<u32> = Vec::with_capacity(max);
+        let mut spare = Vec::new();
+        for h in sorted {
+            if chosen.len() == max {
+                break;
+            }
+            if chosen.iter().all(|&c| sim(h.1, c) < h.0) {
+                chosen.push(h.1);
+            } else {
+                spare.push(h.1);
+            }
+        }
+        let free = max - chosen.len();
+        chosen.extend(spare.into_iter().take(free));
+        chosen
+    }
+
+    fn greedy(&self, start: u32, layer: usize, near: &impl Fn(u32) -> f32) -> u32 {
+        let mut best = Hit(near(start), start);
+        loop {
+            let links = self.nodes[best.1 as usize].links.read();
+            let next = links.get(layer).and_then(|l| l.iter().map(|&n| Hit(near(n), n)).max());
+            drop(links);
+            match next {
+                Some(n) if n.0 > best.0 => best = n,
+                _ => return best.1,
+            }
+        }
+    }
+
+    /// Best `ef` accepted nodes, closest first. Rejected nodes are still walked.
+    fn search_layer(
+        &self,
+        start: u32,
+        layer: usize,
+        ef: usize,
+        near: &impl Fn(u32) -> f32,
+        accept: &impl Fn(u32) -> bool,
+    ) -> Vec<Hit> {
+        VISITED.with_borrow_mut(|(seen, stamp)| {
+            seen.resize(seen.len().max(self.nodes.len()), 0);
+            *stamp = stamp.wrapping_add(1);
+            if *stamp == 0 {
+                seen.fill(0);
+                *stamp = 1;
+            }
+            let first = Hit(near(start), start);
+            seen[start as usize] = *stamp;
+            let mut open = BinaryHeap::from([first]);
+            let mut best: BinaryHeap<Reverse<Hit>> = BinaryHeap::new();
+            if accept(start) {
+                best.push(Reverse(first));
+            }
+            let mut around = Vec::new();
+            while let Some(h) = open.pop() {
+                if best.len() >= ef && h.0 < best.peek().unwrap().0 .0 {
+                    break;
+                }
+                around.clear();
+                if let Some(l) = self.nodes[h.1 as usize].links.read().get(layer) {
+                    around.extend_from_slice(l);
+                }
+                for &n in &around {
+                    if std::mem::replace(&mut seen[n as usize], *stamp) == *stamp {
+                        continue;
+                    }
+                    let hit = Hit(near(n), n);
+                    if best.len() < ef || hit > best.peek().unwrap().0 {
+                        open.push(hit);
+                        if accept(n) {
+                            best.push(Reverse(hit));
+                            if best.len() > ef {
+                                best.pop();
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<Hit> = best.into_iter().map(|r| r.0).collect();
+            out.sort_unstable_by(|a, b| b.cmp(a));
+            out
+        })
+    }
+
+    pub fn search(&self, ef: usize, near: &impl Fn(u32) -> f32, accept: &impl Fn(u32) -> bool) -> Vec<Hit> {
+        let Some((mut at, top)) = *self.entry.read() else {
+            return Vec::new();
+        };
+        for layer in (1..=top).rev() {
+            at = self.greedy(at, layer, near);
+        }
+        self.search_layer(at, 0, ef, near, accept)
+    }
+}

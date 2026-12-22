@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Sends the same requests to a reference server and to vecstore and compares
+the answers. usage: compare.py <reference url> <vecstore url>"""
+import random, sys, uuid, warnings
+from qdrant_client import QdrantClient, models as m
+
+warnings.filterwarnings("ignore")
+A, B = (QdrantClient(url=u, prefer_grpc=False, timeout=60) for u in sys.argv[1:3])
+R = random.Random(7)
+N, DIM = 1500, 24
+passed, failed = 0, []
+
+
+def vec(n=DIM):
+    return [R.gauss(0, 1) for _ in range(n)]
+
+
+def sparse():
+    idx = R.sample(range(60), 8)
+    return m.SparseVector(indices=idx, values=[round(R.uniform(0.1, 2), 3) for _ in idx])
+
+
+def plain(x):
+    if hasattr(x, "model_dump"):
+        x = x.model_dump()
+    if isinstance(x, dict):
+        return {k: plain(v) for k, v in x.items() if k not in ("version", "operation_id", "shard_key")}
+    if isinstance(x, (list, tuple)):
+        return [plain(v) for v in x]
+    return x
+
+
+def equal(a, b):
+    if isinstance(a, float) or isinstance(b, float):
+        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 2e-4 * max(1, abs(a))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def ties(rows):
+    """Points with equal scores may come in any order."""
+    if isinstance(rows, dict) and "points" in rows:
+        return dict(rows, points=ties(rows["points"]))
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and "score" in rows[0]:
+        return sorted(rows, key=lambda r: (-round(r["score"], 3), str(r["id"])))
+    return rows
+
+
+def run(c, f):
+    try:
+        return ties(plain(f(c)))
+    except Exception as e:
+        return {"error": getattr(e, "status_code", type(e).__name__)}
+
+
+def same(name, f):
+    global passed
+    a, b = run(A, f), run(B, f)
+    if equal(a, b):
+        passed += 1
+    else:
+        failed.append(name)
+        print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   vecstore  {str(b)[:420]}")
+
+
+F, C = m.Filter, m.FieldCondition
+
+
+def fc(key, **k):
+    return C(key=key, **k)
+
+
+D = m.Distance
+for name in ("docs", "eu", "man", "dot", "scale"):
+    for c in (A, B):
+        c.delete_collection(name)
+same("create", lambda c: c.create_collection("docs", vectors_config={
+    "dense": m.VectorParams(size=DIM, distance=D.COSINE), "small": m.VectorParams(size=4, distance=D.DOT)},
+    sparse_vectors_config={"bm25": m.SparseVectorParams(modifier=m.Modifier.IDF), "raw": m.SparseVectorParams()}))
+same("create twice", lambda c: c.create_collection("docs", vectors_config=m.VectorParams(size=4, distance=D.DOT)))
+for name, d in (("eu", D.EUCLID), ("man", D.MANHATTAN), ("dot", D.DOT)):
+    same("create " + name, lambda c: c.create_collection(name, vectors_config=m.VectorParams(size=DIM, distance=d)))
+for f, t in (("city", "keyword"), ("price", "float"), ("n", "integer"), ("when", "datetime"), ("text", "text"),
+             ("where", "geo"), ("ok", "bool"), ("tags", "keyword"), ("items[].size", "integer")):
+    same("index " + f, lambda c: c.create_payload_index("docs", f, field_schema=t, wait=True))
+
+WORDS = "red green blue fast slow robot arm sensor motor belt".split()
+points = []
+for i in range(N):
+    p = {"city": R.choice(["Cluj", "Iasi", "Bonn", "Ulm"]), "price": round(R.uniform(0, 100), 2), "n": i,
+         "when": f"2026-{R.randint(1, 12):02}-{R.randint(1, 28):02}T10:00:00Z", "ok": R.random() < 0.5,
+         "text": " ".join(R.choices(WORDS, k=5)), "tags": R.sample(WORDS, R.randint(0, 3)),
+         "where": {"lat": R.uniform(45, 55), "lon": R.uniform(5, 28)},
+         "items": [{"size": R.randint(1, 9), "color": R.choice(WORDS[:3])} for _ in range(R.randint(0, 3))],
+         "deep": {"a": {"b": R.randint(0, 5)}}}
+    if i % 7 == 0:
+        p["note"] = None
+    if i % 11 == 0:
+        p["extra"] = "yes"
+    v = {"dense": vec(), "bm25": sparse(), "raw": sparse()}
+    if i % 3:
+        v["small"] = vec(4)
+    pid = i if i % 5 else str(uuid.UUID(int=i * 7919 + 1))
+    points.append(m.PointStruct(id=pid, vector=v, payload=p))
+for i in range(0, N, 250):
+    same(f"upsert {i}", lambda c: c.upsert("docs", points[i:i + 250], wait=True))
+single = [m.PointStruct(id=i, vector=vec(), payload={"n": i}) for i in range(400)]
+for name in ("eu", "man", "dot"):
+    same("upsert " + name, lambda c: c.upsert(name, single, wait=True))
+    for k in range(5):
+        q = vec()
+        same(f"search {name} {k}", lambda c: c.query_points(name, query=q, limit=12, with_vectors=True))
+        limit = A.query_points(name, query=q, limit=12).points[6].score * (1.0001 if name != "dot" else 0.9999)
+        same(f"threshold {name} {k}", lambda c: c.query_points(name, query=q, limit=12, score_threshold=limit))
+
+filters = {
+    "keyword": F(must=[fc("city", match=m.MatchValue(value="Cluj"))]),
+    "integer": F(must=[fc("n", match=m.MatchValue(value=77))]),
+    "bool": F(must=[fc("ok", match=m.MatchValue(value=True))]),
+    "any": F(must=[fc("city", match=m.MatchAny(any=["Bonn", "Ulm"]))]),
+    "except": F(must=[fc("city", **{"match": m.MatchExcept(**{"except": ["Bonn", "Ulm"]})})]),
+    "tags": F(must=[fc("tags", match=m.MatchValue(value="robot"))]),
+    "range": F(must=[fc("price", range=m.Range(gte=20, lt=40))]),
+    "dates": F(must=[fc("when", range=m.DatetimeRange(gte="2026-03-01T00:00:00Z", lt="2026-06-01T00:00:00Z"))]),
+    "text": F(must=[fc("text", match=m.MatchText(text="ROBOT arm"))]),
+    "text any": F(must=[fc("text", match=m.MatchTextAny(text_any="belt motor"))]),
+    "count": F(must=[fc("tags", values_count=m.ValuesCount(gte=2))]),
+    "count zero": F(must=[fc("missing", values_count=m.ValuesCount(lt=1))]),
+    "empty": F(must=[m.IsEmptyCondition(is_empty=m.PayloadField(key="note"))]),
+    "empty tags": F(must=[m.IsEmptyCondition(is_empty=m.PayloadField(key="tags"))]),
+    "null": F(must=[m.IsNullCondition(is_null=m.PayloadField(key="note"))]),
+    "ids": F(must=[m.HasIdCondition(has_id=[1, 2, 3, 99999])]),
+    "has vector": F(must=[m.HasVectorCondition(has_vector="small")]),
+    "box": F(must=[fc("where", geo_bounding_box=m.GeoBoundingBox(top_left=m.GeoPoint(lat=52, lon=8), bottom_right=m.GeoPoint(lat=47, lon=20)))]),
+    "radius": F(must=[fc("where", geo_radius=m.GeoRadius(center=m.GeoPoint(lat=50, lon=15), radius=300000))]),
+    "nested": F(must=[m.NestedCondition(nested=m.Nested(key="items", filter=F(must=[fc("size", range=m.Range(gt=6)), fc("color", match=m.MatchValue(value="red"))])))]),
+    "array path": F(must=[fc("items[].size", match=m.MatchValue(value=9))]),
+    "deep": F(must=[fc("deep.a.b", match=m.MatchValue(value=3))]),
+    "not": F(must_not=[fc("city", match=m.MatchValue(value="Cluj")), fc("ok", match=m.MatchValue(value=True))]),
+    "should": F(should=[fc("city", match=m.MatchValue(value="Ulm")), fc("price", range=m.Range(gt=90))]),
+    "min should": F(min_should=m.MinShould(min_count=2, conditions=[fc("ok", match=m.MatchValue(value=True)), fc("city", match=m.MatchValue(value="Iasi")), fc("price", range=m.Range(lt=50))])),
+    "mixed": F(must=[F(should=[fc("n", range=m.Range(lt=100)), fc("n", range=m.Range(gt=1400))])], must_not=[fc("tags", match=m.MatchValue(value="red"))]),
+}
+
+
+def reads(tag):
+    for name, f in filters.items():
+        same(f"{tag} count {name}", lambda c: c.count("docs", count_filter=f, exact=True))
+        same(f"{tag} scroll {name}", lambda c: c.scroll("docs", scroll_filter=f, limit=30))
+        q = vec()
+        same(f"{tag} search {name}", lambda c: c.query_points("docs", query=q, using="dense", query_filter=f, limit=10, with_payload=["n", "deep.a"], search_params=m.SearchParams(exact=True)))
+    same(tag + " count", lambda c: c.count("docs"))
+    P = m.Prefetch
+    for k in range(6):
+        q, s, s2 = vec(), sparse(), vec(4)
+        same(f"{tag} dense {k}", lambda c: c.query_points("docs", query=q, using="dense", limit=15, offset=3, with_payload=True))
+        same(f"{tag} sparse {k}", lambda c: c.query_points("docs", query=s, using="raw", limit=15, with_vectors=["raw"]))
+        # The reference keeps deleted points in its term statistics until it
+        # rebuilds a segment, so these are compared on a fresh copy.
+        where = "docs" if tag == "fresh" else "copy"
+        same(f"{tag} idf {k}", lambda c: c.query_points(where, query=s, using="bm25", limit=15))
+        same(f"{tag} idf filter {k}", lambda c: c.query_points(where, query=s, using="bm25", limit=15, query_filter=filters["keyword"]))
+        pre = [P(query=q, using="dense", limit=20), P(query=s, using="raw", limit=20)]
+        same(f"{tag} rrf {k}", lambda c: c.query_points("docs", prefetch=pre, query=m.FusionQuery(fusion=m.Fusion.RRF), limit=40))
+        same(f"{tag} rrf k {k}", lambda c: c.query_points("docs", prefetch=pre, query=m.RrfQuery(rrf=m.Rrf(k=60)), limit=40))
+        same(f"{tag} rrf weights {k}", lambda c: c.query_points("docs", prefetch=pre, query=m.RrfQuery(rrf=m.Rrf(weights=[3.0, 1.0])), limit=40))
+        same(f"{tag} dbsf {k}", lambda c: c.query_points("docs", prefetch=pre, query=m.FusionQuery(fusion=m.Fusion.DBSF), limit=40))
+        same(f"{tag} rrf filter {k}", lambda c: c.query_points("docs", prefetch=pre, query=m.FusionQuery(fusion=m.Fusion.RRF), query_filter=filters["any"], limit=40))
+        same(f"{tag} rescore {k}", lambda c: c.query_points("docs", prefetch=P(query=s, using="raw", limit=30), query=q, using="dense", limit=10))
+        same(f"{tag} by id {k}", lambda c: c.query_points("docs", query=k + 1, using="dense", limit=10))
+        same(f"{tag} recommend {k}", lambda c: c.query_points("docs", query=m.RecommendQuery(recommend=m.RecommendInput(positive=[1, 2, q], negative=[3])), using="dense", limit=10))
+        same(f"{tag} groups {k}", lambda c: [(g.id, [h.id for h in g.hits]) for g in c.query_points_groups("docs", group_by="city", query=q, using="dense", limit=3, group_size=4, search_params=m.SearchParams(exact=True)).groups])
+    same(tag + " batch", lambda c: [r.points for r in c.query_batch_points("docs", [m.QueryRequest(query=q, using="dense", limit=3), m.QueryRequest(query=s, using="raw", limit=3)])])
+    same(tag + " facet", lambda c: sorted((h.value, h.count) for h in c.facet("docs", "city", exact=True).hits))
+    same(tag + " facet filter", lambda c: sorted((h.value, h.count) for h in c.facet("docs", "tags", facet_filter=filters["range"], limit=20, exact=True).hits))
+    same(tag + " order", lambda c: c.scroll("docs", limit=20, order_by=m.OrderBy(key="n", direction="desc")))
+    same(tag + " order from", lambda c: c.scroll("docs", limit=20, order_by=m.OrderBy(key="n", start_from=500), scroll_filter=filters["bool"]))
+    same(tag + " order query", lambda c: [p.id for p in c.query_points("docs", query=m.OrderByQuery(order_by="n"), limit=9).points])
+    same(tag + " retrieve", lambda c: c.retrieve("docs", [5000, 3, 2, points[5].id], with_vectors=True))
+    same(tag + " exclude", lambda c: c.retrieve("docs", [3, 4], with_payload=m.PayloadSelectorExclude(exclude=["deep.a", "text"])))
+    ids, page = {0: [], 1: []}, None
+    for i, c in enumerate((A, B)):
+        page = None
+        while True:
+            rows, page = c.scroll("docs", limit=170, offset=page, with_payload=False)
+            ids[i] += [r.id for r in rows]
+            if page is None:
+                break
+    same(tag + " pages", lambda c: ids[0 if c is A else 1])
+
+
+reads("fresh")
+P1 = [1, 2, 3, points[5].id]
+same("set payload", lambda c: c.set_payload("docs", {"city": "Rome", "new": [1, 2]}, points=P1, wait=True))
+same("set payload at key", lambda c: c.set_payload("docs", {"x": 1}, points=P1, key="deep.a", wait=True))
+same("set payload by filter", lambda c: c.set_payload("docs", {"cheap": True}, points=F(must=[fc("price", range=m.Range(lt=5))]), wait=True))
+same("overwrite payload", lambda c: c.overwrite_payload("docs", {"only": "this"}, points=[4], wait=True))
+same("delete payload", lambda c: c.delete_payload("docs", ["text", "deep.a.b"], points=[6, 7], wait=True))
+same("clear payload", lambda c: c.clear_payload("docs", points_selector=[8, 9], wait=True))
+v1, v2 = vec(), vec(4)
+same("update vectors", lambda c: c.update_vectors("docs", [m.PointVectors(id=11, vector={"dense": v1}), m.PointVectors(id=12, vector={"small": v2})], wait=True))
+same("delete vectors", lambda c: c.delete_vectors("docs", ["raw"], [13, 14], wait=True))
+same("delete ids", lambda c: c.delete("docs", [16, 17, 70000], wait=True))
+same("delete by filter", lambda c: c.delete("docs", F(must=[fc("n", range=m.Range(gte=1000, lt=1100))]), wait=True))
+v3 = {"dense": vec(), "bm25": sparse()}
+same("replace point", lambda c: c.upsert("docs", [m.PointStruct(id=18, vector=v3, payload={"city": "Ulm"})], wait=True))
+same("batch update", lambda c: [r.status for r in c.batch_update_points("docs", [
+    m.DeleteOperation(delete=m.PointIdsList(points=[19])),
+    m.SetPayloadOperation(set_payload=m.SetPayload(payload={"b": 1}, points=[21])),
+    m.UpsertOperation(upsert=m.PointsList(points=[m.PointStruct(id=19, vector={"dense": v1}, payload={"back": 1})]))], wait=True)])
+same("after changes", lambda c: c.retrieve("docs", list(range(1, 22)) + [points[5].id], with_vectors=True))
+for c in (A, B):
+    c.delete_collection("copy")
+    c.create_collection("copy", vectors_config={}, sparse_vectors_config={"bm25": m.SparseVectorParams(modifier=m.Modifier.IDF)})
+    rows, _ = c.scroll("docs", limit=N, with_vectors=["bm25"])
+    c.upsert("copy", [m.PointStruct(id=r.id, vector={"bm25": r.vector["bm25"]} if r.vector.get("bm25") else {}, payload=r.payload) for r in rows], wait=True)
+reads("changed")
+c = A, B
+for x in c:
+    x.delete_collection("copy")
+
+same("alias", lambda c: c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="docs", alias_name="live"))]))
+same("search alias", lambda c: c.query_points("live", query=v1, using="dense", limit=5))
+same("aliases", lambda c: c.get_aliases())
+same("exists", lambda c: (c.collection_exists("docs"), c.collection_exists("live"), c.collection_exists("nope")))
+same("collections", lambda c: sorted(x.name for x in c.get_collections().collections))
+same("info", lambda c: (lambda i: (i.points_count, i.config.params.vectors, i.config.params.sparse_vectors, sorted(i.payload_schema)))(c.get_collection("docs")))
+same("error: no collection", lambda c: c.query_points("nope", query=v1))
+same("error: wrong size", lambda c: c.query_points("docs", query=[1.0, 2.0], using="dense"))
+same("error: wrong name", lambda c: c.query_points("docs", query=v1, using="other"))
+same("error: upsert size", lambda c: c.upsert("dot", [m.PointStruct(id=1, vector=[1.0])], wait=True))
+same("error: missing id", lambda c: c.query_points("docs", query=123456, using="dense"))
+same("error: bad id", lambda c: c.retrieve("docs", ["not-a-uuid"]))
+same("delete collection", lambda c: c.delete_collection("eu"))
+same("delete collection again", lambda c: c.delete_collection("eu"))
+same("collections left", lambda c: sorted(x.name for x in c.get_collections().collections))
+print(f"{passed} identical, {len(failed)} different")
+sys.exit(bool(failed))
