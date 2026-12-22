@@ -21,7 +21,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 
 These requests get an error that names the feature:
 
-- Cluster mode, shard keys and moving shards
+- Splitting a collection across nodes, shard keys and moving shards
 - Models other than `qdrant/bm25`
 - `lookup_from`, `with_lookup`, relevance feedback, the condition `slice` and the search parameter `idf`
 - Distance matrix
@@ -33,6 +33,7 @@ These requests get an error that names the feature:
 
 - Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data, scroll through the points and upsert them.
 - Writes are always durable when the answer arrives, also without `wait=true`.
+- `consistency` in the query of a REST request, or as gRPC metadata, with any value: the leader answers. The field `read_consistency` of gRPC messages has no effect.
 - Every quantization method is stored as int8. The data types `uint8` and `float16` are stored as `float32`.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.

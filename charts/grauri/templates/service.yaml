@@ -18,3 +18,23 @@ spec:
     - name: grpc
       port: 6334
       targetPort: grpc
+---
+# Addresses of the single pods, for each other.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-pods
+  labels:
+    {{- include "grauri.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "grauri.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 6333
+      targetPort: http
+    - name: grpc
+      port: 6334
+      targetPort: grpc

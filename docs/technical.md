@@ -17,13 +17,36 @@ All files have checksums. An incomplete end of the log is dropped, because it wa
 
 After a failed write or sync, the process accepts no more writes until it is restarted, because the state of the file is unknown. Searches keep working. This also happens when the disk is full: free some space, then restart.
 
+## High availability
+
+Several instances use the same directory. One leads, the others are standbys.
+
+- The leader writes. A standby reads the leader's log from the shared directory, a few milliseconds behind, and answers searches from its own memory.
+- A standby sends writes to the leader and passes the answer on. Clients can use any instance.
+- The leader writes a sign of life to the file `LEADER` twice a second. After `GRAURI_TAKEOVER_SECONDS` without one, a standby takes over. It reads the rest of the log, so every acknowledged write is there.
+- A leader that is told to stop hands over at once.
+- The sign of life is only a hint. Who may write is decided by the manifest and `OWNER`, so a leader that was frozen or cut off cannot have a write acknowledged after it was replaced. It checks this before every answer to a write.
+
+Reads on a standby can be slightly behind. After a write, the instance that passed on its answer does not show older data: until its own copy has caught up, it sends reads to the leader. Add `consistency=all` to a REST request to have the leader answer.
+
+While the lead changes, writes wait for up to 20 seconds and are sent again. Creating, changing or deleting a collection is not repeated if the connection broke in between; the client gets an error and has to check.
+
+Measured on Kubernetes with NFS storage and clients that wrote and searched all the time:
+
+| Event | Effect |
+| --- | --- |
+| Upgrade or planned stop | No write took longer than one second |
+| Leader killed | Writes paused for 5 to 8 seconds, searches continued on the other pod |
+
+All instances depend on the one volume. High availability does not replace backups.
+
 ## Running it
 
-- Run one instance per data directory. A second one takes over and the first one stops with exit code 4. This makes a failed node safe: start the instance elsewhere.
+- With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over and the first one stops with exit code 4.
 - Exit code 3 means that the data could not be opened, 2 that a setting is wrong.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment; until the index is built again after a start, they compare more vectors and take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), and per collection `grauri_points` and `grauri_indexed_vectors`.
 
 ## Memory
 
@@ -76,6 +99,8 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `cargo test` | Units, damaged and incomplete files |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
+| `tests/nfs/failover.py` | Two servers on two NFS clients. Kills, stops, freezes and disconnects the leader while clients write and search |
+| `tests/compat/ha_load.py` | Load for a failover test on Kubernetes |
 | `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` saves memory in Grauri |
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |

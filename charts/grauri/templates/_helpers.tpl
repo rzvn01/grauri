@@ -14,6 +14,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
+{{- define "grauri.accessMode" -}}
+{{ .Values.storage.accessMode | default (ternary "ReadWriteMany" "ReadWriteOncePod" (gt (int .Values.replicas) 1)) }}
+{{- end -}}
+
 {{- define "grauri.secret" -}}
 {{ .Values.existingSecret | default .Release.Name }}
 {{- end -}}

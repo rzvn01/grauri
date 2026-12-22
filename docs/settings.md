@@ -9,6 +9,8 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_READ_ONLY_API_KEY` | Secret, `read-only-api-key` | empty | A second key that can search and read but not change anything. Needs `GRAURI_API_KEY` |
 | `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY` |
 | `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
+| `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
+| `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
 | `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections. It is emptied and filled again at every start, so a local disk is a good place |
 | `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Uploaded snapshots are not limited |
 | `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
@@ -16,7 +18,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 
 Certificate files are checked every minute. A renewed certificate is used for new connections without a restart; incomplete files are ignored and logged.
 
-`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs one of the keys.
+`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs one of the keys. `/readyz` answers 503 while an instance loads its data again.
 
 ## Collections
 

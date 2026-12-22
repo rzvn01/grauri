@@ -261,6 +261,7 @@ async fn main() {
     let start = Instant::now();
     let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
     let ha = env("GRAURI_ADVERTISE").map(|host| {
+        let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
         let port = |a: &str| a.rsplit(':').next().unwrap_or("").to_string();
         let seconds = match env("GRAURI_TAKEOVER_SECONDS").map(|v| v.parse::<u64>()) {
             None => 5,
@@ -279,8 +280,9 @@ async fn main() {
     });
     let opened = match &ha {
         Some((ha, host)) => {
-            // The address is part of the name, so that instances on one host differ.
-            Db::join(dir.as_ref(), ha.clone(), &format!("{host}-{address}"))
+            // The name of a pod stays when its address changes.
+            let name = env("HOSTNAME").unwrap_or_else(|| host.clone());
+            Db::join(dir.as_ref(), ha.clone(), &format!("{name}-{address}"))
         }
         None => Db::open(dir.as_ref()),
     };

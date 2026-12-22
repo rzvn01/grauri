@@ -1,3 +1,8 @@
+# Two pods share one volume: one leads, the other answers searches and takes over. Every pod
+# holds all data in memory. Use 1 where the storage cannot be mounted by several nodes.
+replicas: 2
+# Seconds without a sign of life after which another pod takes over.
+takeoverSeconds: 5
 image:
   repository: ghcr.io/rzvn01/grauri
   # Empty uses the version of the chart.
@@ -13,8 +18,9 @@ storage:
   size: 10Gi
   # Empty uses the default class of the cluster. NFS and block storage both work.
   className: ""
-  # One pod owns the data. Use ReadWriteOnce if the storage driver does not know ReadWriteOncePod.
-  accessMode: ReadWriteOncePod
+  # Empty: ReadWriteMany (NFS) for several pods, ReadWriteOncePod for one. Use ReadWriteOnce if the
+  # storage driver does not know ReadWriteOncePod.
+  accessMode: ""
   # Use a claim that exists already.
   existingClaim: ""
 # Original vectors of quantized collections. They are copied here at start and need no backup.
@@ -49,5 +55,6 @@ resources:
 podAnnotations: {}
 nodeSelector: {}
 tolerations: []
+# Empty keeps the pods on different nodes where possible.
 affinity: {}
 priorityClassName: ""

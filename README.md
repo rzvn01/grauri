@@ -7,13 +7,14 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 ## Features
 
 - Runs on NFS, on block storage and on local disks, with one small container
-- Every acknowledged write is on the server's disk; a second instance that takes over locks the first one out
+- Every acknowledged write is on the server's disk
+- High availability with two or more pods on one shared volume: a standby answers searches and takes over within seconds, and upgrades need no downtime
 - Vector search (HNSW), sparse vectors, multi-vectors (ColBERT), BM25 text search and hybrid queries
 - Filters on payload fields, grouping, facets, recommendations, MMR and score formulas
 - One byte per dimension in memory for large collections, with originals on disk
 - TLS, a second API key that can only read, snapshots and Prometheus metrics
 
-Grauri runs as a single instance. It has no cluster mode and no web dashboard.
+Every pod holds all data in memory; collections are not split across pods. There is no web dashboard.
 
 ## Try it
 
@@ -36,7 +37,7 @@ This setup has no API key, so keep it on your own computer.
 
 ## Install
 
-- Kubernetes: `helm install grauri charts/grauri`, with the options in [values.yaml](charts/grauri/values.yaml)
+- Kubernetes: `helm install grauri charts/grauri` starts two pods on a shared (ReadWriteMany) volume. Options are in [values.yaml](charts/grauri/values.yaml)
 - [All settings](docs/settings.md)
 - [What works and what differs from Qdrant](docs/compatibility.md)
 - [Technical notes](docs/technical.md): storage, memory, backups and limits

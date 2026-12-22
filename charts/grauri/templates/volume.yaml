@@ -1,0 +1,19 @@
+{{- if not .Values.storage.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-data
+  labels:
+    {{- include "grauri.labels" . | nindent 4 }}
+  annotations:
+    # Uninstalling the chart keeps the data.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ include "grauri.accessMode" . }}]
+  {{- with .Values.storage.className }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.size }}
+{{- end }}

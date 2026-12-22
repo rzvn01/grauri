@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.replicas) 1) (not .Values.storage.existingClaim) (ne (include "grauri.accessMode" .) "ReadWriteMany") }}
+{{- fail "several replicas need storage.accessMode ReadWriteMany; use replicas: 1 for other storage" }}
+{{- end }}
 {{- $scheme := ternary "HTTPS" "HTTP" (ne .Values.tlsSecret "") }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -6,9 +9,9 @@ metadata:
   labels:
     {{- include "grauri.labels" . | nindent 4 }}
 spec:
-  serviceName: {{ .Release.Name }}
-  # A second pod would take the data over and stop the first.
-  replicas: 1
+  serviceName: {{ .Release.Name }}-pods
+  replicas: {{ .Values.replicas }}
+  podManagementPolicy: Parallel
   revisionHistoryLimit: 3
   selector:
     matchLabels:
@@ -35,7 +38,19 @@ spec:
       imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
       nodeSelector: {{ toJson .Values.nodeSelector }}
       tolerations: {{ toJson .Values.tolerations }}
+      {{- if .Values.affinity }}
       affinity: {{ toJson .Values.affinity }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "grauri.selector" . | nindent 20 }}
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -48,6 +63,15 @@ spec:
               value: /data
             - name: GRAURI_MAX_BODY_MB
               value: {{ .Values.maxBodyMb | quote }}
+            {{- if gt (int .Values.replicas) 1 }}
+            # The address, not the name: names of restarted pods stay outdated for a while.
+            - name: GRAURI_ADVERTISE
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: GRAURI_TAKEOVER_SECONDS
+              value: {{ .Values.takeoverSeconds | quote }}
+            {{- end }}
             {{- if .Values.auth }}
             - name: GRAURI_API_KEY
               valueFrom:
@@ -117,11 +141,9 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
-        {{- with .Values.storage.existingClaim }}
         - name: data
           persistentVolumeClaim:
-            claimName: {{ . }}
-        {{- end }}
+            claimName: {{ .Values.storage.existingClaim | default (printf "%s-data" .Release.Name) }}
         {{- with .Values.cache.nodeDiskSize }}
         - name: cache
           emptyDir:
@@ -132,16 +154,3 @@ spec:
           secret:
             secretName: {{ . }}
         {{- end }}
-  {{- if not .Values.storage.existingClaim }}
-  volumeClaimTemplates:
-    - metadata:
-        name: data
-      spec:
-        accessModes: [{{ .Values.storage.accessMode }}]
-        {{- with .Values.storage.className }}
-        storageClassName: {{ . }}
-        {{- end }}
-        resources:
-          requests:
-            storage: {{ .Values.storage.size }}
-  {{- end }}
