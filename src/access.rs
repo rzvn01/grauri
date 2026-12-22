@@ -52,7 +52,7 @@ impl Access {
     ) -> ApiResult<Option<Vec<&str>>> {
         match self {
             Access::Full => Ok(None),
-            Access::ReadOnly if only_reads(method, &path.join("/")) => Ok(None),
+            Access::ReadOnly if only_reads(method, path) => Ok(None),
             Access::ReadOnly => Err(ApiError::Forbidden("this API key can only read".into())),
             Access::Token(t) => t.allow(db, method, path, body),
             Access::Invalid(why) => Err(ApiError::Forbidden(why.clone())),
@@ -83,10 +83,13 @@ impl Keys {
     }
 }
 
+/// Requests that only read are small. Their JSON needs many times its size in memory.
+pub const READ_LIMIT: usize = 8 << 20;
+
 /// Requests a read-only key may send.
-pub fn only_reads(method: &str, path: &str) -> bool {
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    match (method, &parts[..]) {
+/// The parts are already decoded: a name can contain a slash.
+pub fn only_reads(method: &str, parts: &[&str]) -> bool {
+    match (method, parts) {
         ("GET", _) => true,
         ("POST", ["collections", _, "points"] | ["collections", _, "facet"]) => true,
         ("POST", ["collections", _, "points", what, ..]) => {
@@ -230,6 +233,18 @@ impl axum::serve::Listener for Secure {
 mod tests {
     use super::*;
 
+    fn parts(path: &str) -> Vec<&str> {
+        path.trim_matches('/').split('/').collect()
+    }
+
+    #[test]
+    fn slashes_in_names_change_nothing() {
+        for name in ["x/points/query/z", "x/points/query", "points", "/"] {
+            assert!(!only_reads("POST", &["collections", name, "snapshots", "upload"]));
+            assert!(!only_reads("POST", &["collections", name, "points", "delete"]));
+        }
+    }
+
     #[test]
     fn a_read_only_key_cannot_change_anything() {
         for (m, p) in [
@@ -248,11 +263,11 @@ mod tests {
             ("PUT", "/collections/a/index"),
             ("PUT", "/collections/points/points"),
         ] {
-            assert!(!only_reads(m, p), "{m} {p}");
+            assert!(!only_reads(m, &parts(p)), "{m} {p}");
         }
         assert!(
-            only_reads("POST", "/collections/a/points/query/batch")
-                && only_reads("POST", "/collections/a/points")
+            only_reads("POST", &parts("/collections/a/points/query/batch"))
+                && only_reads("POST", &parts("/collections/a/points"))
         );
         for m in [
             "Upsert",

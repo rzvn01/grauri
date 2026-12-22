@@ -126,16 +126,20 @@ impl Model {
     }
 
     /// One vector per text, not normalised.
-    fn embed(&self, texts: &[&str], query: bool) -> Result<Vec<Vec<f32>>, Fail> {
+    fn embed(&self, texts: &[&str], query: bool, busy: &Mutex<()>) -> Result<Vec<Vec<f32>>, Fail> {
         let before = &self.before[!query as usize];
-        let texts: Vec<String> = texts.iter().map(|t| format!("{before}{t}")).collect();
+        let texts: Vec<String> = texts.iter().map(|t| format!("{before}{}", cut(t))).collect();
         let tokens = self.tokenizer.encode_batch(texts, true)?;
         let mut order: Vec<usize> = (0..tokens.len()).collect();
         order.sort_by_key(|i| tokens[*i].len());
         let mut out = vec![Vec::new(); tokens.len()];
         for part in order.chunks(BATCH) {
             let rows: Vec<&[u32]> = part.iter().map(|i| tokens[*i].get_ids()).collect();
-            for (i, v) in part.iter().zip(self.forward(&rows)?) {
+            // Others get their turn between two parts.
+            let turn = busy.lock();
+            let vectors = self.forward(&rows)?;
+            parking_lot::MutexGuard::unlock_fair(turn);
+            for (i, v) in part.iter().zip(vectors) {
                 out[*i] = v;
             }
         }
@@ -254,6 +258,11 @@ impl Models {
     }
 }
 
+/// No model reads more than the start of a very long text.
+fn cut(text: &str) -> &str {
+    text.char_indices().nth(20_000).map_or(text, |(end, _)| &text[..end])
+}
+
 /// Keys whose contents belong to the user and are never looked into.
 const PRIVATE: [&str; 6] = ["payload", "payloads", "filter", "update_filter", "metadata", "params"];
 
@@ -284,6 +293,10 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
     let Some(models) = MODELS.get() else { return Ok(()) };
     let mut found = Vec::new();
     collect(body, &mut found);
+    let most = if query { 64 } else { 2000 };
+    if found.len() > most {
+        return Err(ApiError::BadRequest(format!("a request may have at most {most} texts for models")));
+    }
     let mut by_model: BTreeMap<String, Vec<&mut Value>> = BTreeMap::new();
     for v in found {
         by_model.entry(v["model"].as_str().unwrap_or_default().to_string()).or_default().push(v);
@@ -291,10 +304,7 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
     for (name, list) in by_model {
         let model = models.get(&name)?;
         let texts: Vec<&str> = list.iter().map(|v| v["text"].as_str().unwrap_or_default()).collect();
-        let vectors = {
-            let _busy = models.busy.lock();
-            model.embed(&texts, query)
-        };
+        let vectors = model.embed(&texts, query, &models.busy);
         let vectors = vectors.map_err(|e| ApiError::BadRequest(format!("model `{name}`: {e}")))?;
         for (v, vector) in list.into_iter().zip(vectors) {
             *v = json!(vector);

@@ -1,5 +1,6 @@
 //! Sends writes to the leader. Runs in front of both interfaces.
-use crate::access::{only_reads, only_reads_grpc, Keys};
+use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT};
+use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
 use axum::body::{to_bytes, Body, Bytes};
@@ -7,7 +8,6 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use http_body_util::Full;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -32,7 +32,7 @@ pub const NEWEST: &str = "consistency";
 const AT: &str = "x-grauri-at";
 const PATIENCE: Duration = Duration::from_secs(20);
 
-type HttpClient = Client<Connector, Full<Bytes>>;
+type HttpClient = Client<Connector, Body>;
 
 #[derive(Clone)]
 pub struct Relay {
@@ -40,6 +40,8 @@ pub struct Relay {
     keys: Keys,
     grpc: bool,
     client: HttpClient,
+    db: Arc<Db>,
+    limit: usize,
     /// Certificate the leader is expected to show, from its beat.
     expected: Arc<Mutex<String>>,
 }
@@ -66,12 +68,23 @@ fn text(h: &HeaderMap, name: &str) -> Option<String> {
 }
 
 impl Relay {
-    pub fn new(ha: Arc<Ha>, keys: Keys, grpc: bool) -> Relay {
+    pub fn new(db: Arc<Db>, ha: Arc<Ha>, keys: Keys, grpc: bool, limit: usize) -> Relay {
         let expected = Arc::new(Mutex::new(String::new()));
         let mut builder = Client::builder(TokioExecutor::new());
         builder.http2_only(grpc).pool_idle_timeout(Duration::from_secs(20));
         let client = builder.build(Connector { expected: expected.clone(), grpc });
-        Relay { ha, keys, grpc, client, expected }
+        Relay { db, limit, ha, keys, grpc, client, expected }
+    }
+
+    /// Refused requests are answered here, before their body is read.
+    fn refused(&self, r: &Request) -> bool {
+        let who = self.keys.check(r.headers());
+        if self.grpc {
+            return who.refused() || (matches!(who, Access::ReadOnly) && !only_reads_grpc(r.uri().path()));
+        }
+        let parts = parts_of(r.uri().path());
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        who.allow(&self.db, r.method().as_str(), &parts, &serde_json::Value::Null).is_err()
     }
 
     fn reads(&self, r: &Request) -> bool {
@@ -79,8 +92,10 @@ impl Relay {
         if self.grpc {
             return only_reads_grpc(path);
         }
-        !["/collections", "/backups", "/snapshots"].iter().any(|p| path.starts_with(p))
-            || only_reads(r.method().as_str(), path)
+        !["/collections", "/backups", "/snapshots"].iter().any(|p| path.starts_with(p)) || {
+            let parts = parts_of(path);
+            only_reads(r.method().as_str(), &parts.iter().map(String::as_str).collect::<Vec<_>>())
+        }
     }
 
     /// Reads that must see the newest state go to the leader.
@@ -111,8 +126,11 @@ impl Relay {
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;
         local &= !ask;
-        if own || local || self.keys.check(r.headers()).refused() {
+        if own || local || self.refused(&r) {
             return next.run(r).await;
+        }
+        if !self.grpc && r.method() == "POST" && path.ends_with("/snapshots/upload") {
+            return self.pass(r, next).await;
         }
         let forwarded = r.headers().contains_key(FORWARDED);
         // Repeating these gives the same result.
@@ -120,9 +138,10 @@ impl Relay {
             || path.contains("/points")
             || path.starts_with("/qdrant.Points/")
             || path.contains("/vectors/");
+        let limit = if self.reads(&r) { self.limit.min(READ_LIMIT) } else { self.limit };
         let (mut head, body) = r.into_parts();
-        let Ok(body) = to_bytes(body, usize::MAX).await else {
-            return self.refuse("the request is incomplete", None);
+        let Ok(body) = to_bytes(body, limit).await else {
+            return self.too_large(limit);
         };
         if ask {
             let answer = next.clone().run(rebuild(&head, &body)).await;
@@ -183,6 +202,43 @@ impl Relay {
         self.refuse("the leader changed; it is unknown whether the request was carried out", None)
     }
 
+    fn too_large(&self, limit: usize) -> Response {
+        let message = format!("the request is incomplete or larger than {limit} bytes");
+        if self.grpc {
+            return tonic::Status::resource_exhausted(message).into_http();
+        }
+        let body = serde_json::json!({"status": {"error": message}}).to_string();
+        (StatusCode::PAYLOAD_TOO_LARGE, [("content-type", "application/json")], body).into_response()
+    }
+
+    /// Hands on an upload without keeping it, so it is sent only once.
+    async fn pass(&self, mut r: Request, next: Next) -> Response {
+        let state = self.ha.state();
+        if state.leading {
+            let term = self.ha.term();
+            let answer = next.run(r).await;
+            let confirm = move || term.and_then(|t| t.confirm());
+            return match tokio::task::spawn_blocking(confirm).await {
+                Ok(Some(_)) => answer,
+                _ => self.refuse("the leader changed; upload the file again", None),
+            };
+        }
+        if r.headers().contains_key(FORWARDED) {
+            return self.refuse("this instance does not lead", None);
+        }
+        r.extensions_mut().clear();
+        match &state.leader {
+            Some(leader) => match self.forward(leader, r).await {
+                Sent::Answer(mut a) => {
+                    a.headers_mut().remove(AT);
+                    a
+                }
+                _ => self.refuse("the leader was not reached; upload the file again", None),
+            },
+            None => self.refuse("no instance leads right now; upload the file again", None),
+        }
+    }
+
     async fn forward(&self, leader: &Beat, mut r: Request) -> Sent {
         let address = if self.grpc { &leader.grpc } else { &leader.address };
         let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };
@@ -195,9 +251,7 @@ impl Relay {
         }
         *r.version_mut() = if self.grpc { axum::http::Version::HTTP_2 } else { axum::http::Version::HTTP_11 };
         r.headers_mut().insert(FORWARDED, HeaderValue::from_static("1"));
-        let (head, body) = r.into_parts();
-        let Ok(body) = to_bytes(body, usize::MAX).await else { return Sent::Unreached };
-        let answer = self.client.request(Request::from_parts(head, Full::new(body)));
+        let answer = self.client.request(r);
         tokio::pin!(answer);
         loop {
             tokio::select! {
@@ -216,6 +270,12 @@ impl Relay {
             }
         }
     }
+}
+
+/// The parts of a path as the interface sees them.
+pub fn parts_of(path: &str) -> Vec<String> {
+    let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    path.trim_matches('/').split('/').map(decode).collect()
 }
 
 /// Adds the position to answers of the leader.

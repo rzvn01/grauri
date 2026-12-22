@@ -64,7 +64,11 @@ impl Shape {
                     let mut now = &mut out;
                     for part in &parts[..parts.len() - 1] {
                         let next = now.entry(*part).or_insert_with(|| json!({}));
-                        now = next.as_object_mut().expect("only objects are nested here");
+                        if !next.is_object() {
+                            // An earlier key took the whole list or value.
+                            *next = json!({});
+                        }
+                        now = next.as_object_mut().expect("just made an object");
                     }
                     now.insert(parts[parts.len() - 1].to_string(), v);
                 }
@@ -612,7 +616,7 @@ impl<'a> Request<'a> {
                 match mmr {
                     None => nearest(&q)?,
                     Some(m) => {
-                        let pool = count_of(m, "candidates_limit", take)?.clamp(take, 16_384);
+                        let pool = count_of(m, "candidates_limit", take)?.clamp(take, take.max(16_384));
                         let allowed = inner.allowed(all, without, among.as_ref());
                         let found = inner.search(&self.using, &q, pool, &allowed, params)?;
                         let diversity = m["diversity"].as_f64().unwrap_or(0.5) as f32;
@@ -683,8 +687,9 @@ pub fn batch(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
 pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Value> {
     no(body, &["shard_key"])?;
     let (sample, limit) = (count_of(body, "sample", 10)?, count_of(body, "limit", 3)?);
-    if sample < 2 || limit < 1 {
-        return Err(bad("`sample` must be at least 2 and `limit` at least 1"));
+    // The work grows with the square of the sample.
+    if !(2..=2000).contains(&sample) || limit < 1 {
+        return Err(bad("`sample` must be from 2 to 2000, and `limit` at least 1"));
     }
     let using = body["using"].as_str().unwrap_or("");
     let filter = Filter::parse(body.get("filter"))?;

@@ -1,7 +1,7 @@
 //! gRPC interface. Every call is translated into the request the REST interface
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
-use crate::access::{only_reads_grpc, Access, Keys, WHO};
+use crate::access::{only_reads_grpc, Access, Keys, READ_LIMIT, WHO};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
@@ -788,6 +788,19 @@ fn mode(m: Option<i32>) -> &'static str {
 }
 
 fn operation(o: PointsUpdateOperation) -> Result<Json, Status> {
+    use points_update_operation::Operation as O;
+    let key = match &o.operation {
+        Some(O::Upsert(x)) => &x.shard_key_selector,
+        Some(O::DeletePoints(x)) => &x.shard_key_selector,
+        Some(O::SetPayload(x)) => &x.shard_key_selector,
+        Some(O::OverwritePayload(x)) => &x.shard_key_selector,
+        Some(O::DeletePayload(x)) => &x.shard_key_selector,
+        Some(O::ClearPayload(x)) => &x.shard_key_selector,
+        Some(O::UpdateVectors(x)) => &x.shard_key_selector,
+        Some(O::DeleteVectors(x)) => &x.shard_key_selector,
+        _ => &None,
+    };
+    no_shard_key(key)?;
     use points_update_operation::Operation::*;
     let names = |v: Option<VectorsSelector>| v.map(|v| v.names).unwrap_or_default();
     Ok(match o.operation.ok_or_else(|| bad("operation is empty"))? {
@@ -1560,7 +1573,7 @@ impl qdrant_server::Qdrant for Service {
 
 /// All services as one router. Keys are checked before a request is read.
 pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
-    let relay = db.ha.clone().map(|ha| Relay::new(ha, keys.clone(), true));
+    let relay = db.ha.clone().map(|ha| Relay::new(db.clone(), ha, keys.clone(), true, limit));
     let s = Service { db };
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
@@ -1578,6 +1591,8 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
             _ => None,
         };
+        let limit = if only_reads_grpc(path) { limit.min(READ_LIMIT) } else { limit };
+        let r = r.map(|b| axum::body::Body::new(http_body_util::Limited::new(b, limit)));
         async move {
             let answer = match refused {
                 Some(status) => return status.into_http(),

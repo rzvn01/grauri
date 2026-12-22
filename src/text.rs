@@ -194,7 +194,8 @@ impl Analyzer {
             }
             let length = term.chars().count();
             if prefix {
-                let longest = length.min(self.max);
+                // Every prefix becomes a term, so long words would need a lot of memory.
+                let longest = length.min(self.max).min(100);
                 if longest < self.min.max(1) {
                     continue;
                 }

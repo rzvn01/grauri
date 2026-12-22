@@ -150,12 +150,14 @@ pub fn handle(
     mut body: Value,
 ) -> ApiResult<Value> {
     let visible = who.allow(db, method, path, &body)?;
-    if !body["shard_key"].is_null() {
+    let inside = body["operations"].as_array().into_iter().flatten();
+    let inside = inside.filter_map(Value::as_object).flatten().any(|(_, o)| !o["shard_key"].is_null());
+    if inside || !body["shard_key"].is_null() {
         return Err(bad("`shard_key` is not supported"));
     }
     if let ["collections", _, "points", ..] = path {
         // Reads compute queries, writes compute documents.
-        crate::models::fill(&mut body, only_reads(method, &path.join("/")))?;
+        crate::models::fill(&mut body, only_reads(method, path))?;
     }
     let mut answer = route(db, method, path, args, body)?;
     if let Some(names) = visible {

@@ -157,6 +157,48 @@ impl Vector {
     }
 }
 
+/// Stored JSON has at most this many levels. The reader has its own limit, and
+/// what cannot be read again must never be written.
+const LEVELS: usize = 100;
+
+/// Refuses JSON that is nested too deeply to be stored.
+pub fn check_depth(values: &[&Value]) -> ApiResult<()> {
+    let mut open: Vec<(&Value, usize)> = values.iter().map(|v| (*v, 1)).collect();
+    while let Some((v, level)) = open.pop() {
+        if level > LEVELS {
+            return Err(ApiError::BadRequest(format!("JSON may have at most {LEVELS} levels")));
+        }
+        match v {
+            Value::Array(a) => open.extend(a.iter().filter(|v| !v.is_number()).map(|v| (v, level + 1))),
+            Value::Object(o) => open.extend(o.values().map(|v| (v, level + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reads stored JSON. Older versions could write more levels than the usual limit.
+pub fn read_json<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Option<T> {
+    if let Ok(v) = serde_json::from_slice(raw) {
+        return Some(v);
+    }
+    let (mut level, mut deepest) = (0usize, 0);
+    for b in raw {
+        match b {
+            b'[' | b'{' => level += 1,
+            b']' | b'}' => level = level.saturating_sub(1),
+            _ => {}
+        }
+        deepest = deepest.max(level);
+    }
+    if deepest > 2000 {
+        return None;
+    }
+    let mut reader = serde_json::Deserializer::from_slice(raw);
+    reader.disable_recursion_limit();
+    serde::Deserialize::deserialize(&mut reader).ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct Point {
     pub id: PointId,
@@ -206,7 +248,7 @@ impl Point {
             b.as_chunks::<4>().0.iter().copied()
         }
         let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().ok()?) as usize;
-        let payload = serde_json::from_slice(take(&mut b, n)?).ok()?;
+        let payload = read_json(take(&mut b, n)?)?;
         let mut vectors = Vec::new();
         while !b.is_empty() {
             let kind = take(&mut b, 1)?[0];

@@ -3,12 +3,12 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
-use grauri::access::{Keys, Secure, Tls};
+use grauri::access::{only_reads, Keys, Secure, Tls, READ_LIMIT};
 use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
-use grauri::relay::{Relay, RETRY};
+use grauri::relay::{parts_of, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, copy, db::Db, grpc, models, s3, snapshot, Error};
+use grauri::{api, copy, db::Db, grpc, models, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,6 +25,10 @@ struct App {
     limit: usize,
 }
 
+/// Values of JSON that may be in work at the same time.
+static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12_000_000);
+/// Files that are being downloaded.
+static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -48,6 +52,20 @@ fn elsewhere(tried: &'static str) -> Response {
     let mut r = reply(StatusCode::SERVICE_UNAVAILABLE, &body);
     r.headers_mut().insert(RETRY, header::HeaderValue::from_static(tried));
     r
+}
+
+/// Without an API key, any page in a browser could send requests to this server.
+fn from_a_website(r: &Request<Body>) -> bool {
+    let text = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok());
+    let host = text("host").unwrap_or_default();
+    let foreign = matches!(text("sec-fetch-site"), Some("cross-site" | "same-site"))
+        || text("origin").is_some_and(|o| o.split_once("://").map_or(o, |x| x.1) != host);
+    let browser = text("sec-fetch-site").is_some() || text("origin").is_some();
+    // A foreign name can be made to point at this computer.
+    let name =
+        host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |x| x.0);
+    let own = name == "localhost" || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
+    foreign || (browser && !own)
 }
 
 /// The dashboard. It uses the REST interface with the key of the person.
@@ -111,17 +129,23 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
+    let parts = parts_of(&path);
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    // Without the body first: it is only read for those who may send it.
+    if let Err(e) = who.allow(&app.db, &method, &parts, &Value::Null) {
+        return refuse(e);
+    }
+    if app.keys.full.is_none() && from_a_website(&req) {
+        let m = "requests of other websites are refused. Set an API key to use a browser under this name";
+        return refuse(ApiError::Forbidden(m.into()));
+    }
+    if path == "/metrics" {
+        return metrics(&app).into_response();
+    }
+    let limit = if only_reads(&method, &parts) { app.limit.min(READ_LIMIT) } else { app.limit };
     let file =
         path.contains("/snapshots/") && (method == "GET" || (method == "POST" && path.ends_with("/upload")));
-    if file || path == "/metrics" {
-        let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
-        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if let Err(e) = who.allow(&app.db, &method, &parts, &Value::Null) {
-            return refuse(e);
-        }
-        if !file {
-            return metrics(&app).into_response();
-        }
+    if file {
         return snapshot_file(app, req, &path, start).await;
     }
     let args: Vec<(String, String)> = req
@@ -132,9 +156,19 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         .filter_map(|p| p.split_once('='))
         .map(|(k, v)| (decode(k), decode(v)))
         .collect();
-    let Ok(bytes) = to_bytes(req.into_body(), app.limit).await else {
-        let msg = format!("request body is larger than {} bytes", app.limit);
-        return reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": msg}}));
+    let too_large = |m: String| reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": m}}));
+    let Ok(bytes) = to_bytes(req.into_body(), limit).await else {
+        return too_large(format!("the request is incomplete or larger than {limit} bytes"));
+    };
+    // Every value takes 32 bytes or more in memory, however short its text is.
+    let values = bytes.iter().filter(|b| matches!(b, b',' | b'[' | b'{')).count();
+    if values > if limit == app.limit { 8_000_000 } else { 1_000_000 } {
+        return too_large("the request has too many values; send it in parts".into());
+    }
+    // Large requests wait for each other.
+    let _room = match values {
+        0..100_000 => None,
+        n => ROOM.acquire_many(n as u32).await.ok(),
     };
     let work = app.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -183,30 +217,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     reply(code, &json!({"status": {"error": msg}, "time": time}))
 }
 
-/// A file, read piece by piece while it is sent.
-struct FileBody(tokio::sync::mpsc::Receiver<std::io::Result<axum::body::Bytes>>);
-
-impl FileBody {
-    fn open(path: &std::path::Path) -> std::io::Result<(FileBody, u64)> {
-        let mut f = std::fs::File::open(path)?;
-        let size = f.metadata()?.len();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::task::spawn_blocking(move || loop {
-            let mut part = vec![0; 256 << 10];
-            let sent = match std::io::Read::read(&mut f, &mut part) {
-                Ok(0) => return,
-                Ok(n) => {
-                    part.truncate(n);
-                    tx.blocking_send(Ok(part.into()))
-                }
-                Err(e) => tx.blocking_send(Err(e)),
-            };
-            if sent.is_err() {
-                return;
-            }
-        });
-        Ok((FileBody(rx), size))
-    }
+/// A file, read piece by piece while it is sent. Nothing waits for slow clients.
+struct FileBody {
+    file: tokio::fs::File,
+    part: Vec<u8>,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl hyper::body::Body for FileBody {
@@ -217,7 +232,19 @@ impl hyper::body::Body for FileBody {
         mut self: std::pin::Pin<&mut Self>,
         c: &mut std::task::Context,
     ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
-        self.0.poll_recv(c).map(|part| part.map(|p| p.map(hyper::body::Frame::data)))
+        use std::task::Poll;
+        let me = &mut *self;
+        me.part.resize(128 << 10, 0);
+        let mut space = tokio::io::ReadBuf::new(&mut me.part);
+        match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut me.file), c, &mut space) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) if space.filled().is_empty() => Poll::Ready(None),
+            Poll::Ready(Ok(())) => {
+                let part = axum::body::Bytes::copy_from_slice(space.filled());
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(part))))
+            }
+        }
     }
 }
 
@@ -232,9 +259,24 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
     };
     if req.method() == "GET" {
         let found = snapshot::path(&app.db, collection.as_deref(), file).ok();
-        let Some((data, size)) = found.and_then(|p| FileBody::open(&p).ok()) else {
+        let Some(found) = found else {
             return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
         };
+        let Ok(_slot) = DOWNLOADS.try_acquire() else {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many downloads at once; try again later".into(),
+            );
+        };
+        let opened = async {
+            let file = tokio::fs::File::open(&found).await?;
+            let size = file.metadata().await?.len();
+            Ok::<_, std::io::Error>((file, size))
+        };
+        let Ok((file, size)) = opened.await else {
+            return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
+        };
+        let data = FileBody { file, part: Vec::new(), _slot };
         let head = [
             (header::CONTENT_TYPE, "application/octet-stream".into()),
             (header::CONTENT_LENGTH, size.to_string()),
@@ -356,18 +398,17 @@ fn fail(message: impl std::fmt::Display, code: i32) -> ! {
 async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Option<Arc<Ha>>) {
     let listener = tokio::net::TcpListener::bind(address).await;
     let listener = listener.unwrap_or_else(|e| fail(format!("cannot listen on {address}: {e}"), 2));
-    let served = match tls {
+    match tls {
         Some(tls) => {
             let secure = Secure::new(listener, tls).expect("listener has an address");
-            axum::serve(secure, router).with_graceful_shutdown(stop(ha)).await
+            server::run(secure, router, stop(ha)).await
         }
         None => {
             // Without this, small answers wait 40 ms for the client.
             let quick = listener.tap_io(|s| drop(s.set_nodelay(true)));
-            axum::serve(quick, router).with_graceful_shutdown(stop(ha)).await
+            server::run(quick, router, stop(ha)).await
         }
-    };
-    served.expect("server failed");
+    }
 }
 
 #[tokio::main]
@@ -471,7 +512,7 @@ async fn main() {
         app.db.names().len(),
         start.elapsed()
     );
-    let relay = ha.clone().map(|ha| Relay::new(ha, keys.clone(), false));
+    let relay = ha.clone().map(|ha| Relay::new(app.db.clone(), ha, keys.clone(), false, limit));
     let grpc = grpc::router(app.db.clone(), limit, keys, count);
     let mut rest = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
     if let Some(relay) = relay {

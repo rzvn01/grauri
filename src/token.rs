@@ -82,6 +82,11 @@ impl Token {
             exp if exp.as_f64().is_some_and(|e| e + LEEWAY as f64 > now as f64) => {}
             _ => return Err("the token has expired".into()),
         }
+        match &claims["nbf"] {
+            Value::Null => {}
+            from if from.as_f64().is_some_and(|f| f <= now as f64 + LEEWAY as f64) => {}
+            _ => return Err("the token is not valid yet".into()),
+        }
         Token::from_claims(&claims).ok_or_else(damaged)
     }
 
@@ -144,11 +149,16 @@ impl Token {
         let refuse = |what: &str| Err(ApiError::Forbidden(format!("this token does not allow {what}")));
         let names = match &self.scope {
             Scope::Manage => return Ok(None),
-            Scope::Read if only_reads(method, &path.join("/")) => return Ok(None),
+            Scope::Read if only_reads(method, path) => return Ok(None),
             Scope::Read => return refuse("changes"),
             Scope::Collections(names) => names,
         };
         let (name, need) = match (method, path) {
+            ("GET", ["collections", c, "aliases"]) if names.contains_key(*c) => {
+                return Ok(Some(names.keys().map(String::as_str).collect()));
+            }
+            // Version and names of models, for the dashboard.
+            ("GET", ["info"]) => return Ok(None),
             ("GET", ["collections"] | ["aliases"]) => {
                 return Ok(Some(names.keys().map(String::as_str).collect()));
             }
@@ -161,7 +171,7 @@ impl Token {
             ("PUT", ["collections", _, "snapshots", "recover"]) => return refuse("replacing a collection"),
             ("POST", ["collections", _, "snapshots", "upload"]) => return refuse("replacing a collection"),
             (_, ["collections", c, "snapshots" | "index" | "vectors", ..]) => (*c, Right::Write),
-            (_, ["collections", c, ..]) if only_reads(method, &path.join("/")) => (*c, Right::Read),
+            (_, ["collections", c, ..]) if only_reads(method, path) => (*c, Right::Read),
             (_, ["collections", c, "points", ..]) => (*c, Right::Points),
             _ => return refuse("this request"),
         };

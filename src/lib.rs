@@ -21,6 +21,7 @@ pub mod models;
 mod query;
 pub mod relay;
 pub mod s3;
+pub mod server;
 pub mod snapshot;
 mod text;
 pub mod token;

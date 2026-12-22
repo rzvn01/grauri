@@ -26,6 +26,6 @@ spec:
       authorization:
         credentials:
           name: {{ include "grauri.secret" . }}
-          key: api-key
+          key: {{ .Values.serviceMonitor.keyName }}
       {{- end }}
 {{- end }}

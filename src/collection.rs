@@ -191,6 +191,29 @@ impl Inner {
         Ok(())
     }
 
+    /// Checks a point that comes from a file. Vectors of unknown names are ignored.
+    pub fn check_point(&self, p: &Point) -> ApiResult<()> {
+        for (name, v) in &p.vectors {
+            let fits = match (v, self.dense.get(name), self.multi.get(name), self.sparse.get(name)) {
+                (Vector::Dense(v), Some(d), ..) => v.len() == d.params.size,
+                (Vector::Multi(n, v), _, Some(x), _) => *n == x.params.size && v.len().is_multiple_of(*n),
+                (Vector::Sparse(i, v), .., Some(_)) => {
+                    i.len() == v.len() && i.windows(2).all(|w| w[0] < w[1])
+                }
+                (_, None, None, None) => true,
+                _ => false,
+            };
+            let numbers = match v {
+                Vector::Dense(v) | Vector::Multi(_, v) | Vector::Sparse(_, v) => v,
+            };
+            if !fits || numbers.iter().any(|x| !x.is_finite()) {
+                let m = format!("the vector `{name}` of the point {} does not fit the settings", p.id.json());
+                return Err(ApiError::BadRequest(m));
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_size(&self, name: &str, v: &[f32]) -> ApiResult<()> {
         check(self.dense.get(name).ok_or_else(|| unknown(name))?.params.size, v.len())
     }
@@ -910,6 +933,12 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
 /// Settings that change resource use but not results are accepted and reported.
 pub fn ignored_settings(config: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    let named = config["vectors"].as_object().into_iter().flat_map(|o| o.values());
+    if config["quantization_config"].is_object()
+        && named.chain([&config["vectors"]]).any(|v| v["multivector_config"].is_object())
+    {
+        out.push("quantization_config: multi-vectors are not compressed".to_string());
+    }
     let mut check = |at: &str, v: &Value| {
         let q = &v["quantization_config"];
         if q["product"].is_object() {

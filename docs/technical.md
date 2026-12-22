@@ -139,7 +139,7 @@ The Python packages are in `tests/requirements.txt`. The GitHub workflow runs th
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.8.1 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
@@ -175,6 +175,6 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | Problem | Expression |
 | --- | --- |
 | No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
-| A pod is missing | `count(up == 1)` below the number of pods for 10 minutes |
+| A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
 | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
 | The volume is nearly full | `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > 0.85` |

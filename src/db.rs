@@ -7,7 +7,7 @@ use crate::follow::Follower;
 use crate::frame;
 use crate::ha::Ha;
 use crate::index::Field;
-use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
+use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -71,6 +71,8 @@ struct Restore {
 impl Restore {
     /// `raw` is the point in encoded form.
     fn add(&mut self, db: &Db, p: Point, raw: Vec<u8>) -> ApiResult<()> {
+        self.collection.inner.read().check_point(&p)?;
+        check_depth(&p.payload.values().collect::<Vec<_>>())?;
         self.size += raw.len();
         self.ops.push(Op::Put(point_key(self.collection.number, p.id), raw));
         self.collection.inner.write().apply(Change::Put(p));
@@ -169,9 +171,9 @@ impl Contents {
     /// Entries arrive in key order, settings before points.
     fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
         if k == ALIASES {
-            self.aliases = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+            self.aliases = read_json(&v).ok_or_else(|| damaged(&k))?;
         } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
-            let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+            let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
             let c = Arc::new(Collection::new(&meta, cache).map_err(|_| damaged(&k))?);
             self.by_number.insert(c.number, c.clone());
             self.collections.insert(String::from_utf8_lossy(name).into_owned(), c);
@@ -349,6 +351,14 @@ fn merge(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     }
 }
 
+/// Paths into a payload come from the client.
+fn check_path(path: &str) -> ApiResult<()> {
+    if path.len() > 4096 || path.split('.').count() > 64 {
+        return Err(bad("a payload key may have at most 64 parts"));
+    }
+    Ok(())
+}
+
 fn set_at(root: &mut Map<String, Value>, path: &str, from: &Map<String, Value>) {
     let mut now = root;
     for part in path.split('.') {
@@ -362,6 +372,9 @@ fn set_at(root: &mut Map<String, Value>, path: &str, from: &Map<String, Value>) 
 }
 
 pub fn remove_at(root: &mut Map<String, Value>, path: &str) {
+    if check_path(path).is_err() {
+        return;
+    }
     if root.remove(path).is_some() {
         return;
     }
@@ -400,6 +413,9 @@ impl Update {
             }
             Update::Delete(sel) => {
                 Ok(sel.slots(inner).into_iter().map(|s| Change::Delete(inner.id(s))).collect())
+            }
+            Update::SetPayload { at: Some(path), .. } if check_path(&path).is_err() => {
+                check_path(&path).map(|()| Vec::new())
             }
             Update::SetPayload { payload, at, replace, to } => edit(&to, &|p| match &at {
                 _ if replace => p.payload = payload.clone(),
@@ -471,7 +487,14 @@ impl Db {
 
     fn start_indexing(self: &Arc<Db>) -> Result<(), Error> {
         let weak = Arc::downgrade(self);
-        std::thread::Builder::new().name("indexer".into()).spawn(move || index_loop(weak))?;
+        std::thread::Builder::new().name("indexer".into()).spawn(move || {
+            // One damaged collection must not stop the index of all others.
+            let run = || index_loop(weak.clone());
+            while std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                eprintln!("the indexer failed; starting it again");
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        })?;
         Ok(())
     }
 
@@ -535,7 +558,7 @@ impl Db {
             } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
                 let name = String::from_utf8_lossy(name).into_owned();
                 if only.is_none_or(|o| o == name) {
-                    let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+                    let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
                     let number = meta["number"].as_u64().ok_or_else(|| damaged(&k))?;
                     found.insert(number, (to.map_or(name, String::from), meta));
                 }
@@ -736,7 +759,7 @@ impl Db {
             old.into_iter().for_each(|c| *c.dropped.lock() = true);
             return Ok(());
         };
-        let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(k))?;
+        let meta: Value = read_json(&v).ok_or_else(|| damaged(k))?;
         let number = meta["number"].as_u64().unwrap_or(0);
         self.used(number);
         let Some(c) = old.as_ref().filter(|c| c.number == number) else {
@@ -782,6 +805,7 @@ impl Db {
 
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
         check_name(name)?;
+        check_depth(&[&config])?;
         let mut last = self.admin.lock();
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
@@ -819,6 +843,7 @@ impl Db {
                 }
             }
         }
+        check_depth(&[&config])?;
         let (dense, _) = parse_config(&config)?;
         *c.config.write() = config;
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -970,7 +995,7 @@ impl Db {
             } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
                 let name = String::from_utf8_lossy(name).into_owned();
                 if only.as_ref().is_none_or(|o| *o == name) {
-                    let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+                    let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
                     metas.insert(meta["number"].as_u64().ok_or_else(|| damaged(&k))?, (name, v));
                 }
             } else {
@@ -1134,6 +1159,7 @@ impl Db {
                         "Wrong input: Collection `{name}` already exists!"
                     )));
                 }
+                check_name(&name)?;
                 aliases.insert(name, to);
             } else if let Some(x) = a.get("delete_alias") {
                 let name = text(&x["alias_name"])?;
@@ -1141,7 +1167,9 @@ impl Db {
             } else if let Some(x) = a.get("rename_alias") {
                 let old = text(&x["old_alias_name"])?;
                 let to = aliases.remove(&old).ok_or_else(|| missing(&old))?;
-                aliases.insert(text(&x["new_alias_name"])?, to);
+                let new = text(&x["new_alias_name"])?;
+                check_name(&new)?;
+                aliases.insert(new, to);
             } else {
                 return Err(bad("unknown alias action"));
             }
@@ -1153,6 +1181,8 @@ impl Db {
 
     /// `spec` is None to remove the entry.
     pub fn set_schema(&self, name: &str, field: &str, spec: Option<&Value>) -> ApiResult<u64> {
+        check_path(field)?;
+        check_depth(&spec.into_iter().collect::<Vec<_>>())?;
         let new = spec.map(Field::new).transpose()?;
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
@@ -1179,6 +1209,11 @@ impl Db {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let changes = update.changes(&c.inner.read())?;
+        for x in &changes {
+            if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
+                check_depth(&p.payload.values().collect::<Vec<_>>())?;
+            }
+        }
         if !changes.is_empty() {
             let ops = changes.iter().map(|x| match x {
                 Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
@@ -1201,7 +1236,8 @@ fn index_loop(db: Weak<Db>) {
         let all: Vec<_> = db.collections.read().values().cloned().collect();
         drop(db);
         for c in all {
-            if !c.inner.write().index_reserve() {
+            // Waiting for the lock would hold up new searches behind a long one.
+            if !c.inner.try_write().is_some_and(|mut inner| inner.index_reserve()) {
                 continue;
             }
             loop {
@@ -1211,7 +1247,13 @@ fn index_loop(db: Weak<Db>) {
                 if *dropped || done.is_empty() {
                     break;
                 }
-                c.inner.write().index_commit(done);
+                loop {
+                    if let Some(mut inner) = c.inner.try_write_for(Duration::from_millis(5)) {
+                        inner.index_commit(done);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
