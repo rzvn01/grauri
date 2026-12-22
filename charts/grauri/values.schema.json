@@ -29,6 +29,11 @@
         "existingClaim": {"type": "string"}
       }
     },
+    "models": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"existingClaim": {"type": "string"}}
+    },
     "cache": {
       "type": "object",
       "additionalProperties": false,

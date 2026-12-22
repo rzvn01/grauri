@@ -113,6 +113,10 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if .Values.models.existingClaim }}
+            - name: GRAURI_MODELS
+              value: /models
+            {{- end }}
             {{- if .Values.cache.nodeDiskSize }}
             - name: GRAURI_CACHE
               value: /cache
@@ -173,6 +177,11 @@ spec:
               mountPath: /tls
               readOnly: true
             {{- end }}
+            {{- if .Values.models.existingClaim }}
+            - name: models
+              mountPath: /models
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -186,6 +195,12 @@ spec:
         - name: backup-ca
           configMap:
             name: {{ . }}
+        {{- end }}
+        {{- with .Values.models.existingClaim }}
+        - name: models
+          persistentVolumeClaim:
+            claimName: {{ . }}
+            readOnly: true
         {{- end }}
         {{- with .Values.tlsSecret }}
         - name: tls

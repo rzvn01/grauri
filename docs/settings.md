@@ -13,6 +13,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
 | `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
 | `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space |
+| `GRAURI_MODELS` | `models.existingClaim` | empty | Directory with embedding models, see [Technical notes](technical.md#models-in-the-server) |
 | `GRAURI_BACKUP_URL` | `backup.url` | empty | Turns on backups: `https://server/bucket/folder`, or `http://` in a trusted network. The folder is required and must belong to this installation alone |
 | `GRAURI_BACKUP_ACCESS_KEY` | Secret | empty | S3 access key. It needs to read, write, list and delete objects in the folder |
 | `GRAURI_BACKUP_SECRET_KEY` | Secret | empty | S3 secret key |

@@ -276,7 +276,7 @@ pub fn embed(v: &Value, query: bool) -> ApiResult<Vector> {
     let model = v["model"].as_str().unwrap_or_default().to_lowercase();
     if model != "qdrant/bm25" && model != "bm25" {
         return Err(bad(format!(
-            "the model `{model}` is not supported; the server can only compute `qdrant/bm25`"
+            "the model `{model}` is not available; besides `qdrant/bm25`, the server has the models in GRAURI_MODELS"
         )));
     }
     let o = &v["options"];

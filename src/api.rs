@@ -1,5 +1,5 @@
 //! HTTP routes, compatible with the REST interface of Qdrant.
-use crate::access::Access;
+use crate::access::{only_reads, Access};
 use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{Collection, Db, Mode, Selector, Update};
@@ -147,11 +147,15 @@ pub fn handle(
     method: &str,
     path: &[&str],
     args: &[(String, String)],
-    body: Value,
+    mut body: Value,
 ) -> ApiResult<Value> {
     let visible = who.allow(db, method, path, &body)?;
     if !body["shard_key"].is_null() {
         return Err(bad("`shard_key` is not supported"));
+    }
+    if let ["collections", _, "points", ..] = path {
+        // Reads compute queries, writes compute documents.
+        crate::models::fill(&mut body, only_reads(method, &path.join("/")))?;
     }
     let mut answer = route(db, method, path, args, body)?;
     if let Some(names) = visible {

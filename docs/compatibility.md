@@ -21,14 +21,14 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector, slice |
 | Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
 | Access | API key, read-only key, and tokens (JWT) with the same claims |
-| Text to vector | The model `qdrant/bm25`, computed by the server |
+| Text to vector | `qdrant/bm25` and embedding models of the BERT family, computed by the server |
 
 ## Not supported
 
 These requests get an error that names the feature:
 
 - Splitting a collection across nodes, shard keys and moving shards
-- Models other than `qdrant/bm25`
+- Models for images, and models of other kinds than BERT, RoBERTa and XLM-RoBERTa
 
 ## Differences
 

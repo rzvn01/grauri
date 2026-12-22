@@ -29,6 +29,10 @@ storage:
 # Empty keeps them on the data volume; a size puts them on the disk of the node.
 cache:
   nodeDiskSize: ""
+# Embedding models that turn texts into vectors in the server. The claim holds one folder per model.
+# Every pod loads the models it uses, so raise the memory limit by about twice the size of the model.
+models:
+  existingClaim: ""
 # Backups to S3 (AWS, NetApp, SeaweedFS and others). Only data that is not in the bucket yet is uploaded.
 backup:
   # https://server/bucket/folder. The folder must belong to this installation alone. Empty: no backups.

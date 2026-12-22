@@ -8,7 +8,7 @@ use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, copy, db::Db, grpc, s3, snapshot, Error};
+use grauri::{api, copy, db::Db, grpc, models, s3, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -394,6 +394,12 @@ async fn main() {
         let s3 = s3::S3::new(settings).unwrap_or_else(|e| fail(format!("GRAURI_BACKUP_URL: {e}"), 2));
         Backup::new(s3, every, keep, tokio::runtime::Handle::current())
     });
+    if let Some(models) = env("GRAURI_MODELS") {
+        match models::set_directory(models.clone().into()) {
+            Ok(names) => println!("models: {}", names.join(", ")),
+            Err(e) => fail(format!("GRAURI_MODELS: {models}: {e}"), 2),
+        }
+    }
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();

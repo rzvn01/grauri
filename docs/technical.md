@@ -145,3 +145,21 @@ docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri copy http://qdrant:6333 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
 
 A snapshot of Qdrant can be moved the same way: start a temporary Qdrant with it (`qdrant --snapshot <file>:<collection>`) and copy from there.
+
+## Models in the server
+
+Grauri can turn texts into vectors itself. Put each model into its own folder in the directory `GRAURI_MODELS`, for example `multilingual-minilm` or `intfloat/multilingual-e5-small`. The folder needs `config.json`, `tokenizer.json` and `model.safetensors`, as published on Hugging Face. `sentence_bert_config.json`, `1_Pooling/config.json` and `config_sentence_transformers.json` are used if they exist: they set the longest text, how words are combined, and texts such as `query: ` that some models expect.
+
+Then send texts in place of vectors:
+
+```python
+from qdrant_client import QdrantClient, models
+
+client = QdrantClient(url="http://localhost:6333", cloud_inference=True)
+text = lambda t: models.Document(text=t, model="multilingual-minilm")
+client.create_collection("docs", vectors_config=models.VectorParams(size=384, distance=models.Distance.COSINE))
+client.upsert("docs", [models.PointStruct(id=1, vector=text("The machine stopped without warning"))])
+client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
+```
+
+BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors, one request at a time; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
