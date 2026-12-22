@@ -1,0 +1,30 @@
+# Settings
+
+Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files and the request size are checked at start; a wrong value stops the process with a message.
+
+| Variable | Helm value | Default | Meaning |
+| --- | --- | --- | --- |
+| `GRAURI_DATA` | fixed `/data` | `./data` (image: `/data`) | Directory for all data and snapshots |
+| `GRAURI_API_KEY` | Secret, `api-key` | empty | Key for all requests, sent as `api-key` or `Authorization: Bearer`. Without it, everyone has full access |
+| `GRAURI_READ_ONLY_API_KEY` | Secret, `read-only-api-key` | empty | A second key that can search and read but not change anything. Needs `GRAURI_API_KEY` |
+| `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY` |
+| `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
+| `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections. It is emptied and filled again at every start, so a local disk is a good place |
+| `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Uploaded snapshots are not limited |
+| `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
+| `GRAURI_GRPC_ADDRESS` | fixed | `0.0.0.0:6334` | Address of the gRPC interface |
+
+Certificate files are checked every minute. A renewed certificate is used for new connections without a restart; incomplete files are ignored and logged.
+
+`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs one of the keys.
+
+## Collections
+
+These settings of a collection have an effect. Other settings of Qdrant are accepted and listed under `warnings` in the collection info where they make a difference.
+
+| Setting | Effect |
+| --- | --- |
+| `quantization_config`, or `on_disk: true` on a vector | One byte per dimension stays in memory, originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
+| `hnsw_config.m`, `hnsw_config.ef_construct` | Size and quality of the index. Defaults 16 and 100. `m: 0` turns the index off, for example during a large import; a later change builds it. With `m: 0`, `payload_m` is used as `m` |
+| `hnsw_config.full_scan_threshold` | Vector data up to this many KiB is compared completely instead of using the index. Default 65536 |
+| `params.hnsw_ef` in a search | Higher finds more of the true neighbours and takes longer. Default 200 |

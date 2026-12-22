@@ -1,0 +1,52 @@
+# Grauri
+
+A vector database that keeps its data safe on network file systems (NFS). It speaks the REST and gRPC interfaces of Qdrant 1.20, so existing clients and frameworks work without changes.
+
+*Grauri* is Romanian for starlings. In a flock, each bird follows its nearest neighbours.
+
+## Features
+
+- Runs on NFS, on block storage and on local disks, with one small container
+- Every acknowledged write is on the server's disk; a second instance that takes over locks the first one out
+- Vector search (HNSW), sparse vectors, multi-vectors (ColBERT), BM25 text search and hybrid queries
+- Filters on payload fields, grouping, facets, recommendations, MMR and score formulas
+- One byte per dimension in memory for large collections, with originals on disk
+- TLS, a second API key that can only read, snapshots and Prometheus metrics
+
+Grauri runs as a single instance. It has no cluster mode and no web dashboard.
+
+## Try it
+
+```sh
+git clone https://github.com/rzvn01/grauri.git
+cd grauri
+docker compose up
+```
+
+```python
+from qdrant_client import QdrantClient, models
+
+client = QdrantClient("http://localhost:6333")
+client.create_collection("test", vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE))
+client.upsert("test", [models.PointStruct(id=1, vector=[0.1, 0.9, 0.2], payload={"city": "Cluj"})], wait=True)
+print(client.query_points("test", query=[0.2, 0.8, 0.1]).points)
+```
+
+This setup has no API key, so keep it on your own computer.
+
+## Install
+
+- Kubernetes: `helm install grauri charts/grauri`, with the options in [values.yaml](charts/grauri/values.yaml)
+- [All settings](docs/settings.md)
+- [What works and what differs from Qdrant](docs/compatibility.md)
+- [Technical notes](docs/technical.md): storage, memory, backups and limits
+
+## Development
+
+`cargo test` runs the unit tests. The [technical notes](docs/technical.md#tests) describe the crash tests on real NFS and the comparison with Qdrant.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## Licence
+
+[Apache License 2.0](LICENSE). Grauri is an independent project and not affiliated with Qdrant Solutions GmbH. [NOTICE](NOTICE) lists the files that come from Qdrant.

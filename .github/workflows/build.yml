@@ -1,0 +1,105 @@
+name: Build Grauri
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      reference:
+        image: qdrant/qdrant:v1.20.3
+        env:
+          QDRANT__TELEMETRY_DISABLED: "true"
+        ports: ["6333:6333", "6334:6334"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+          cargo build --release
+      - name: Compare with Qdrant
+        run: |
+          pip install -q -r tests/requirements.txt
+          export GRAURI_ADDRESS=127.0.0.1:7333 GRAURI_GRPC_ADDRESS=127.0.0.1:7334 GRAURI_DATA="$RUNNER_TEMP/data"
+          target/release/grauri & sleep 2
+          python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
+          GRPC=1 python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
+          QUANTIZED=1 python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
+          python tests/compat/snapshots.py http://127.0.0.1:7333
+          python tests/integrations/frameworks.py http://127.0.0.1:7333
+          kill %1
+          python tests/compat/secure.py target/release/grauri
+        env:
+          HAYSTACK_TELEMETRY_ENABLED: "False"
+          MEM0_TELEMETRY: "False"
+      - name: Crash tests on NFS
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nfs-kernel-server nfs-common iptables > /dev/null
+          sudo bash tests/nfs/setup.sh
+          for mode in kill points takeover; do sudo python3 tests/nfs/torture.py target/release/torture $mode 60 3; done
+          sudo mkdir /mnt/node2/api
+          sudo "$(command -v python)" tests/compat/crash.py target/release/grauri /mnt/node2/api 60
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+      - run: |
+          helm lint --strict charts/grauri
+          helm template grauri charts/grauri > /dev/null
+          helm lint --strict charts/grauri -f charts/grauri/ci/example-values.yaml
+          helm template grauri charts/grauri -f charts/grauri/ci/example-values.yaml > /dev/null
+          helm package charts/grauri --destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grauri-chart
+          path: dist/*.tgz
+  image:
+    needs: [test, chart]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build container
+        run: docker build --pull --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "ghcr.io/$GITHUB_REPOSITORY:$GITHUB_SHA" .
+      - name: Try it
+        run: |
+          docker run -d --name try --read-only --cap-drop ALL -v try:/data -p 7333:6333 "ghcr.io/$GITHUB_REPOSITORY:$GITHUB_SHA"
+          sleep 2
+          curl -sSf -X PUT localhost:7333/collections/a -H 'content-type: application/json' -d '{"vectors":{"size":2,"distance":"Dot"}}'
+          docker restart try && sleep 2 && curl -sSf localhost:7333/collections/a
+      - name: Publish image
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          docker push "$image:$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/tags/v*) tag="${GITHUB_REF#refs/tags/v}" ;;
+            *) tag=main ;;
+          esac
+          docker tag "$image:$GITHUB_SHA" "$image:$tag"
+          docker push "$image:$tag"

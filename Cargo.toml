@@ -1,6 +1,6 @@
 [package]
 name = "grauri"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vector database designed for network file systems"
@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tonic = "0.14"
 tonic-prost = "0.14"
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }
 crc32fast = "1"
 rust-stemmers = "1"

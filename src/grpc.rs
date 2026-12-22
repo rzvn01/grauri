@@ -717,10 +717,10 @@ fn operation(o: PointsUpdateOperation) -> Result<Json, Status> {
 // ---------- collections ----------
 
 fn hnsw(h: Option<HnswConfigDiff>) -> Json {
-    h.map_or(
-        Json::Null,
-        |h| json!({"m": h.m, "ef_construct": h.ef_construct, "full_scan_threshold": h.full_scan_threshold}),
-    )
+    h.map_or(Json::Null, |h| {
+        json!({"m": h.m, "ef_construct": h.ef_construct, "full_scan_threshold": h.full_scan_threshold,
+            "payload_m": h.payload_m})
+    })
 }
 
 fn quantization(q: Option<QuantizationConfig>) -> Result<Json, Status> {
@@ -792,6 +792,7 @@ fn to_hnsw(h: &Json) -> Option<HnswConfigDiff> {
         m: h["m"].as_u64(),
         ef_construct: h["ef_construct"].as_u64(),
         full_scan_threshold: h["full_scan_threshold"].as_u64(),
+        payload_m: h["payload_m"].as_u64(),
         ..HnswConfigDiff::default()
     })
 }
@@ -1315,7 +1316,7 @@ impl qdrant_server::Qdrant for Service {
 }
 
 /// All services as one router. Keys are checked before a request is read.
-pub fn router(db: Arc<Db>, limit: usize, keys: Keys) -> axum::Router {
+pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
     let s = Service { db };
     let points = points_server::PointsServer::new(s.clone())
         .max_decoding_message_size(limit)
@@ -1331,10 +1332,13 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys) -> axum::Router {
             Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
         };
         async move {
-            match refused {
-                Some(status) => status.into_http(),
+            let answer = match refused {
+                Some(status) => return status.into_http(),
                 None => next.run(r).await,
-            }
+            };
+            // Errors come as a header; a stream that starts well has none.
+            count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));
+            answer
         }
     };
     tonic::service::Routes::new(qdrant_server::QdrantServer::new(s.clone()))

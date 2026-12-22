@@ -513,10 +513,11 @@ impl Inner {
                 }
                 let mut hits = top.finish();
                 if rescore {
-                    let mut slots: Vec<u32> = hits.iter().map(|h| h.1).collect();
-                    slots.sort_unstable();
+                    let slots: Vec<u32> = hits.iter().map(|h| h.1).collect();
                     let mut best = Top::new(k);
-                    d.each(slots.into_iter(), |s, row| best.add(Hit(metric.sim(&q, row), s)));
+                    for (s, row) in slots.iter().zip(d.few(&slots)) {
+                        best.add(Hit(metric.sim(&q, &row), *s));
+                    }
                     hits = best.finish();
                 }
                 Ok(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect())
@@ -608,11 +609,24 @@ impl Inner {
         }
     }
 
+    /// Builds the index again where its settings changed.
+    pub fn change_index(&mut self, new: &BTreeMap<String, Params>) {
+        for (name, d) in &mut self.dense {
+            let Some(p) = new.get(name) else { continue };
+            d.params.full_scan = p.full_scan;
+            if (p.m, p.ef_construct) != (d.params.m, d.params.ef_construct) {
+                (d.params.m, d.params.ef_construct) = (p.m, p.ef_construct);
+                d.graph = crate::hnsw::Hnsw::new(p.m, p.ef_construct);
+                d.indexed = 0;
+            }
+        }
+    }
+
     /// Reserves graph nodes for vectors that are not indexed yet.
     pub fn index_reserve(&mut self) -> bool {
         let total = self.slots.len();
         let mut any = false;
-        for d in self.dense.values_mut() {
+        for d in self.dense.values_mut().filter(|d| d.params.m > 0) {
             if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= INDEX_FROM / 4) {
                 d.graph.grow(total);
                 any = true;
@@ -767,8 +781,9 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
     Ok(Params {
         size: size.ok_or_else(|| bad("vector size must be between 1 and 65536".into()))? as usize,
         distance: Distance::parse(name).ok_or_else(|| bad(format!("unknown distance `{name}`")))?,
+        // Zero turns the index off, or leaves it to `payload_m`. One index serves both here.
         m: match own("m", 16) {
-            0 => return Err(bad("hnsw m = 0 is not supported".into())),
+            0 => own("payload_m", 0).min(128),
             m => m.min(128),
         },
         ef_construct: own("ef_construct", 100).clamp(4, 4096),

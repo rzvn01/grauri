@@ -1,0 +1,88 @@
+# Technical notes
+
+All settings are in [settings.md](settings.md), differences to Qdrant in [compatibility.md](compatibility.md).
+
+## Storage
+
+NFS differs from a local disk in three ways: writes can be lost between the client's memory and the server, two machines can open the same files, and writing through memory maps fails without an error. Grauri is built around these.
+
+1. A write goes to an append-only log and is synced. Writes that arrive together are synced together.
+2. After the sync, Grauri reads the file `OWNER` again. If another instance has taken over, the write is refused and the process stops. Only then is the write acknowledged.
+3. When the log reaches 64 MiB, its changes are written as an immutable, sorted segment. Segments of similar size are merged.
+4. A manifest lists the current segments and the log. Each version is created with a hard link, which fails on the server if that version exists, so two instances can never both publish.
+
+At start, an instance claims the directory with a new manifest version, writes its token to `OWNER` and then reads the log. Everything the previous instance acknowledged was synced before, so it is found.
+
+All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file.
+
+After a failed write or sync, the process accepts no more writes until it is restarted, because the state of the file is unknown. Searches keep working. This also happens when the disk is full: free some space, then restart.
+
+## Running it
+
+- Run one instance per data directory. A second one takes over and the first one stops with exit code 4. This makes a failed node safe: start the instance elsewhere.
+- Exit code 3 means that the data could not be opened, 2 that a setting is wrong.
+- `/readyz` answers when all data is loaded. Searches are complete from the first moment; until the index is built again after a start, they compare more vectors and take longer.
+- On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
+
+## Memory
+
+Vectors, the index and payloads are in memory. Measured with one million points of 384 dimensions and four small payload fields:
+
+| | Memory of the process |
+| --- | --- |
+| Normal | 2.8 GB |
+| Quantized | 1.5 GB |
+
+Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
+
+A quantized collection keeps one byte per dimension in memory. Its original vectors are copied to the cache directory at start, so the data directory needs about twice the space unless `GRAURI_CACHE` is somewhere else.
+
+## Speed
+
+Measured on Kubernetes with NFS storage, 4 CPU cores, one million points of 384 dimensions, one client and 10 results per search. Times are the median seen by the client.
+
+| Search | Normal | Quantized | Found of the true top 10 |
+| --- | --- | --- | --- |
+| No filter | 3.6 ms | 3.4 ms | 99.8 % or more |
+| Filter that matches 0.1 % | 1.7 ms | 1.8 ms | 100 % |
+| The same without a payload index | 172 ms | 229 ms | 100 % |
+| Filter that matches 1 % | 18 ms | 13 ms | 100 % |
+| Filter that matches 10 % | 20 ms | 17 ms | 99.8 % or more |
+| Filter that matches 50 % | 6.0 ms | 5.0 ms | 99.9 % |
+
+Loading took about two minutes. The index was complete after 7 to 11 minutes; until then, searches are complete but slower. The process was ready 27 seconds after its pod was deleted.
+
+After a start, the first searches of a quantized collection are slower, because original vectors are read from the cache directory for the first time. A local disk for `GRAURI_CACHE` helps.
+
+Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. An index only suggests candidates; each is checked against the stored payload.
+
+## Backups
+
+Create a snapshot of a collection with `POST /collections/{name}/snapshots`. The file is in the data directory under `snapshots/{name}` and can be downloaded with `GET /collections/{name}/snapshots/{file}`. Copy it to another system.
+
+Restore it with `PUT /collections/{name}/snapshots/recover` and `{"location": "file:///data/snapshots/{name}/{file}"}`, or upload a file to `POST /collections/{name}/snapshots/upload` as the form field `snapshot`. The collection is replaced only when the whole file has been checked and stored.
+
+A storage snapshot of the whole volume works as well. Copying the directory with `cp` while Grauri runs does not.
+
+## Upgrades
+
+Take a snapshot, then change the version. Data written by an older version is read without a separate step. Going back to an older version is only safe with the snapshot.
+
+## Tests
+
+| Test | What it checks |
+| --- | --- |
+| `cargo test` | Units, damaged and incomplete files |
+| `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
+| `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
+| `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` saves memory in Grauri |
+| `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
+| `tests/compat/secure.py` | TLS, keys and certificate renewal |
+| `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
+| `tests/compat/soak.py` | Changes and checks data for hours or days |
+| `tests/compat/million.py` | Speed and accuracy with many points |
+| `tests/integrations/frameworks.py` | LangChain, LlamaIndex, Haystack and Mem0. The other files there run inside the containers of Dify, Flowise, n8n and Open WebUI |
+| `tests/clients` | The official clients for Go, Rust and JavaScript |
+
+The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every push.

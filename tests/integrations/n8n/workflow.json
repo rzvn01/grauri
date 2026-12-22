@@ -1,0 +1,27 @@
+[{
+  "id": "grauriWorkflow01", "name": "Grauri", "active": false, "settings": {"executionOrder": "v1"},
+  "nodes": [
+    {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [0, 0], "parameters": {}},
+    {"id": "2", "name": "Texts", "type": "n8n-nodes-base.set", "typeVersion": 3.4, "position": [100, 0],
+      "parameters": {"mode": "raw", "jsonOutput": "{\"text\": [\"the robot arm moves fast\", \"a belt carries the parts\", \"the sensor measures heat\"]}", "options": {}}},
+    {"id": "7", "name": "Split", "type": "n8n-nodes-base.splitOut", "typeVersion": 1, "position": [250, 0], "parameters": {"fieldToSplitOut": "text", "options": {}}},
+    {"id": "3", "name": "Insert", "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant", "typeVersion": 1, "position": [400, 0],
+      "parameters": {"mode": "insert", "qdrantCollection": {"__rl": true, "mode": "id", "value": "n8n"}, "options": {}},
+      "credentials": {"qdrantApi": {"id": "grauri0000000001", "name": "Grauri"}}},
+    {"id": "4", "name": "Search", "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant", "typeVersion": 1, "position": [800, 0], "executeOnce": true,
+      "parameters": {"mode": "load", "qdrantCollection": {"__rl": true, "mode": "id", "value": "n8n"}, "prompt": "heat sensor", "topK": 1, "options": {}},
+      "credentials": {"qdrantApi": {"id": "grauri0000000001", "name": "Grauri"}}},
+    {"id": "5", "name": "Embeddings", "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi", "typeVersion": 1, "position": [400, 300], "parameters": {"options": {}},
+      "credentials": {"openAiApi": {"id": "grauri0000000002", "name": "Embeddings"}}},
+    {"id": "6", "name": "Loader", "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader", "typeVersion": 1.1, "position": [600, 300],
+      "parameters": {"jsonMode": "expressionData", "jsonData": "={{ $json.text }}", "options": {}}}
+  ],
+  "connections": {
+    "Start": {"main": [[{"node": "Texts", "type": "main", "index": 0}]]},
+    "Texts": {"main": [[{"node": "Split", "type": "main", "index": 0}]]},
+    "Split": {"main": [[{"node": "Insert", "type": "main", "index": 0}]]},
+    "Insert": {"main": [[{"node": "Search", "type": "main", "index": 0}]]},
+    "Embeddings": {"ai_embedding": [[{"node": "Insert", "type": "ai_embedding", "index": 0}, {"node": "Search", "type": "ai_embedding", "index": 0}]]},
+    "Loader": {"ai_document": [[{"node": "Insert", "type": "ai_document", "index": 0}]]}
+  }
+}]

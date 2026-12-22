@@ -1,0 +1,39 @@
+# Compatibility with Qdrant
+
+Grauri follows the REST and gRPC interfaces of Qdrant 1.20. The test suite sends the same requests to Qdrant 1.20.3 and to Grauri, over REST and gRPC, and compares the answers.
+
+Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and LangChain, LlamaIndex, Haystack and Mem0, and the Qdrant connections of Dify, Flowise, n8n and Open WebUI.
+
+## Supported
+
+| Area | Details |
+| --- | --- |
+| Collections | Create, change settings, delete, aliases, exists, info |
+| Vectors | Dense (Cosine, Dot, Euclid, Manhattan), named, sparse with IDF, multi-vectors with MaxSim (Cosine and Dot) |
+| Points | Upsert (also insert only, update only and with a filter), delete, retrieve, scroll, count, facets, batches |
+| Payload | Set, overwrite, delete keys, clear; indexes for keyword, integer, float, bool, datetime, uuid, geo and text |
+| Queries | Nearest, recommend (all strategies), discover, context, order by, random sample, MMR, formula, `text` (BM25), prefetch at any depth |
+| Fusion | RRF with `k` and weights, DBSF with weights |
+| Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector |
+| Text to vector | The model `qdrant/bm25`, computed by the server |
+
+## Not supported
+
+These requests get an error that names the feature:
+
+- Cluster mode, shard keys and moving shards
+- Models other than `qdrant/bm25`
+- `lookup_from`, `with_lookup`, relevance feedback, the condition `slice` and the search parameter `idf`
+- Distance matrix
+- Adding or removing named vectors of an existing collection
+- The tokenizer `code`, and `ascii_folding`
+- Snapshots of the whole storage
+
+## Differences
+
+- Snapshots have their own format. Snapshots of Qdrant cannot be restored, and the other way round. To move data, scroll through the points and upsert them.
+- Writes are always durable when the answer arrives, also without `wait=true`.
+- Every quantization method is stored as int8. The data types `uint8` and `float16` are stored as `float32`.
+- Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
+- The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
+- `version` in search results is always 0.

@@ -1,0 +1,147 @@
+{{- $scheme := ternary "HTTPS" "HTTP" (ne .Values.tlsSecret "") }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "grauri.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ .Release.Name }}
+  # A second pod would take the data over and stop the first.
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "grauri.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "grauri.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{ toJson . }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      nodeSelector: {{ toJson .Values.nodeSelector }}
+      tolerations: {{ toJson .Values.tolerations }}
+      affinity: {{ toJson .Values.affinity }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      containers:
+        - name: grauri
+          image: "{{ .Values.image.repository }}:{{ include "grauri.tag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: GRAURI_DATA
+              value: /data
+            - name: GRAURI_MAX_BODY_MB
+              value: {{ .Values.maxBodyMb | quote }}
+            {{- if .Values.auth }}
+            - name: GRAURI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "grauri.secret" . }}
+                  key: api-key
+            - name: GRAURI_READ_ONLY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "grauri.secret" . }}
+                  key: read-only-api-key
+                  optional: true
+            {{- end }}
+            {{- if .Values.cache.nodeDiskSize }}
+            - name: GRAURI_CACHE
+              value: /cache
+            {{- end }}
+            {{- if .Values.tlsSecret }}
+            - name: GRAURI_TLS_CERT
+              value: /tls/tls.crt
+            - name: GRAURI_TLS_KEY
+              value: /tls/tls.key
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 6333
+            - name: grpc
+              containerPort: 6334
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # The ports open once all data is loaded.
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: {{ $scheme }}
+            periodSeconds: 5
+            failureThreshold: {{ div .Values.startSeconds 5 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: {{ $scheme }}
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+              scheme: {{ $scheme }}
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources: {{ toJson .Values.resources }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.cache.nodeDiskSize }}
+            - name: cache
+              mountPath: /cache
+            {{- end }}
+            {{- if .Values.tlsSecret }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- with .Values.storage.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ . }}
+        {{- end }}
+        {{- with .Values.cache.nodeDiskSize }}
+        - name: cache
+          emptyDir:
+            sizeLimit: {{ . }}
+        {{- end }}
+        {{- with .Values.tlsSecret }}
+        - name: tls
+          secret:
+            secretName: {{ . }}
+        {{- end }}
+  {{- if not .Values.storage.existingClaim }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [{{ .Values.storage.accessMode }}]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size }}
+  {{- end }}

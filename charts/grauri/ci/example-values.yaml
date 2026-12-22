@@ -1,0 +1,15 @@
+image:
+  tag: test
+existingSecret: keys
+storage:
+  size: 50Gi
+  className: nfs
+cache:
+  nodeDiskSize: 20Gi
+tlsSecret: grauri-tls
+ingress:
+  enabled: true
+  className: nginx
+  tlsSecret: grauri-public
+podAnnotations:
+  prometheus.io/scrape: "true"

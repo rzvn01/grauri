@@ -324,7 +324,7 @@ impl Db {
         Ok(())
     }
 
-    /// Stores new settings. Those for the index apply when it is built again.
+    /// Stores new settings. The index is built again if they concern it.
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
@@ -339,13 +339,15 @@ impl Db {
                 _ => config[k] = v.clone(),
             }
         }
-        parse_config(&config)?;
+        let (dense, _) = parse_config(&config)?;
         *c.config.write() = config;
         let written = self.engine.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
-        written.map_err(|e| {
+        if let Err(e) = written {
             *c.config.write() = old;
-            e.into()
-        })
+            return Err(e.into());
+        }
+        c.inner.write().change_index(&dense);
+        Ok(())
     }
 
     pub fn delete(&self, name: &str) -> ApiResult<bool> {

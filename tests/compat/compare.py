@@ -296,6 +296,23 @@ same("dbsf weights", lambda c: c.query_points("texts", prefetch=pre2, query=m.Db
 same("text index info", lambda c: sorted((k, v.data_type) for k, v in c.get_collection("texts").payload_schema.items()))
 for c in (A, B):
     c.delete_collection("texts")
+for c in (A, B):
+    c.delete_collection("late")
+same("create without index", lambda c: c.create_collection("late", vectors_config=m.VectorParams(size=16, distance=D.COSINE), hnsw_config=m.HnswConfigDiff(m=0, payload_m=0)))
+lv = [vec(16) for _ in range(3000)]
+same("upsert without index", lambda c: c.upsert("late", m.Batch(ids=list(range(3000)), vectors=lv, payloads=[{"t": i % 30} for i in range(3000)]), wait=True))
+for step in ("off", "on"):
+    for k in range(4):
+        q = vec(16)
+        same(f"index {step} {k}", lambda c: c.query_points("late", query=q, limit=10, search_params=m.SearchParams(exact=True)))
+        same(f"index {step} filter {k}", lambda c: c.query_points("late", query=q, limit=10, query_filter=F(must=[fc("t", match=m.MatchValue(value=k))])))
+    assert (B.get_collection("late").indexed_vectors_count > 0) == (step == "on"), "index is " + step
+    if step == "off":
+        same("turn index on", lambda c: c.update_collection("late", hnsw_config=m.HnswConfigDiff(m=16)))
+        same("index setting", lambda c: c.get_collection("late").config.hnsw_config.m)
+        __import__("time").sleep(3)
+for c in (A, B):
+    c.delete_collection("late")
 MV = m.VectorParams(size=8, distance=D.COSINE, multivector_config=m.MultiVectorConfig(comparator=m.MultiVectorComparator.MAX_SIM))
 same("create multi", lambda c: (c.delete_collection("multi"), c.create_collection("multi", vectors_config={"late": MV, "dense": m.VectorParams(size=DIM, distance=D.COSINE)}))[1])
 rows = [m.PointStruct(id=i, vector={"late": [vec(8) for _ in range(R.randint(1, 6))], "dense": vec()}, payload={"n": i}) for i in range(300)]

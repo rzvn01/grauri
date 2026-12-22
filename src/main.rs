@@ -19,8 +19,15 @@ struct App {
     db: Arc<Db>,
     keys: Keys,
     limit: usize,
-    requests: AtomicU64,
-    failures: AtomicU64,
+}
+
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a finished gRPC request.
+fn count(failed: bool) {
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
+    FAILURES.fetch_add(failed as u64, Ordering::Relaxed);
 }
 
 fn env(name: &str) -> Option<String> {
@@ -59,7 +66,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     if path == "/metrics" {
         return metrics(&app).into_response();
     }
-    app.requests.fetch_add(1, Ordering::Relaxed);
+    REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
     if path.contains("/snapshots/") && (method == "GET" || path.ends_with("/upload")) {
         return snapshot_file(app, req, &path, start).await;
@@ -109,7 +116,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
     };
-    app.failures.fetch_add(1, Ordering::Relaxed);
+    FAILURES.fetch_add(1, Ordering::Relaxed);
     let time = start.elapsed().as_secs_f64();
     reply(code, &json!({"status": {"error": msg}, "time": time}))
 }
@@ -155,7 +162,14 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
 fn metrics(app: &App) -> String {
     let mut out = format!(
         "# TYPE grauri_requests_total counter\ngrauri_requests_total {}\n# TYPE grauri_request_failures_total counter\ngrauri_request_failures_total {}\n# TYPE grauri_points gauge\n# TYPE grauri_indexed_vectors gauge\n",
-        app.requests.load(Ordering::Relaxed), app.failures.load(Ordering::Relaxed));
+        REQUESTS.load(Ordering::Relaxed), FAILURES.load(Ordering::Relaxed));
+    let pages = std::fs::read_to_string("/proc/self/statm").ok();
+    if let Some(n) = pages.and_then(|s| s.split(' ').nth(1)?.parse::<u64>().ok()) {
+        out += &format!(
+            "# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes {}\n",
+            n * 4096
+        );
+    }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
             let inner = c.inner.read();
@@ -221,20 +235,14 @@ async fn main() {
         eprintln!("cannot open {dir}: {e}");
         std::process::exit(3);
     });
-    let app = Arc::new(App {
-        db,
-        keys: keys.clone(),
-        limit,
-        requests: AtomicU64::new(0),
-        failures: AtomicU64::new(0),
-    });
+    let app = Arc::new(App { db, keys: keys.clone(), limit });
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",
         app.db.names().len(),
         start.elapsed()
     );
     let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
-    let grpc = grpc::router(app.db.clone(), limit, keys);
+    let grpc = grpc::router(app.db.clone(), limit, keys, count);
     let rest = axum::Router::new().fallback(serve).layer(DefaultBodyLimit::disable()).with_state(app);
     if let Some(tls) = tls.clone() {
         tokio::spawn(tls.renew(std::time::Duration::from_secs(60)));

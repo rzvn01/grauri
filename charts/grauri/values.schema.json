@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {"type": "object"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {"type": "array", "items": {"type": "object"}},
+    "existingSecret": {"type": "string"},
+    "auth": {"type": "boolean"},
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "size": {"type": "string", "pattern": "^[0-9.]+(Mi|Gi|Ti)$"},
+        "className": {"type": "string"},
+        "accessMode": {"enum": ["ReadWriteOncePod", "ReadWriteOnce", "ReadWriteMany"]},
+        "existingClaim": {"type": "string"}
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"nodeDiskSize": {"type": "string", "pattern": "^([0-9.]+(Mi|Gi|Ti))?$"}}
+    },
+    "tlsSecret": {"type": "string"},
+    "maxBodyMb": {"type": "integer", "minimum": 1, "maximum": 4096},
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+        "annotations": {"type": "object"}
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "className": {"type": "string"},
+        "host": {"type": "string", "minLength": 1},
+        "annotations": {"type": "object"},
+        "tlsSecret": {"type": "string"}
+      }
+    },
+    "startSeconds": {"type": "integer", "minimum": 60},
+    "resources": {"type": "object"},
+    "podAnnotations": {"type": "object"},
+    "nodeSelector": {"type": "object"},
+    "tolerations": {"type": "array"},
+    "affinity": {"type": "object"},
+    "priorityClassName": {"type": "string"}
+  }
+}

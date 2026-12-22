@@ -126,6 +126,25 @@ impl Column {
         }
     }
 
+    /// Original vectors of a few slots. If the first one shows that the storage is
+    /// slow, the others are read side by side.
+    pub fn few(&self, slots: &[u32]) -> Vec<Cow<'_, [f32]>> {
+        let start = std::time::Instant::now();
+        let mut out: Vec<_> = slots.iter().take(2).map(|s| self.at(*s)).collect();
+        let rest = &slots[out.len()..];
+        if rest.len() < 8 || start.elapsed() < std::time::Duration::from_micros(400) {
+            out.extend(rest.iter().map(|s| self.at(*s)));
+            return out;
+        }
+        std::thread::scope(|scope| {
+            let read = |part: &'_ [u32]| part.iter().map(|s| self.at(*s)).collect::<Vec<_>>();
+            let parts = rest.chunks(rest.len().div_ceil(16));
+            let all: Vec<_> = parts.map(|p| scope.spawn(move || read(p))).collect();
+            all.into_iter().for_each(|t| out.extend(t.join().expect("vector cache is readable")));
+        });
+        out
+    }
+
     /// Calls `f` with the original vectors. `slots` must be ascending, so that
     /// neighbouring rows are read together.
     pub fn each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &[f32])) {

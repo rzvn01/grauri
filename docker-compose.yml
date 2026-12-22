@@ -1,0 +1,14 @@
+services:
+  grauri:
+    build: .
+    image: ghcr.io/rzvn01/grauri:0.4.1
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+volumes:
+  data:

@@ -4,6 +4,7 @@ use rust_stemmers::{Algorithm, Stemmer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// `language <tab> word <tab> word ...`, see NOTICE.
 static STOPWORDS: &str = include_str!("stopwords.tsv");
@@ -48,6 +49,7 @@ enum Tokenizer {
     Word,
     Whitespace,
     Prefix,
+    Multilingual,
 }
 
 pub struct Analyzer {
@@ -71,6 +73,7 @@ impl Analyzer {
             "word" => Tokenizer::Word,
             "whitespace" => Tokenizer::Whitespace,
             "prefix" => Tokenizer::Prefix,
+            "multilingual" => Tokenizer::Multilingual,
             t => return Err(bad(format!("tokenizer `{t}` is not supported"))),
         };
         if o["ascii_folding"] == Value::Bool(true) {
@@ -121,6 +124,13 @@ impl Analyzer {
         let mut out = Vec::new();
         let mut parts: Box<dyn Iterator<Item = &str>> = match self.tokenizer {
             Tokenizer::Whitespace => Box::new(text.split_whitespace()),
+            // Word boundaries of Unicode: scripts without spaces, such as Chinese,
+            // give one term per character.
+            Tokenizer::Multilingual => Box::new(
+                text.unicode_words()
+                    .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
+                    .filter(|t| !t.is_empty()),
+            ),
             _ => Box::new(text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty())),
         };
         for part in &mut parts {
@@ -275,6 +285,15 @@ impl Scores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multilingual_terms() {
+        let a = Analyzer::new(&serde_json::json!({"tokenizer": "multilingual"}), None).unwrap();
+        assert_eq!(
+            a.terms("Roboter-Arm 机器人 don't", false),
+            ["roboter", "arm", "机", "器", "人", "don", "t"]
+        );
+    }
 
     #[test]
     fn murmur_matches_published_values() {

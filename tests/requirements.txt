@@ -1,0 +1,8 @@
+haystack-ai
+langchain-qdrant
+llama-index-vector-stores-qdrant
+mem0ai
+numpy
+qdrant-client>=1.21
+qdrant-haystack
+requests

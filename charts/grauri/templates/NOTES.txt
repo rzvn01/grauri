@@ -1,0 +1,10 @@
+Grauri {{ include "grauri.tag" . }} is installed as {{ .Release.Name }} in {{ .Release.Namespace }}.
+
+REST:  {{ ternary "https" "http" (ne .Values.tlsSecret "") }}://{{ .Release.Name }}.{{ .Release.Namespace }}:6333
+gRPC:  {{ .Release.Name }}.{{ .Release.Namespace }}:6334
+{{ if .Values.auth }}
+The API key:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "grauri.secret" . }} -o jsonpath='{.data.api-key}' | base64 -d
+{{ else }}
+There is no API key: everyone who reaches the service can read and delete all data.
+{{ end }}

@@ -1,0 +1,53 @@
+image:
+  repository: ghcr.io/rzvn01/grauri
+  # Empty uses the version of the chart.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+# Secret with the key api-key and, optionally, read-only-api-key.
+# Empty creates one with a random api-key that is kept on upgrades.
+existingSecret: ""
+# Set to false only where nothing else can reach the service.
+auth: true
+storage:
+  size: 10Gi
+  # Empty uses the default class of the cluster. NFS and block storage both work.
+  className: ""
+  # One pod owns the data. Use ReadWriteOnce if the storage driver does not know ReadWriteOncePod.
+  accessMode: ReadWriteOncePod
+  # Use a claim that exists already.
+  existingClaim: ""
+# Original vectors of quantized collections. They are copied here at start and need no backup.
+# Empty keeps them on the data volume; a size puts them on the disk of the node.
+cache:
+  nodeDiskSize: ""
+# Secret with tls.crt and tls.key, for example from cert-manager. A renewed certificate is loaded without a restart.
+tlsSecret: ""
+# Largest request in MiB.
+maxBodyMb: 64
+service:
+  type: ClusterIP
+  annotations: {}
+# REST only. gRPC needs an ingress with HTTP/2 to the pod, or use the service.
+ingress:
+  enabled: false
+  className: ""
+  host: grauri.example.com
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  tlsSecret: ""
+# Seconds a pod may take to load its data before it is restarted.
+startSeconds: 1800
+# Memory: see "Memory" in docs/technical.md.
+resources:
+  requests:
+    cpu: 250m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
