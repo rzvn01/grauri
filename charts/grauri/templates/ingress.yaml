@@ -8,6 +8,12 @@ metadata:
   annotations:
     {{- if .Values.tlsSecret }}
     nginx.ingress.kubernetes.io/backend-protocol: HTTPS
+    {{- with .Values.ingress.verifySecret }}
+    nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"
+    nginx.ingress.kubernetes.io/proxy-ssl-server-name: "on"
+    nginx.ingress.kubernetes.io/proxy-ssl-secret: {{ $.Release.Namespace }}/{{ . }}
+    nginx.ingress.kubernetes.io/proxy-ssl-name: {{ $.Values.ingress.serverName | default $.Release.Name }}
+    {{- end }}
     {{- end }}
     {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}

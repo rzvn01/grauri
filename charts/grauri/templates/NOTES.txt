@@ -8,3 +8,6 @@ The API key:
 {{ else }}
 There is no API key: everyone who reaches the service can read and delete all data.
 {{ end }}
+{{- if and .Values.ingress.enabled (not .Values.ingress.tlsSecret) }}
+The ingress has no certificate: keys and passwords are sent unencrypted. Set ingress.tlsSecret.
+{{ end }}

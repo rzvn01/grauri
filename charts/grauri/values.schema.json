@@ -76,7 +76,9 @@
         "className": {"type": "string"},
         "host": {"type": "string", "minLength": 1},
         "annotations": {"type": "object"},
-        "tlsSecret": {"type": "string"}
+        "tlsSecret": {"type": "string"},
+        "verifySecret": {"type": "string"},
+        "serverName": {"type": "string"}
       }
     },
     "startSeconds": {"type": "integer", "minimum": 60},

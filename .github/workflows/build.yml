@@ -51,6 +51,19 @@ jobs:
           for mode in kill points takeover; do sudo python3 tests/nfs/torture.py target/release/torture $mode 60 3; done
           sudo mkdir /mnt/node2/api
           sudo "$(command -v python)" tests/compat/crash.py target/release/grauri /mnt/node2/api 60
+  dashboard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: The files in web/ are made from ui/
+        run: |
+          (cd ui && npm ci --no-audit --no-fund && npm run build)
+          test -z "$(git status --porcelain web)" || { git status --short web; exit 1; }
   chart:
     runs-on: ubuntu-24.04
     steps:
@@ -71,7 +84,7 @@ jobs:
           name: grauri-chart
           path: dist/*.tgz
   image:
-    needs: [test, chart]
+    needs: [test, dashboard, chart]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

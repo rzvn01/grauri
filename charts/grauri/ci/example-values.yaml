@@ -11,6 +11,7 @@ ingress:
   enabled: true
   className: nginx
   tlsSecret: grauri-public
+  verifySecret: grauri-tls
 podAnnotations:
   prometheus.io/scrape: "true"
 backup:

@@ -73,7 +73,13 @@ ingress:
   host: grauri.example.com
   annotations:
     nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  # Certificate for browsers and clients. Without it, keys and passwords are sent unencrypted.
   tlsSecret: ""
+  # With tlsSecret of the pods: a secret with ca.crt, tls.crt and tls.key, for example the same
+  # one from cert-manager. ingress-nginx then checks the certificate of the pods.
+  verifySecret: ""
+  # The name in that certificate (empty: the name of the release).
+  serverName: ""
 # Seconds a pod may take to load its data before it is restarted.
 startSeconds: 1800
 # Memory: see "Memory" in docs/technical.md.
