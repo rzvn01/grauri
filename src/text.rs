@@ -125,7 +125,8 @@ impl Analyzer {
             Value::Null => language.map_or(Ok(()), |l| add(l, false))?,
             Value::String(name) => add(name, true)?,
             set => {
-                for name in set["languages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let names = set["languages"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                for name in names.collect::<std::collections::BTreeSet<_>>() {
                     add(name, true)?;
                 }
                 for w in set["custom"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -286,6 +287,9 @@ pub fn embed(v: &Value, query: bool) -> ApiResult<Vector> {
     let terms = Analyzer::new(o, Some(language))?.terms(v["text"].as_str().unwrap_or_default(), purpose);
     let number = |k: &str, default: f64| o[k].as_f64().unwrap_or(default);
     let (k, b, average) = (number("k", 1.2), number("b", 0.75), number("avg_len", 256.0));
+    if k < 0.0 || !(0.0..=1.0).contains(&b) || average <= 0.0 {
+        return Err(bad("`k` must not be negative, `b` must be between 0 and 1, and `avg_len` above 0"));
+    }
     let length = terms.len() as f64;
     let mut counts: BTreeMap<u32, f64> = BTreeMap::new();
     for t in &terms {
@@ -293,7 +297,10 @@ pub fn embed(v: &Value, query: bool) -> ApiResult<Vector> {
     }
     let weight =
         |n: f64| if query { 1.0 } else { n * (k + 1.0) / (n + k * (1.0 - b + b * length / average)) };
-    let (ids, values) = counts.into_iter().map(|(i, n)| (i, weight(n) as f32)).unzip();
+    let (ids, values): (Vec<u32>, Vec<f32>) = counts.into_iter().map(|(i, n)| (i, weight(n) as f32)).unzip();
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(bad("`k`, `b` or `avg_len` is too large"));
+    }
     Ok(Vector::Sparse(ids, values))
 }
 

@@ -12,7 +12,7 @@ use crate::stored;
 use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -334,7 +334,10 @@ impl Selector {
 
     fn slots(&self, inner: &Inner) -> Vec<u32> {
         match self {
-            Selector::Ids(ids) => ids.iter().filter_map(|i| inner.slot(*i)).collect(),
+            Selector::Ids(ids) => {
+                let mut seen = HashSet::new();
+                ids.iter().filter_map(|i| inner.slot(*i)).filter(|s| seen.insert(*s)).collect()
+            }
             Selector::Filter(f) => inner.scan(None, Some(&[f])).collect(),
         }
     }

@@ -183,8 +183,16 @@ pub fn read_json<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Option<T> {
         return Some(v);
     }
     let (mut level, mut deepest) = (0usize, 0);
+    let (mut text, mut escaped) = (false, false);
     for b in raw {
+        // Brackets in texts do not count, or they could hide the real ones.
+        if text {
+            text = *b != b'"' || escaped;
+            escaped = *b == b'\\' && !escaped;
+            continue;
+        }
         match b {
+            b'"' => text = true,
             b'[' | b'{' => level += 1,
             b']' | b'}' => level = level.saturating_sub(1),
             _ => {}
@@ -204,6 +212,23 @@ pub struct Point {
     pub id: PointId,
     pub payload: crate::filter::Payload,
     pub vectors: Vec<(String, Vector)>,
+}
+
+impl Vector {
+    /// Bytes of its numbers.
+    pub fn weight(&self) -> usize {
+        match self {
+            Vector::Dense(v) | Vector::Multi(_, v) => 4 * v.len(),
+            Vector::Sparse(i, _) => 8 * i.len(),
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Vector::Multi(size, v) => v.len() / (*size).max(1),
+            _ => 1,
+        }
+    }
 }
 
 impl Point {

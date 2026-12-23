@@ -132,6 +132,7 @@ impl Filter {
     }
 
     pub fn matches(&self, p: &Payload, c: &Ctx) -> bool {
+        crate::limits::tick(1 + self.must.len() + self.must_not.len() + self.should.len());
         self.must.iter().all(|x| x.matches(p, c))
             && !self.must_not.iter().any(|x| x.matches(p, c))
             && (self.should.is_empty() || self.should.iter().any(|x| x.matches(p, c)))

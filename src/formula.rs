@@ -127,7 +127,19 @@ impl Expr {
         }
     }
 
+    fn size(&self) -> usize {
+        1 + match self {
+            Expr::Many(_, all) => all.iter().map(Expr::size).sum(),
+            Expr::One(_, x) => x.size(),
+            Expr::Divide(a, b, _) | Expr::Power(a, b) | Expr::Decay { x: a, target: b, .. } => {
+                a.size() + b.size()
+            }
+            _ => 0,
+        }
+    }
+
     pub fn score(&self, row: &Row) -> ApiResult<f32> {
+        crate::limits::tick(self.size());
         let x = self.value(row)? as f32;
         if x.is_finite() {
             Ok(x)

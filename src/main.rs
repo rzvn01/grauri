@@ -9,7 +9,7 @@ use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, copy, db::Db, grpc, models, s3, server, snapshot, Error};
+use grauri::{api, copy, db::Db, grpc, limits, models, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -182,7 +182,9 @@ fn from_a_website(r: &Request<Body>) -> bool {
     let host = text("host").unwrap_or_default();
     let foreign = matches!(text("sec-fetch-site"), Some("cross-site" | "same-site"))
         || text("origin").is_some_and(|o| o.split_once("://").map_or(o, |x| x.1) != host);
-    let browser = text("sec-fetch-site").is_some() || text("origin").is_some();
+    // Browsers leave out the others for a plain address without encryption.
+    let agent = text("user-agent").is_some_and(|a| a.starts_with("Mozilla/"));
+    let browser = agent || text("sec-fetch-site").is_some() || text("origin").is_some();
     // A foreign name can be made to point at this computer.
     let name =
         host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |x| x.0);
@@ -307,6 +309,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         n => ROOM.acquire_many(n as u32).await.ok(),
     };
     let work = app.clone();
+    let reads = only_reads(&method, &parts);
     let result = tokio::task::spawn_blocking(move || {
         let body = match bytes.is_empty() {
             true => Value::Null,
@@ -315,10 +318,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         };
         let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        api::handle(&work.db, &who, &method, &parts, &args, body)
+        let (v, held) = limits::run(reads, || api::handle(&work.db, &who, &method, &parts, &args, body));
+        Ok((v?, held))
     });
     let (code, msg) = match result.await {
-        Ok(Ok(v)) => {
+        Ok(Ok((v, _held))) => {
             let time = start.elapsed().as_secs_f64();
             return reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
         }

@@ -26,6 +26,8 @@ const at = (path: string) => '..' + path
 const head = { 'content-type': 'application/json', 'x-grauri-page': '1' }
 
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // A browser turns such a part into the address above it, which is something else.
+  if (path.split('?')[0]!.split('/').some((p) => p === '.' || p === '..')) throw Error('A name of only dots cannot be used here.')
   let r: Response
   try {
     r = await fetch(at(path), { method, headers: head, body: body === undefined ? undefined : JSON.stringify(body) })

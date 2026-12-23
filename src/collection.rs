@@ -4,6 +4,7 @@ use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
 use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
+use crate::limits::tick;
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
@@ -30,7 +31,7 @@ pub enum Type {
 
 impl Params {
     /// Brings a vector into the form in which it is stored and compared.
-    fn prepare(&self, v: &mut [f32]) {
+    fn prepare(&self, v: &mut [f32]) -> ApiResult<()> {
         self.distance.prepare(v);
         match self.kind {
             Type::Full => {}
@@ -38,6 +39,11 @@ impl Params {
             // Cuts off fractions; values outside of 0 to 255 become the nearest limit.
             Type::Bytes => v.iter_mut().for_each(|x| *x = *x as u8 as f32),
         }
+        // Stored like this, a point could not be read from a backup or snapshot again.
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(ApiError::BadRequest("a number in the vector is too large for its data type".into()));
+        }
+        Ok(())
     }
 }
 
@@ -209,7 +215,7 @@ impl Inner {
                 Vector::Multi(size, v) => {
                     let p = &self.multi.get(name).ok_or_else(|| unknown(name))?.params;
                     check(p.size, *size)?;
-                    v.chunks_mut(p.size).for_each(|row| p.prepare(row));
+                    v.chunks_mut(p.size).try_for_each(|row| p.prepare(row))?;
                 }
                 Vector::Sparse(..) if self.sparse.contains_key(name) => {}
                 Vector::Sparse(..) => return Err(unknown(name)),
@@ -247,8 +253,7 @@ impl Inner {
 
     fn prepare_dense(&self, name: &str, v: &mut [f32]) -> ApiResult<()> {
         self.check_size(name, v)?;
-        self.dense[name].params.prepare(v);
-        Ok(())
+        self.dense[name].params.prepare(v)
     }
 
     pub fn distance(&self, name: &str) -> Option<Distance> {
@@ -657,6 +662,7 @@ impl Inner {
                     } else {
                         *w
                     };
+                    tick(1 + list.len() / 4);
                     for (slot, x) in list {
                         if self.is_allowed(*slot, allowed) {
                             *scores.entry(*slot).or_default() += w * x;
@@ -699,8 +705,12 @@ impl Inner {
                 if rescore {
                     let slots: Vec<u32> = hits.iter().map(|h| h.1).collect();
                     let mut best = Top::new(k);
-                    for (s, row) in slots.iter().zip(d.few(&slots)) {
-                        best.add(Hit(metric.sim(&q, &row), *s));
+                    // In parts: these vectors may not fit in memory together.
+                    for part in slots.chunks(1024) {
+                        tick(part.len());
+                        for (s, row) in part.iter().zip(d.few(part)) {
+                            best.add(Hit(metric.sim(&q, &row), *s));
+                        }
                     }
                     hits = best.finish();
                 }
@@ -757,6 +767,7 @@ impl Inner {
         if let Some(d) = self.dense.get(name) {
             let slots = self.candidates(allowed, 0).filter(|s| d.present[*s as usize]);
             d.each(slots, |s, row| {
+                tick(1 + examples.len());
                 for (sim, e) in sims.iter_mut().zip(examples) {
                     *sim = self.similarity(name, e, &Raw::Rows(Cow::Borrowed(row)));
                 }
@@ -764,8 +775,15 @@ impl Inner {
             });
             return Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect());
         }
+        let rows = examples.iter().map(Vector::rows).sum::<usize>();
         for s in self.candidates(allowed, 0) {
             let Some(own) = self.vector_ref(name, s)? else { continue };
+            // Every row is compared with every row of the examples.
+            let size = match &own {
+                Raw::Rows(rows) => rows.len(),
+                Raw::Sparse(ids, _) => ids.len(),
+            };
+            tick(1 + size / 64 * rows);
             for (sim, e) in sims.iter_mut().zip(examples) {
                 *sim = self.similarity(name, e, &own);
             }

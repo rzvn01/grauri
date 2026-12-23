@@ -220,6 +220,10 @@ impl Engine {
 
     /// Applies all operations atomically. Returns once they are durable.
     pub fn write(&self, ops: Vec<Op>) -> Result<()> {
+        // Found out later, it would stop the writer for everybody.
+        if ops_size(&ops) > 3 << 30 {
+            return Err(Error::TooLarge);
+        }
         self.send(|done| Msg::Write(ops, done))
     }
 

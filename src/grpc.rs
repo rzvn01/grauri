@@ -1,10 +1,11 @@
 //! gRPC interface. Every call is translated into the request the REST interface
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
-use crate::access::{only_reads_grpc, Access, Keys, READ_LIMIT, WHO};
+use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT, WHO};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
+use crate::limits;
 use crate::relay::Relay;
 use crate::types::ApiError;
 use serde_json::{json, Map, Value as Json};
@@ -64,9 +65,9 @@ impl Service {
         let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
         let work = move || {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            api::handle(&db, &who, method, &path, &args, body)
+            limits::run(only_reads(method, &path), || api::handle(&db, &who, method, &path, &args, body))
         };
-        let result =
+        let (result, _held) =
             tokio::task::spawn_blocking(work).await.map_err(|_| Status::internal("internal error"))?;
         match result {
             Ok(v) => Ok((v, start.elapsed().as_secs_f64())),
@@ -1583,13 +1584,21 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
         let path = r.uri().path();
         let open = path.ends_with("/HealthCheck");
         let who = keys.check(&db, r.headers());
+        // Only for servers without a key: with one, a page would have to know it.
+        let kind = r.headers().get("content-type").map_or(&b""[..], |v| v.as_bytes());
+        let web = keys.full.is_none()
+            && (r.headers().contains_key("origin")
+                || r.headers().contains_key("sec-fetch-site")
+                || !kind.starts_with(b"application/grpc"));
         let refused = match &who {
             _ if open => None,
             Access::ReadOnly if !only_reads_grpc(path) => {
                 Some(Status::permission_denied("this API key can only read"))
             }
             Access::Invalid(why) => Some(Status::permission_denied(why.clone())),
-            Access::Denied => Some(Status::unauthenticated("Must provide an API key")),
+            // The dashboard uses REST only, and other pages can make a browser send the cookie.
+            Access::Denied | Access::Person(_) => Some(Status::unauthenticated("Must provide an API key")),
+            _ if web => Some(Status::permission_denied("requests of websites are refused")),
             _ => None,
         };
         let limit = if only_reads_grpc(path) { limit.min(READ_LIMIT) } else { limit };

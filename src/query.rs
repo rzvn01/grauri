@@ -3,6 +3,7 @@ use crate::collection::{average, Allowed, Inner, SearchParams};
 use crate::db::Db;
 use crate::filter::{parse_date, values_at, Filter};
 use crate::formula::{Expr, Row};
+use crate::limits::{spend, weight};
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use serde_json::{json, Map, Value};
@@ -86,7 +87,9 @@ impl Shape {
             }
             _ => Some(p.clone()),
         };
+        spend(300);
         if let Some(p) = payload {
+            spend(p.iter().map(|(k, v)| 64 + k.len() + weight(v)).sum());
             out.insert("payload".into(), Value::Object(p));
         }
         let mut vectors = match &self.vector {
@@ -98,6 +101,8 @@ impl Shape {
             Value::String(n) => inner.vector(slot, n).map(|v| (n.clone(), v)).into_iter().collect(),
             _ => return out,
         };
+        // Every number takes 32 bytes as JSON.
+        vectors.iter().for_each(|(_, v)| spend(8 * v.weight()));
         let v = if vectors.len() == 1 && vectors[0].0.is_empty() {
             vectors.remove(0).1.json()
         } else {
@@ -339,6 +344,7 @@ impl<'a> Request<'a> {
     fn examples(&self, list: &Value) -> ApiResult<Vec<Vector>> {
         let one = |v| {
             let mut v = [(self.using.clone(), self.resolve(v)?)];
+            spend(v[0].1.weight());
             self.inner.prepare(&mut v)?;
             let [(_, v)] = v;
             Ok(v)
@@ -377,6 +383,7 @@ impl<'a> Request<'a> {
             let best = (0..rest.len()).reduce(|a, b| if value(&rest[b]) > value(&rest[a]) { b } else { a });
             let (hit, _) = rest.remove(best.expect("rest is not empty"));
             out.push(hit);
+            crate::limits::tick(rest.len());
             for r in &mut rest {
                 r.1 = r.1.max(self.inner.between(&self.using, r.0 .0, hit.0));
             }
@@ -600,10 +607,12 @@ impl<'a> Request<'a> {
                 }
                 let mut pairs = Vec::new();
                 for (i, better) in scores.iter().enumerate() {
+                    spend(24 * scores.len());
                     let worse = scores.iter().enumerate().filter(|(_, x)| *x < better);
                     pairs.extend(worse.map(|(j, x)| (i + 1, j + 1, (better - x).powf(b) * c)));
                 }
                 return self.ranked(examples, take, all, without, among.as_ref(), |s| {
+                    crate::limits::tick(1 + pairs.len() / 50);
                     a * s[0] + pairs.iter().map(|(p, n, w)| w * (s[*p] - s[*n])).sum::<f32>()
                 });
             }

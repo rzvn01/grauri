@@ -234,6 +234,10 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["collections", c, "aliases"]) => aliases(db, Some(c)),
         ("PUT", ["collections", c, "index"]) => {
             let field = body["field_name"].as_str().ok_or_else(|| bad("`field_name` is required"))?;
+            // Clients shorten such a path to the address of the collection when they delete it.
+            if matches!(field, "." | "..") {
+                return Err(bad("`field_name` must not be only dots"));
+            }
             let s = &body["field_schema"];
             let keyword = json!("keyword");
             done(db.set_schema(c, field, Some(if s.is_null() { &keyword } else { s }))?)

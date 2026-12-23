@@ -18,6 +18,7 @@ pub mod grpc;
 pub mod ha;
 mod hnsw;
 mod index;
+pub mod limits;
 pub mod models;
 mod query;
 pub mod relay;
