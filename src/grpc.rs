@@ -1592,7 +1592,7 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
                 || !kind.starts_with(b"application/grpc"));
         let refused = match &who {
             _ if open => None,
-            Access::ReadOnly if !only_reads_grpc(path) => {
+            Access::ReadOnly | Access::Token(_) if !who.changes() && !only_reads_grpc(path) => {
                 Some(Status::permission_denied("this API key can only read"))
             }
             Access::Invalid(why) => Some(Status::permission_denied(why.clone())),
@@ -1601,12 +1601,24 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             _ if web => Some(Status::permission_denied("requests of websites are refused")),
             _ => None,
         };
-        let limit = if only_reads_grpc(path) { limit.min(READ_LIMIT) } else { limit };
-        let r = r.map(|b| axum::body::Body::new(http_body_util::Limited::new(b, limit)));
+        let reads = only_reads_grpc(path);
+        let (limit, most) = if reads { (limit.min(READ_LIMIT), 1_000_000) } else { (limit, 8_000_000) };
         async move {
             let answer = match refused {
                 Some(status) => return status.into_http(),
-                None => WHO.scope(who, next.run(r)).await,
+                None => {
+                    let (head, body) = r.into_parts();
+                    let (raw, _held) = match limits::collect(body, limit, reads).await {
+                        Ok(b) => b,
+                        Err(why) => return Status::resource_exhausted(why).into_http(),
+                    };
+                    // Every value takes much more memory than the two bytes it can have here.
+                    if limits::fields(&raw, most) >= most {
+                        let why = "the request has too many values; send it in parts";
+                        return Status::resource_exhausted(why).into_http();
+                    }
+                    WHO.scope(who, next.run(axum::extract::Request::from_parts(head, raw.into()))).await
+                }
             };
             // Errors come as a header; a stream that starts well has none.
             count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));

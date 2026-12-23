@@ -78,6 +78,18 @@ impl Access {
     }
 }
 
+impl Access {
+    /// Whether these rights allow any change at all.
+    pub fn changes(&self) -> bool {
+        match self {
+            Access::Full => true,
+            Access::Token(t) => t.changes(),
+            Access::Person(p) => p.rights.changes(),
+            _ => false,
+        }
+    }
+}
+
 impl Keys {
     /// The session in the cookie of a browser.
     fn person(&self, db: &Db, headers: &axum::http::HeaderMap) -> Option<Person> {
@@ -115,6 +127,7 @@ impl Keys {
     }
 }
 
+/// The session of a browser, as text.
 pub fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
     let all = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok());
     let mut parts = all.flat_map(|v| v.split(';')).filter_map(|p| p.trim().split_once('='));
@@ -230,8 +243,11 @@ impl Secure {
     pub fn new(listener: TcpListener, tls: Tls) -> std::io::Result<Secure> {
         let address = listener.local_addr()?;
         let (tx, ready) = tokio::sync::mpsc::channel(64);
+        // Connections count from the start, not only once the handshake is done.
+        let slots = Arc::new(tokio::sync::Semaphore::new(256));
         tokio::spawn(async move {
             loop {
+                let slot = slots.clone().acquire_owned().await.expect("the semaphore stays open");
                 let Ok((stream, from)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
@@ -244,6 +260,7 @@ impl Secure {
                     if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), shake).await {
                         let _ = tx.send((s, from)).await;
                     }
+                    drop(slot);
                 });
             }
         });

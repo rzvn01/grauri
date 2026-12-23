@@ -45,6 +45,28 @@ struct Model {
     before: [String; 2],
 }
 
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Place;
+
+impl Place {
+    fn take() -> ApiResult<Place> {
+        let place = Place;
+        if WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 64 {
+            return Err(ApiError::BadRequest(
+                "too many texts are waiting for a model; try again in a moment".into(),
+            ));
+        }
+        Ok(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 type Fail = Box<dyn std::error::Error + Send + Sync>;
 
 fn read(path: &Path) -> Result<Value, Fail> {
@@ -304,6 +326,8 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
     for (name, list) in by_model {
         let model = models.get(&name)?;
         let texts: Vec<&str> = list.iter().map(|v| v["text"].as_str().unwrap_or_default()).collect();
+        // Everybody waits for the same processors, so a long queue helps nobody.
+        let _place = Place::take()?;
         let vectors = model.embed(&texts, query, &models.busy);
         let vectors = vectors.map_err(|e| ApiError::BadRequest(format!("model `{name}`: {e}")))?;
         for (v, vector) in list.into_iter().zip(vectors) {

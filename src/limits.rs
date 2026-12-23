@@ -1,10 +1,14 @@
 //! What one request that only reads may cost. A small request can ask for much work or a
 //! huge answer, so both are counted while it runs, wherever that happens.
 use crate::types::{ApiError, ApiResult};
+use axum::body::{Body, Bytes};
+use http_body_util::BodyExt;
+
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const SECONDS: u64 = 30;
 /// Estimated memory of one answer and of what it needs on the way.
@@ -109,5 +113,139 @@ pub fn weight(v: &serde_json::Value) -> usize {
         Value::Array(a) => a.iter().map(weight).sum(),
         Value::Object(o) => o.iter().map(|(k, v)| 64 + k.len() + weight(v)).sum(),
         _ => 0,
+    }
+}
+
+/// Bodies that are being received, in KiB. Readers have a share of their own, so that they
+/// cannot hold up changes.
+static READS: Semaphore = Semaphore::const_new(128 << 10);
+static CHANGES: Semaphore = Semaphore::const_new(1 << 20);
+
+/// Collects a body. Large ones take memory from the share part by part. Keep the second
+/// value as long as the body is in use.
+pub async fn collect(
+    mut body: Body,
+    limit: usize,
+    reads: bool,
+) -> Result<(Bytes, Option<SemaphorePermit<'static>>), String> {
+    let mut all = Vec::new();
+    let mut held: Option<SemaphorePermit> = None;
+    while let Some(part) = body.frame().await {
+        let part = part.map_err(|_| "the request is incomplete".to_string())?;
+        let Ok(part) = part.into_data() else { continue };
+        if all.len() + part.len() > limit {
+            return Err(format!("the request is larger than {limit} bytes"));
+        }
+        all.extend_from_slice(&part);
+        let have = held.as_ref().map_or(0, |h| h.num_permits() << 10);
+        if all.len() > (256 << 10) + have {
+            let more = if reads { &READS } else { &CHANGES }.try_acquire_many(1024);
+            let more = more.map_err(|_| "too many large requests at the same time; try again in a moment")?;
+            match &mut held {
+                Some(h) => h.merge(more),
+                None => held = Some(more),
+            }
+        }
+    }
+    Ok((all.into(), held))
+}
+
+/// Number of fields in a message of gRPC, at most `most`. Without the types, everything that
+/// can be a message is counted as one, which numbers and texts hardly ever are.
+pub fn fields(raw: &[u8], most: usize) -> usize {
+    fn number(raw: &[u8], at: &mut usize) -> Option<u64> {
+        let mut n = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = *raw.get(*at)?;
+            *at += 1;
+            n |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Some(n);
+            }
+        }
+        None
+    }
+    /// None if this is no message.
+    fn walk(raw: &[u8], level: usize, left: &mut usize) -> Option<usize> {
+        let (mut at, mut n) = (0, 0);
+        while at < raw.len() {
+            let tag = number(raw, &mut at)?;
+            if tag >> 3 == 0 {
+                return None;
+            }
+            n += 1;
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                return Some(n);
+            }
+            match tag & 7 {
+                0 => drop(number(raw, &mut at)?),
+                1 => at += 8,
+                5 => at += 4,
+                2 => {
+                    let len = number(raw, &mut at)? as usize;
+                    let inner = raw.get(at..at.checked_add(len)?)?;
+                    if level < 100 {
+                        n += walk(inner, level + 1, left).unwrap_or(0);
+                    }
+                    at += len;
+                }
+                _ => return None,
+            }
+        }
+        (at == raw.len()).then_some(n)
+    }
+    let (mut at, mut n) = (0, 0);
+    // Each message has a flag and its length in front.
+    while let Some(head) = raw.get(at..at + 5) {
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let Some(message) = raw.get(at + 5..(at + 5).saturating_add(len)) else { break };
+        n += walk(message, 0, &mut most.saturating_mul(4)).unwrap_or(0);
+        at += 5 + len;
+    }
+    n.min(most)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_fields_of_messages() {
+        let framed = |m: &[u8]| [&[0][..], &(m.len() as u32).to_be_bytes(), m].concat();
+        // Field 1 with an empty message, many times.
+        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 1 << 20), 5000);
+        // The same inside of another message.
+        let inner = [0x0a, 0].repeat(50);
+        let outer = [&[0x12, 100][..], &inner].concat();
+        assert_eq!(fields(&framed(&outer), 1 << 20), 51);
+        // A vector counts as one field, whatever its numbers are.
+        for x in [0.0f32, 1.0, -0.37, 1e-9, 123.456] {
+            let numbers: Vec<u8> = x.to_le_bytes().repeat(16);
+            let v = [&[0x0a, 64][..], &numbers].concat();
+            assert!(fields(&framed(&v), 1 << 20) <= 33, "{x}");
+        }
+        assert_eq!(fields(b"", 10) + fields(&[0, 0, 0], 10) + fields(&framed(&[0xff; 9]), 10), 0);
+        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 100), 100);
+    }
+
+    #[test]
+    fn a_large_answer_stops_and_gives_its_share_back() {
+        let (r, held) = run(true, || {
+            (0..1000).for_each(|_| spend(1 << 20));
+            Ok(())
+        });
+        assert!(matches!(r, Err(ApiError::BadRequest(m)) if m.contains("too large")));
+        drop(held);
+        let (r, _held) = run(true, || {
+            spend(64 << 20);
+            Ok(())
+        });
+        assert!(r.is_ok());
+        let (r, _held) = run(false, || {
+            spend(usize::MAX);
+            Ok(())
+        });
+        assert!(r.is_ok(), "changes have no limit");
     }
 }

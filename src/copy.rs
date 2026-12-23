@@ -30,6 +30,11 @@ struct Server {
     client: Client<Connector, Full<Bytes>>,
 }
 
+/// Texts of a server, without characters that control a terminal.
+fn plain_text(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 fn encode(name: &str) -> String {
     percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
@@ -65,7 +70,8 @@ impl Server {
                     format!("{e}{}", cause.unwrap_or_default())
                 })?;
                 let status = r.status();
-                let body = r.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+                let body = http_body_util::Limited::new(r.into_body(), 1 << 30).collect().await;
+                let body = body.map_err(|e| e.to_string())?.to_bytes();
                 Ok::<_, String>((status, body))
             });
             match answer.await {
@@ -122,7 +128,7 @@ async fn copy(from: &Server, to: &Server, name: &str, again: bool) -> Result<boo
     let path = format!("/collections/{}", encode(name));
     let there = to.call("GET", &format!("{path}/exists"), None).await?["exists"] == json!(true);
     if there && !again {
-        println!("{name}: exists at the target, not copied (see --continue)");
+        println!("{}: exists at the target, not copied (see --continue)", plain_text(name));
         return Ok(false);
     }
     let info = from.call("GET", &path, None).await?;
@@ -176,7 +182,7 @@ async fn copy(from: &Server, to: &Server, name: &str, again: bool) -> Result<boo
         page = following?;
         if shown.elapsed() > Duration::from_secs(5) {
             shown = Instant::now();
-            println!("{name}: {done} of {total} points");
+            println!("{}: {done} of {total} points", plain_text(name));
         }
     }
     let (now, have) = (from.count(name).await?, to.count(name).await?);
@@ -185,7 +191,7 @@ async fn copy(from: &Server, to: &Server, name: &str, again: bool) -> Result<boo
             "{name}: the source has {now} points, the target {have}. Run it again with --continue"
         ));
     }
-    println!("{name}: {have} points copied");
+    println!("{}: {have} points copied", plain_text(name));
     Ok(true)
 }
 
@@ -211,7 +217,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     }
     let mut copied = Vec::new();
     for name in &wanted {
-        if copy(&from, &to, name, again).await? {
+        if copy(&from, &to, name, again).await.map_err(|e| plain_text(&e))? {
             copied.push(name.clone());
         }
     }
@@ -223,7 +229,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         if copied.iter().any(|c| c == name) && !have.iter().any(|h| h == alias) {
             let new = json!({"actions": [{"create_alias": {"alias_name": alias, "collection_name": name}}]});
             to.call("POST", "/collections/aliases", Some(&new)).await?;
-            println!("{name}: alias {alias}");
+            println!("{}: alias {}", plain_text(name), plain_text(alias));
         }
     }
     println!("{} of {} collections copied", copied.len(), wanted.len());

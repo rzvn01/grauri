@@ -152,6 +152,14 @@ impl Token {
         Some(Token { scope, exists })
     }
 
+    pub fn changes(&self) -> bool {
+        match &self.scope {
+            Scope::Manage | Scope::Edit => true,
+            Scope::Read => false,
+            Scope::Collections(names) => names.values().any(|r| !matches!(r, Right::Read)),
+        }
+    }
+
     /// Checks a request. Lists of collections are cut to the names that are returned.
     pub fn allow(&self, db: &Db, method: &str, path: &[&str], body: &Value) -> ApiResult<Option<Vec<&str>>> {
         if let Some((collection, filter)) = &self.exists {

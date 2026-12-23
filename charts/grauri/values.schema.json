@@ -32,7 +32,7 @@
     "serviceMonitor": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {"enabled": {"type": "boolean"}, "keyName": {"type": "string"}, "labels": {"type": "object"}}
+      "properties": {"enabled": {"type": "boolean"}, "keyName": {"type": "string"}, "serverName": {"type": "string"}, "insecureSkipVerify": {"type": "boolean"}, "labels": {"type": "object"}}
     },
     "models": {
       "type": "object",

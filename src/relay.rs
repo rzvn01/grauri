@@ -1,9 +1,10 @@
 //! Sends writes to the leader. Runs in front of both interfaces.
-use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT};
+use crate::access::{only_reads, only_reads_grpc, Keys, READ_LIMIT};
 use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
-use axum::body::{to_bytes, Body, Bytes};
+use crate::server::Source;
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
@@ -80,7 +81,7 @@ impl Relay {
     fn refused(&self, r: &Request) -> bool {
         let who = self.keys.check(&self.db, r.headers());
         if self.grpc {
-            return who.refused() || (matches!(who, Access::ReadOnly) && !only_reads_grpc(r.uri().path()));
+            return who.refused() || (!who.changes() && !only_reads_grpc(r.uri().path()));
         }
         let parts = parts_of(r.uri().path());
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -148,7 +149,8 @@ impl Relay {
             || path.contains("/points")
             || path.starts_with("/qdrant.Points/")
             || path.contains("/vectors/");
-        let limit = if path.starts_with("/auth/") {
+        let sign_in = !self.grpc && parts_of(path).first().is_some_and(|p| p == "auth");
+        let limit = if sign_in {
             16 << 10
         } else if self.reads(&r) {
             self.limit.min(READ_LIMIT)
@@ -156,7 +158,8 @@ impl Relay {
             self.limit
         };
         let (mut head, body) = r.into_parts();
-        let Ok(body) = to_bytes(body, limit).await else {
+        let reads = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
+        let Ok((body, _held)) = crate::limits::collect(body, limit, reads).await else {
             return self.too_large(limit);
         };
         if ask {
@@ -257,6 +260,10 @@ impl Relay {
 
     async fn forward(&self, leader: &Beat, mut r: Request) -> Sent {
         let address = if self.grpc { &leader.grpc } else { &leader.address };
+        if leader.fingerprint.is_empty() && !self.ha.fingerprint.lock().is_empty() {
+            // With a certificate, keys and passwords never leave without encryption.
+            return Sent::Unreached;
+        }
         let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };
         self.expected.lock().unwrap().clone_from(&leader.fingerprint);
         let rest = r.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -267,6 +274,14 @@ impl Relay {
         }
         *r.version_mut() = if self.grpc { axum::http::Version::HTTP_2 } else { axum::http::Version::HTTP_11 };
         r.headers_mut().insert(FORWARDED, HeaderValue::from_static("1"));
+        if let (false, Some(from)) =
+            (r.headers().contains_key("x-forwarded-for"), r.extensions().get::<Source>())
+        {
+            // The leader counts wrong passwords for each address.
+            if let Ok(v) = HeaderValue::from_str(&from.0.to_string()) {
+                r.headers_mut().insert("x-forwarded-for", v);
+            }
+        }
         let answer = self.client.request(r);
         tokio::pin!(answer);
         loop {

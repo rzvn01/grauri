@@ -41,11 +41,22 @@ pub struct Shape {
 impl Shape {
     pub fn new(v: &Value, payload_default: bool) -> Shape {
         let pick = |a: &str, b: &str| v.get(a).or(v.get(b)).cloned().unwrap_or(Value::Null);
-        let payload = match pick("with_payload", "with_payload") {
+        let mut payload = match pick("with_payload", "with_payload") {
             Value::Null => json!(payload_default),
             p => p,
         };
-        Shape { payload, vector: pick("with_vector", "with_vectors") }
+        let mut vector = pick("with_vector", "with_vectors");
+        // The lists are gone through for every point.
+        let once = |v: &mut Value| {
+            let mut seen = HashSet::new();
+            if let Some(a) = v.as_array_mut() {
+                a.retain(|x| x.as_str().is_some_and(|s| seen.insert(s.to_string())));
+            }
+        };
+        once(&mut vector);
+        once(&mut payload);
+        payload.as_object_mut().into_iter().flatten().for_each(|(_, v)| once(v));
+        Shape { payload, vector }
     }
 
     pub fn point(&self, inner: &Inner, slot: u32) -> Map<String, Value> {
@@ -53,6 +64,7 @@ impl Shape {
         out.insert("id".into(), inner.id(slot).json());
         let p = inner.payload(slot);
         let keys = |v: &Value| -> Vec<String> {
+            crate::limits::tick(v.as_array().map_or(0, Vec::len));
             v.as_array().into_iter().flatten().filter_map(|x| Some(x.as_str()?.to_string())).collect()
         };
         let include = |keys: Vec<String>| {
@@ -95,6 +107,8 @@ impl Shape {
         let mut vectors = match &self.vector {
             Value::Bool(true) => inner.vectors(slot),
             Value::Array(_) => keys(&self.vector)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .filter_map(|n| Some((n.clone(), inner.vector(slot, &n)?)))
                 .collect(),
@@ -408,7 +422,10 @@ impl<'a> Request<'a> {
             let using = body["using"].as_str().unwrap_or("").to_string();
             let limit = count_of(body, "limit", 10)?;
             let part = Request { inner, body, using, filters: filters.clone(), without };
-            lists.push(part.run(limit)?);
+            let found = part.run(limit)?;
+            // Kept until all of them are done, here and in two tables.
+            spend(300 + 60 * found.len());
+            lists.push(found);
         }
         let among: Option<HashSet<u32>> =
             (!parts.is_empty()).then(|| lists.iter().flatten().map(|x| x.0).collect());
@@ -820,7 +837,8 @@ fn grouped(inner: &Inner, body: &Value) -> ApiResult<Value> {
                         order.push(v.clone());
                     }
                     let list = members.entry(id).or_default();
-                    if list.len() < size && !list.contains(h) {
+                    // A point with the same value twice comes right after itself.
+                    if list.len() < size && list.last() != Some(h) {
                         list.push(*h);
                     }
                 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Attacks with restricted keys, with tokens and without a key. Every one of them
 worked once or was close to it. usage: attacks.py <grauri binary>"""
-import base64, hashlib, hmac, http.client, json, os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import atexit, base64, hashlib, hmac, http.client, json, os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 
 binary, KEY, READ = sys.argv[1], "a-long-test-key", "a-read-only-key"
 data = tempfile.mkdtemp()
@@ -19,6 +19,7 @@ def start(port, where=data, keys=True, **more):
         env.update(GRAURI_API_KEY=KEY, GRAURI_READ_ONLY_API_KEY=READ, GRAURI_TOKENS="true")
     limit = lambda: (resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30)), resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024)))
     p = subprocess.Popen([binary], env=env, preexec_fn=limit, stdout=subprocess.DEVNULL, stderr=open(f"/tmp/attack-{port}.log", "w"))
+    atexit.register(p.kill)
     for _ in range(100):
         try:
             if send("GET", "/readyz", port=port)[0] == 200:
@@ -118,8 +119,9 @@ for _ in range(60):
 time.sleep(1)
 alive("slow downloads")
 [s.close() for s in idle]
-silent = [socket.create_connection(("127.0.0.1", 8210)) for _ in range(150)]
-half = [socket.create_connection(("127.0.0.1", 8210)) for _ in range(50)]
+# From another address, which may not take all places.
+silent = [socket.create_connection(("127.0.0.1", 8210), source_address=("127.0.0.2", 0)) for _ in range(150)]
+half = [socket.create_connection(("127.0.0.1", 8210), source_address=("127.0.0.2", 0)) for _ in range(50)]
 [s.sendall(b"GET / HTTP/1.1\r\nhost: x\r\n") for s in half]
 alive("silent connections")
 time.sleep(22)
@@ -170,5 +172,104 @@ assert web() == 200 and web(origin="http://127.0.0.1:8240", sec_fetch_site="same
 assert web(origin="https://evil.example") == web(sec_fetch_site="cross-site") == web(host="evil.example", origin="http://evil.example") == 403
 free.kill()
 print("attacks: websites and a server without a key", flush=True)
+
+# --- What one small request may cost, and what people without a key can hold up. ---
+def grpc(path, body=b"", head=None, port=8211):
+    return send("POST", path, raw=b"\0" + struct.pack(">I", len(body)) + body, key=None, port=port, head={"content-type": "application/grpc", **(head or {})})
+
+
+def together(n, f):
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(f())) for _ in range(n)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    return out
+
+
+B = "/collections/budget"
+assert send("PUT", B, {"vectors": {"size": 8, "distance": "Dot"}, "sparse_vectors": {"s": {}}})[0] == 200
+for k in range(10):
+    assert send("PUT", B + "/points?wait=true", {"points": [{"id": k * 1000 + i, "vector": [i, 1, 2, 3, 4, 5, 6, k], "payload": {"a": i, "t": "x" * (2000 if i == 0 else 1)}} for i in range(1000)]})[0] == 200
+large = {
+    "the same point again and again": ("", {"ids": [0] * 200000}),
+    "a batch that returns everything often": ("/query/batch", {"searches": [{"limit": 10000, "with_payload": True, "with_vector": True}] * 800}),
+    "feedback that compares all with all": ("/query", {"query": {"relevance_feedback": {"target": 1, "feedback": [{"example": 1, "score": i} for i in range(15000)], "strategy": {"naive": {"a": 1, "b": 1, "c": 1}}}}, "limit": 1}),
+}
+for what, (path, body) in large.items():
+    status, r = send("POST", B + "/points" + path, body, key=READ)
+    assert status == 400 and b"too large" in r, (what, status, r[:200])
+    alive(what)
+assert 200 in {s for s, _ in together(8, lambda: send("POST", B + "/points", {"ids": [0] * 40000}, key=READ))}
+alive("many large answers at the same time")
+for what, body in {
+    "very many prefetches": {"prefetch": [{"query": [1] * 8, "limit": 10000}] * 1000, "query": {"fusion": "rrf"}, "limit": 1},
+    "the same example again and again": {"query": {"recommend": {"positive": [1] * 900000, "strategy": "best_score"}}, "limit": 1},
+    "the same vector again and again": {"query": [1] * 8, "limit": 10000, "with_vector": ["s"] * 900000},
+}.items():
+    assert send("POST", B + "/points/query", body, key=READ)[0] in (200, 400), what
+    alive(what)
+assert send("POST", B + "/points/query/groups", {"query": [1] * 8, "group_by": "t", "limit": 10, "group_size": 10**6}, key=READ)[0] == 200
+begin = time.time()
+status, r = send("POST", B + "/points/count", {"filter": {"must": [{"is_empty": {"key": "zz"}}] * 250000}}, key=READ)
+assert status == 400 and b"seconds" in r and time.time() - begin < 45, (status, r[:200], time.time() - begin)
+alive("a filter with very many conditions")
+assert send("PUT", "/collections/half", {"vectors": {"size": 2, "distance": "Dot", "datatype": "float16"}})[0] == 200
+assert send("PUT", "/collections/half/points?wait=true", {"points": [{"id": 1, "vector": [1e30, 1]}]})[0] == 400
+for o in ({"k": -1}, {"b": 2}, {"avg_len": 0}, {"k": 1e300, "avg_len": 1e300, "b": 1}):
+    v = {"s": {"text": "hello world", "model": "qdrant/bm25", "options": o}}
+    assert send("PUT", B + "/points?wait=true", {"points": [{"id": 5, "vector": v}]})[0] == 400, o
+alive("numbers that a backup could not hold")
+assert send("PUT", B + "/index?wait=true", {"field_name": "..", "field_schema": "keyword"})[0] == 400
+
+# The dashboard: signing out, wrong passwords from elsewhere, and its cookie on gRPC.
+page = {"x-grauri-page": "1"}
+
+
+def sign_in(password, name="visitor", at="10.0.0.1"):
+    c = http.client.HTTPConnection("127.0.0.1", 8210, timeout=60)
+    c.request("POST", "/auth/login", json.dumps({"username": name, "password": password}), {**page, "content-type": "application/json", "x-forwarded-for": at})
+    r = c.getresponse()
+    r.read()
+    return r.status, (r.getheader("set-cookie") or "").split(";")[0]
+
+
+told = json.loads(send("POST", "/users", {"action": "create", "username": "visitor", "role": "admin"}, head=page)[1])["result"]["password"]
+status, cookie = sign_in(told)
+assert status == 200 and send("GET", "/auth/me", key=None, head={"cookie": cookie})[1].count(b"visitor")
+assert grpc("/qdrant.Collections/List", head={"cookie": cookie})[0] in (200, 401) and b"budget" not in grpc("/qdrant.Collections/List", head={"cookie": cookie})[1]
+send("POST", "/auth/logout", {}, key=None, head={**page, "cookie": cookie})
+assert not send("GET", "/auth/me", key=None, head={"cookie": cookie})[1].count(b"visitor"), "a copy of the cookie still works"
+for _ in range(11):
+    last = sign_in("a wrong password", at="10.6.6.6")[0]
+assert last == 401 and sign_in(told, at="10.6.6.6")[0] == 401 and sign_in(told)[0] == 200, "others were locked out"
+alive("sign-in, signing out and the cookie")
+
+# Two bytes in a message of gRPC can become a value of a hundred.
+bomb = b"\n\6budget" + b"\x12\0" * 3_900_000
+c = lambda path, body, key: send("POST", path, raw=b"\0" + struct.pack(">I", len(body)) + body, key=key, port=8211, head={"content-type": "application/grpc"})
+assert not c("/qdrant.Points/Count", bomb, READ)[1]
+together(6, lambda: c("/qdrant.Points/QueryBatch", bomb, READ))
+used = int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 >> 20
+assert used < 1200, f"memory {used} MB"
+alive(f"values in gRPC ({used} MB)")
+
+# A sender that stops in the middle does not hold its place for ever.
+s = socket.create_connection(("127.0.0.1", 8210))
+s.sendall(b"POST /auth/login HTTP/1.1\r\nhost: x\r\nx-grauri-page: 1\r\ncontent-length: 100\r\n\r\n{")
+s.settimeout(25)
+assert b"413" in s.recv(100)
+alive("a sign-in that never ends")
+
+# Without a key, no page of another website may use gRPC either.
+where = tempfile.mkdtemp()
+q = start(8250, where, keys=False)
+assert send("PUT", "/collections/keep", {"vectors": {"size": 2, "distance": "Dot"}}, key=None, port=8250)[0] == 200
+for head in ({"origin": "http://evil.example"}, {"sec-fetch-site": "cross-site"}, {"content-type": "text/plain"}):
+    grpc("/qdrant.Collections/Delete", b"\n\4keep", head, 8251)
+    assert send("GET", "/collections/keep", key=None, port=8250)[0] == 200, head
+assert send("GET", "/collections", key=None, port=8250, head={"host": "evil.example", "user-agent": "Mozilla/5.0"})[0] == 403
+grpc("/qdrant.Collections/Delete", b"\n\4keep", None, 8251)
+assert send("GET", "/collections/keep", key=None, port=8250)[0] == 404, "gRPC itself has to work"
+q.kill()
+print("attacks: websites on gRPC", flush=True)
 p.kill()
 print("attacks ok")

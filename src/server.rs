@@ -1,13 +1,16 @@
 //! Accepts connections. Slow or silent clients are disconnected, and there is a
 //! limit on open connections, so that they cannot use up all files.
+use axum::body::{Body, Bytes, HttpBody};
 use axum::serve::Listener;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use std::collections::HashMap;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -19,6 +22,79 @@ const FIRST: Duration = Duration::from_secs(20);
 /// Time for the headers of a request, also counted while a connection is idle.
 const HEADERS: Duration = Duration::from_secs(75);
 const MOST: usize = 10_000;
+/// The next part of a request has to arrive in this time, and all of it in the other.
+const PART: Duration = Duration::from_secs(30);
+const WHOLE: Duration = Duration::from_secs(1800);
+
+/// The address a connection comes from.
+#[derive(Clone, Copy)]
+pub struct Source(pub IpAddr);
+
+/// Fails if the sender stops in the middle.
+struct Timed {
+    body: Body,
+    part: Pin<Box<Sleep>>,
+    whole: Pin<Box<Sleep>>,
+}
+
+impl HttpBody for Timed {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        c: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        let next = Pin::new(&mut self.body).poll_frame(c);
+        if next.is_ready() {
+            self.part.as_mut().reset(tokio::time::Instant::now() + PART);
+            return next;
+        }
+        if self.part.as_mut().poll(c).is_ready() || self.whole.as_mut().poll(c).is_ready() {
+            let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            return Poll::Ready(Some(Err(axum::Error::new(late))));
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Open connections of each address, so that one of them cannot take all.
+#[derive(Clone, Default)]
+struct Guests(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Guest(Guests, IpAddr);
+
+impl Guests {
+    fn enter(&self, ip: IpAddr, most: usize) -> Option<Guest> {
+        let mut all = self.0.lock().unwrap();
+        let n = all.entry(ip).or_insert(0);
+        if *n >= most {
+            return None;
+        }
+        *n += 1;
+        Some(Guest(self.clone(), ip))
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let mut all = self.0 .0.lock().unwrap();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// Raises the limit of open files as far as allowed and leaves room for data.
 fn connections() -> usize {
@@ -76,9 +152,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Patient<S> {
 /// Serves until `stop` is done, then finishes the open requests.
 pub async fn run<L>(mut listener: L, router: axum::Router, stop: impl Future<Output = ()>)
 where
-    L: Listener,
+    L: Listener<Addr = SocketAddr>,
 {
-    let slots = Arc::new(Semaphore::new(connections()));
+    let most = connections();
+    let slots = Arc::new(Semaphore::new(most));
+    let guests = Guests::default();
     let open = GracefulShutdown::new();
     let mut builder = Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADERS);
@@ -89,19 +167,30 @@ where
         // Without a free slot, new connections wait in the queue of the system.
         let next = async {
             let slot = slots.clone().acquire_owned().await.expect("the semaphore stays open");
-            (slot, listener.accept().await.0)
+            (slot, listener.accept().await)
         };
-        let (slot, stream) = tokio::select! {
+        let (slot, (stream, from)) = tokio::select! {
             next = next => next,
             _ = &mut stop => break,
         };
+        let from = from.ip().to_canonical();
+        // An ingress is one address too, so it may use most of them.
+        let Some(guest) = guests.enter(from, most * 3 / 4) else { continue };
         let io = Patient { stream, limit: Some(Box::pin(tokio::time::sleep(FIRST))) };
-        let service = TowerToHyperService::new(router.clone());
+        let service = TowerToHyperService::new(router.clone().layer(axum::middleware::map_request(
+            move |mut r: axum::extract::Request| async move {
+                r.extensions_mut().insert(Source(from));
+                r.map(|body| {
+                    let after = |t| Box::pin(tokio::time::sleep(t));
+                    Body::new(Timed { body, part: after(PART), whole: after(WHOLE) })
+                })
+            },
+        )));
         let connection = builder.serve_connection(TokioIo::new(io), service).into_owned();
         let connection = open.watch(connection);
         tokio::spawn(async move {
             let _ = connection.await;
-            drop(slot);
+            drop((slot, guest));
         });
     }
     open.shutdown().await;

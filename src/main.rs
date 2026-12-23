@@ -83,6 +83,35 @@ const PAGE: &str = "x-grauri-page";
 /// Sign-ins that are being checked. Every one keeps a processor busy for a moment.
 static SIGNINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+/// Sign-ins of each address, so that one of them cannot hold up all others.
+static PLACES: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+struct Place(String);
+
+impl Place {
+    fn take(from: &str) -> Option<Place> {
+        let mut all = PLACES.lock().unwrap();
+        let n = all.entry(from.into()).or_insert(0);
+        (*n < 4).then(|| {
+            *n += 1;
+            Place(from.into())
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut all = PLACES.lock().unwrap();
+        if all.get_mut(&self.0).is_some_and(|n| {
+            *n -= 1;
+            *n == 0
+        }) {
+            all.remove(&self.0);
+        }
+    }
+}
+
 /// Signing in and out of the dashboard, and the own password.
 async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) -> Response {
     let say = |code: StatusCode, m: &str| reply(code, &json!({"status": {"error": m}}));
@@ -119,15 +148,35 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
         r
     };
     if what == "logout" {
+        let own = grauri::access::session_of(req.headers()).map(String::from);
+        if let (Some(_), Some(own)) = (person, own) {
+            let work = app.clone();
+            let end = move || work.db.change_accounts(|a| Ok(((), a.end(&own))));
+            match tokio::task::spawn_blocking(end).await {
+                Ok(Err(ApiError::Standby)) => return elsewhere("no"),
+                Ok(Ok(())) => {}
+                _ => return say(StatusCode::INTERNAL_SERVER_ERROR, "signing out failed, see the server log"),
+            }
+        }
         return with(cookie("", 0), json!(true));
     }
-    let Ok(bytes) = to_bytes(req.into_body(), 16 << 10).await else {
-        return say(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+    // The last address was added by the server in front, if there is one.
+    let given = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let given = given.and_then(|v| v.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok());
+    let from = given.or_else(|| req.extensions().get::<server::Source>().map(|f| f.0));
+    let from = from.map_or(String::new(), |ip| ip.to_string());
+    let body = tokio::time::timeout(std::time::Duration::from_secs(10), to_bytes(req.into_body(), 16 << 10));
+    let Ok(Ok(bytes)) = body.await else {
+        return say(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large or too slow");
     };
     let Ok(ask) = serde_json::from_slice::<Value>(&bytes) else {
         return say(StatusCode::BAD_REQUEST, "the body is not valid JSON");
     };
-    let Ok(_turn) = SIGNINS.try_acquire() else {
+    let Some(_place) = Place::take(&from) else {
+        return say(StatusCode::TOO_MANY_REQUESTS, "Too many sign-ins from this address at the same time.");
+    };
+    let Ok(Ok(_turn)) = tokio::time::timeout(std::time::Duration::from_secs(10), SIGNINS.acquire()).await
+    else {
         return say(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many people sign in right now. Try again in a moment.",
@@ -152,7 +201,10 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
                 db.accounts.read().start_with_key(&key)
             }
             "login" => {
-                db.change_accounts(|a| Ok(((), a.sign_in(&name, &password).map_err(wrong)?)))?;
+                // Without the lock for changes, so that nobody else has to wait.
+                let all = db.accounts.read().clone();
+                let stamp = all.check(&name, &password, &from).map_err(wrong)?;
+                db.change_accounts(|a| Ok(((), a.signed_in(&name, stamp).map_err(wrong)?)))?;
                 db.accounts.read().start(&name)
             }
             "password" => {
@@ -278,7 +330,10 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         return refuse(ApiError::Forbidden(format!("changes with a session need the header `{PAGE}`")));
     }
     if path == "/metrics" {
-        return metrics(&app).into_response();
+        // Waits for the locks of the collections, which may take as long as a search.
+        let made = tokio::task::spawn_blocking(move || metrics(&app)).await;
+        return made
+            .map_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response(), |m| m.into_response());
     }
     let limit = if only_reads(&method, &parts) { app.limit.min(READ_LIMIT) } else { app.limit };
     let file =
@@ -295,9 +350,14 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         .map(|(k, v)| (decode(k), decode(v)))
         .collect();
     let too_large = |m: String| reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": m}}));
-    let Ok(bytes) = to_bytes(req.into_body(), limit).await else {
-        return too_large(format!("the request is incomplete or larger than {limit} bytes"));
+    let headers = req.headers().clone();
+    let reads = only_reads(&method, &parts);
+    let (bytes, _held) = match limits::collect(req.into_body(), limit, reads).await {
+        Ok(b) => b,
+        Err(why) => return too_large(why),
     };
+    // The rights may have changed while the body arrived.
+    let who = app.keys.check(&app.db, &headers);
     // Every value takes 32 bytes or more in memory, however short its text is.
     let values = bytes.iter().filter(|b| matches!(b, b',' | b'[' | b'{')).count();
     if values > if limit == app.limit { 8_000_000 } else { 1_000_000 } {
@@ -309,7 +369,6 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         n => ROOM.acquire_many(n as u32).await.ok(),
     };
     let work = app.clone();
-    let reads = only_reads(&method, &parts);
     let result = tokio::task::spawn_blocking(move || {
         let body = match bytes.is_empty() {
             true => Value::Null,
@@ -362,7 +421,13 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
 struct FileBody {
     file: tokio::fs::File,
     part: Vec<u8>,
-    _slot: tokio::sync::SemaphorePermit<'static>,
+    /// Taken away from clients that do not read.
+    slot: Arc<std::sync::Mutex<Slot>>,
+}
+
+struct Slot {
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    moved: bool,
 }
 
 impl hyper::body::Body for FileBody {
@@ -375,6 +440,7 @@ impl hyper::body::Body for FileBody {
     ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>> {
         use std::task::Poll;
         let me = &mut *self;
+        me.slot.lock().unwrap().moved = true;
         me.part.resize(128 << 10, 0);
         let mut space = tokio::io::ReadBuf::new(&mut me.part);
         match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut me.file), c, &mut space) {
@@ -403,7 +469,7 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
         let Some(found) = found else {
             return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
         };
-        let Ok(_slot) = DOWNLOADS.try_acquire() else {
+        let Ok(slot) = DOWNLOADS.try_acquire() else {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many downloads at once; try again later".into(),
@@ -417,7 +483,20 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
         let Ok((file, size)) = opened.await else {
             return error(StatusCode::NOT_FOUND, format!("Not found: Snapshot {file} not found"));
         };
-        let data = FileBody { file, part: Vec::new(), _slot };
+        let slot = Arc::new(std::sync::Mutex::new(Slot { permit: Some(slot), moved: true }));
+        let watched = Arc::downgrade(&slot);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let Some(slot) = watched.upgrade() else { return };
+                let mut slot = slot.lock().unwrap();
+                if !std::mem::take(&mut slot.moved) {
+                    slot.permit = None;
+                    return;
+                }
+            }
+        });
+        let data = FileBody { file, part: Vec::new(), slot };
         let head = [
             (header::CONTENT_TYPE, "application/octet-stream".into()),
             (header::CONTENT_LENGTH, size.to_string()),
@@ -438,9 +517,17 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
         };
         let to = dir.path().join("snapshot");
         let Ok(mut out) = tokio::fs::File::create(&to).await else { break };
+        let mut size = 0usize;
         loop {
             match field.chunk().await {
                 Ok(Some(part)) => {
+                    // Looked at every 32 MB.
+                    if size == 0 || (size >> 25) != ((size + part.len()) >> 25) {
+                        if let Some(free) = app.db.tight() {
+                            return error(StatusCode::INSUFFICIENT_STORAGE, Error::Full(free).to_string());
+                        }
+                    }
+                    size += part.len();
                     if let Err(e) = out.write_all(&part).await {
                         return error(StatusCode::INSUFFICIENT_STORAGE, format!("storing the upload: {e}"));
                     }
@@ -574,7 +661,13 @@ async fn main() {
         Some("true") => true,
         Some(_) => fail("GRAURI_TOKENS must be true or false", 2),
     };
+    for name in ["GRAURI_API_KEY", "GRAURI_READ_ONLY_API_KEY"] {
+        if std::env::var(name).is_ok_and(|v| v.is_empty()) {
+            fail(format!("{name} is set but empty. Remove it if everybody may have access"), 2);
+        }
+    }
     let keys = Keys { full: env("GRAURI_API_KEY"), read_only: env("GRAURI_READ_ONLY_API_KEY"), tokens };
+    accounts::bind_sessions(keys.full.as_deref().unwrap_or_default());
     if tokens && keys.full.is_none() {
         fail("GRAURI_TOKENS needs a GRAURI_API_KEY", 2);
     }
@@ -635,6 +728,9 @@ async fn main() {
         }));
         if let Some(tls) = &tls {
             *ha.fingerprint.lock() = tls.fingerprint();
+            if ha.fingerprint.lock().is_empty() {
+                fail("the certificate cannot be read again", 2);
+            }
         }
         (ha, host)
     });

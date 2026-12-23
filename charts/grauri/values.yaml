@@ -32,8 +32,12 @@ cache:
 # Metrics for the Prometheus Operator.
 serviceMonitor:
   enabled: false
-  # Entry of the secret that Prometheus uses. `read-only-api-key` is enough.
-  keyName: api-key
+  # Entry of the secret that Prometheus uses. Your own secret needs it too.
+  keyName: read-only-api-key
+  # With tlsSecret: the name in the certificate (empty: the name of the release). It is checked
+  # with the entry ca.crt of the secret.
+  serverName: ""
+  insecureSkipVerify: false
   # Labels that your Prometheus looks for.
   labels: {}
 # Embedding models that turn texts into vectors in the server. The claim holds one folder per model.

@@ -20,7 +20,15 @@ spec:
       {{- if .Values.tlsSecret }}
       scheme: https
       tlsConfig:
+        {{- if .Values.serviceMonitor.insecureSkipVerify }}
         insecureSkipVerify: true
+        {{- else }}
+        serverName: {{ .Values.serviceMonitor.serverName | default .Release.Name }}
+        ca:
+          secret:
+            name: {{ .Values.tlsSecret }}
+            key: ca.crt
+        {{- end }}
       {{- end }}
       {{- if .Values.auth }}
       authorization:

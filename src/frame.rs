@@ -86,7 +86,8 @@ pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
             None => {
                 for probe in at + 1..buf.len() {
                     if let Some((durable, _, _)) = decode(buf, probe) {
-                        if durable > at as u64 {
+                        // A frame cannot vouch for what comes after it.
+                        if durable > at as u64 && durable <= probe as u64 {
                             return Err(Error::Corrupt(format!("{name} at byte {at}")));
                         }
                     }

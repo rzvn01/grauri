@@ -160,7 +160,8 @@ struct Contents {
 }
 
 fn check_name(name: &str) -> ApiResult<()> {
-    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) || [".", ".."].contains(&name)
+    {
         return Err(bad(format!("invalid collection name `{name}`")));
     }
     Ok(())
@@ -550,8 +551,9 @@ impl Db {
     pub fn freeze(&self) -> ApiResult<Moment> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         let frozen = engine.freeze()?;
-        let all = self.collections.read();
-        let collections = all.iter().map(|(n, c)| (n.clone(), c.inner.read().len() as u64)).collect();
+        // A long search in one collection must not hold up the others here.
+        let all: Vec<_> = self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect();
+        let collections = all.into_iter().map(|(n, c)| (n, c.inner.read().len() as u64)).collect();
         Ok(Moment { segments: frozen.segments.clone(), collections, _frozen: frozen })
     }
 
@@ -734,7 +736,10 @@ impl Db {
     fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         // Settings and accounts are small and may be needed to make room.
-        if ops.iter().any(|op| matches!(op, Op::Put(k, _) if !k.starts_with(b"m/"))) {
+        if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
+            return Err(bad("the settings would be larger than 4 MB"));
+        }
+        if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
             self.check_room(&engine)?;
         }
         if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
@@ -997,12 +1002,13 @@ impl Db {
         name: &str,
         edit: impl FnOnce(&mut Value, &mut BTreeMap<String, u64>) -> ApiResult<bool>,
     ) -> ApiResult<u64> {
-        let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
+        let real = self.name_of(&c)?;
         let old = (c.config.read().clone(), c.versions.read().clone());
         let (mut config, mut versions) = old.clone();
         if edit(&mut config, &mut versions)? {
+            check_depth(&[&config])?;
             let (dense, sparse) = self.names_in(&config)?;
             *c.config.write() = config;
             *c.versions.write() = versions;
@@ -1268,9 +1274,9 @@ impl Db {
         check_path(field)?;
         check_depth(&spec.into_iter().collect::<Vec<_>>())?;
         let new = spec.map(Field::new).transpose()?;
-        let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
+        let real = self.name_of(&c)?;
         let old = c.inner.write().set_schema(field, new);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
@@ -1278,6 +1284,13 @@ impl Db {
             return Err(e);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The own name. An alias can point to another collection from one moment to the next.
+    fn name_of(&self, c: &Arc<Collection>) -> ApiResult<String> {
+        let all = self.collections.read();
+        let own = all.iter().find(|(_, x)| Arc::ptr_eq(x, c)).map(|(n, _)| n.clone());
+        own.ok_or_else(|| ApiError::NotFound("Not found: the collection was just replaced".into()))
     }
 
     fn lock<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<parking_lot::MutexGuard<'a, bool>> {

@@ -92,7 +92,8 @@ pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
 }
 
 pub fn create_new(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    // The files hold password hashes. Other accounts of the computer have no use for them.
+    OpenOptions::new().write(true).create_new(true).mode(0o640).open(path)
 }
 
 /// Publishes `bytes` as `dst` only if `dst` does not exist yet. Returns false

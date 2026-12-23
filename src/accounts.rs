@@ -74,6 +74,8 @@ pub struct Accounts {
     pub keys: BTreeMap<String, ApiKey>,
     /// Signs sessions.
     secret: Option<Vec<u8>>,
+    /// Sessions that were ended by signing out, until they would have ended anyway.
+    ended: BTreeMap<String, u64>,
 }
 
 /// Somebody with a valid session.
@@ -178,9 +180,58 @@ fn collections_of(v: &Value) -> ApiResult<Option<Vec<String>>> {
 /// Failed sign-ins of this instance.
 static FAILED: Mutex<BTreeMap<String, (u32, Instant)>> = Mutex::new(BTreeMap::new());
 
-fn locked(username: &str) -> bool {
+/// Wrong passwords for one name from everywhere. Much more than for one address, or anybody
+/// could keep others out.
+const ALL_TRIES: u32 = 200;
+
+fn full(e: Option<&(u32, Instant)>, tries: u32) -> bool {
+    e.is_some_and(|(n, at)| *n >= tries && at.elapsed() < LOCK)
+}
+
+/// Whether somebody at this address has to wait.
+fn locked(username: &str, from: &str) -> bool {
     let failed = FAILED.lock();
-    failed.get(username).is_some_and(|(n, at)| *n >= TRIES && at.elapsed() < LOCK)
+    full(failed.get(username), ALL_TRIES) || full(failed.get(&format!("{username} {from}")), TRIES)
+}
+
+fn locked_anywhere(username: &str) -> bool {
+    let failed = FAILED.lock();
+    let start = format!("{username} ");
+    let mut each = failed.range(start.clone()..).take_while(|(k, _)| k.starts_with(&start));
+    full(failed.get(username), ALL_TRIES) || each.any(|(_, e)| full(Some(e), TRIES))
+}
+
+fn count_wrong(username: &str, from: &str) {
+    let mut failed = FAILED.lock();
+    failed.retain(|_, (_, at)| at.elapsed() < LOCK);
+    for k in [username.to_string(), format!("{username} {from}")] {
+        if failed.len() >= 10_000 && !failed.contains_key(&k) {
+            // The one that was quiet for the longest time makes room.
+            let oldest = failed.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| k.clone());
+            oldest.map(|k| failed.remove(&k));
+        }
+        let e = failed.entry(k).or_insert((0, Instant::now()));
+        *e = (e.0 + 1, Instant::now());
+    }
+}
+
+fn unlock(username: &str) {
+    let start = format!("{username} ");
+    FAILED.lock().retain(|k, _| k != username && !k.starts_with(&start));
+}
+
+static BOUND: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Sessions also need the API key of the server. The stored secret is in every backup, and
+/// must not be enough to make a session.
+pub fn bind_sessions(key: &str) {
+    let _ = BOUND.set(key.as_bytes().to_vec());
+}
+
+fn session_key(secret: &[u8]) -> hmac::Key {
+    let own = BOUND.get().map_or(&[][..], |k| k);
+    let both = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), own);
+    hmac::Key::new(hmac::HMAC_SHA256, both.as_ref())
 }
 
 /// Changes to store: the key below `PREFIX` and the new value, None to delete.
@@ -199,6 +250,14 @@ impl Accounts {
             ("key", Some(v)) => serde_json::from_slice(v).map(|k| self.keys.insert(name.into(), k)).is_ok(),
             ("secret", Some(v)) => {
                 self.secret = Some(v.to_vec());
+                true
+            }
+            ("ended", Some(v)) => {
+                let until = std::str::from_utf8(v).ok().and_then(|v| v.parse().ok());
+                until.map(|t| self.ended.insert(name.into(), t)).is_some()
+            }
+            ("ended", None) => {
+                self.ended.remove(name);
                 true
             }
             ("user", None) => {
@@ -227,11 +286,11 @@ impl Accounts {
 
     /// The person of a session, or None if it is not valid any more.
     pub fn session(&self, cookie: &str) -> Option<Person> {
-        let secret = hmac::Key::new(hmac::HMAC_SHA256, self.secret.as_ref()?);
+        let secret = session_key(self.secret.as_ref()?);
         let (text, mac) = cookie.rsplit_once('.')?;
         hmac::verify(&secret, text.as_bytes(), &unhex(mac)?).ok()?;
         let v: Value = serde_json::from_slice(&unhex(text)?).ok()?;
-        if v["until"].as_u64()? <= now() {
+        if v["until"].as_u64()? <= now() || v["id"].as_str().is_some_and(|i| self.ended.contains_key(i)) {
             return None;
         }
         let username = v["user"].as_str()?;
@@ -262,10 +321,23 @@ impl Accounts {
         self.secret.is_none().then(|| vec![("secret/session".into(), Some(random(32)))])
     }
 
+    /// Signing out. A copy of the cookie does not work any more either.
+    pub fn end(&self, cookie: &str) -> Save {
+        let read = || serde_json::from_slice::<Value>(&unhex(cookie.rsplit_once('.')?.0)?).ok();
+        let Some(v) = self.session(cookie).and_then(|_| read()) else { return Vec::new() };
+        let (Some(id), Some(until)) = (v["id"].as_str(), v["until"].as_u64()) else { return Vec::new() };
+        let old = self.ended.iter().filter(|(_, until)| **until <= now());
+        let mut save: Save = old.map(|(id, _)| (format!("ended/{id}"), None)).collect();
+        save.push((format!("ended/{id}"), Some(until.to_string().into_bytes())));
+        save
+    }
+
     fn sign(&self, v: &Value) -> ApiResult<String> {
+        let mut v = v.clone();
+        v["id"] = json!(hex(&random(12)));
         let secret = self.secret.as_ref().ok_or_else(|| bad("sessions are not ready"))?;
         let text = hex(v.to_string().as_bytes());
-        let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), text.as_bytes());
+        let mac = hmac::sign(&session_key(secret), text.as_bytes());
         Ok(format!("{text}.{}", hex(mac.as_ref())))
     }
 
@@ -291,7 +363,7 @@ impl Accounts {
     pub fn list_users(&self) -> Value {
         let one = |(username, u): (&String, &User)| {
             json!({"username": username, "name": u.name, "role": u.role, "collections": u.collections,
-                "disabled": u.disabled, "mustChange": u.must_change, "locked": locked(username),
+                "disabled": u.disabled, "mustChange": u.must_change, "locked": locked_anywhere(username),
                 "created": u.created, "lastLogin": u.last_login})
         };
         json!({"users": self.users.iter().map(one).collect::<Vec<_>>()})
@@ -342,7 +414,7 @@ impl Accounts {
                 let password = temporary_password();
                 told = json!({"password": password});
                 (u.password, u.must_change, u.stamp) = (hash(&password), true, u.stamp + 1);
-                FAILED.lock().remove(&username);
+                unlock(&username);
                 u
             }
             Some("delete") => {
@@ -370,13 +442,15 @@ impl Accounts {
             if disabled && username == who {
                 return Err(bad("you cannot disable your own account"));
             }
+            // Old sessions do not come back when the account is enabled again.
+            user.stamp += u64::from(user.disabled != disabled);
             user.disabled = disabled;
         }
         if username == who && user.role != Role::Admin {
             return Err(bad("you cannot take away your own administrator role"));
         }
         if ask["unlock"] == json!(true) {
-            FAILED.lock().remove(&username);
+            unlock(&username);
         }
         Ok((told, vec![stored("user", &username, &user)]))
     }
@@ -404,10 +478,14 @@ impl Accounts {
         Ok((json!({"id": id, "key": key}), vec![stored("key", &id, &new)]))
     }
 
-    /// Checks a sign-in. The reason for a refusal is the same for unknown names.
-    pub fn sign_in(&self, username: &str, password: &str) -> Result<Save, String> {
+    /// Checks a sign-in and returns the stamp of the account. The reason for a refusal is the
+    /// same for unknown names. Takes a while.
+    pub fn check(&self, username: &str, password: &str, from: &str) -> Result<u64, String> {
         let wrong = || "User name or password is wrong.".to_string();
-        if locked(username) {
+        if username.len() > 64 {
+            return Err(wrong());
+        }
+        if locked(username, from) {
             return Err("Too many wrong passwords. Try again in 15 minutes, or ask an administrator.".into());
         }
         let user = self.users.get(username);
@@ -415,24 +493,24 @@ impl Accounts {
         const NOBODY: &str = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
         let right = verify(password, user.map_or(NOBODY, |u| &u.password));
         let Some(user) = user.filter(|u| right && !u.disabled) else {
-            let mut failed = FAILED.lock();
-            failed.retain(|_, (_, at)| at.elapsed() < LOCK);
-            if failed.len() < 10_000 && username.len() <= 64 {
-                let e = failed.entry(username.into()).or_insert((0, Instant::now()));
-                *e = (e.0 + 1, Instant::now());
-            }
+            count_wrong(username, from);
             return Err(wrong());
         };
-        FAILED.lock().remove(username);
+        FAILED.lock().remove(&format!("{username} {from}"));
+        Ok(user.stamp)
+    }
+
+    /// Notes a sign-in, unless the account changed since its password was checked.
+    pub fn signed_in(&self, username: &str, stamp: u64) -> Result<Save, String> {
+        let user = self.users.get(username).filter(|u| u.stamp == stamp && !u.disabled);
+        let user = user.ok_or("The account has just changed. Sign in again.")?;
         Ok(vec![stored("user", username, &User { last_login: Some(now()), ..user.clone() })])
     }
 
     pub fn change_password(&self, username: &str, old: &str, new: &str) -> ApiResult<Save> {
         let user = self.users.get(username).ok_or_else(|| bad("this sign-in has no password"))?;
-        if locked(username) || !verify(old, &user.password) {
-            let mut failed = FAILED.lock();
-            let e = failed.entry(username.into()).or_insert((0, Instant::now()));
-            *e = (e.0 + 1, Instant::now());
+        if locked(username, "own") || !verify(old, &user.password) {
+            count_wrong(username, "own");
             return Err(bad("the current password is wrong"));
         }
         check_password(new, username)?;
@@ -469,8 +547,9 @@ mod tests {
         let (told, s) = a.change_user(&ask, "").unwrap();
         save(&mut a, s);
         let first = told["password"].as_str().unwrap().to_string();
-        assert!(a.sign_in("anna", "wrong").is_err() && a.sign_in("nobody", &first).is_err());
-        let s = a.sign_in("anna", &first).unwrap();
+        assert!(a.check("anna", "wrong", "x").is_err() && a.check("nobody", &first, "x").is_err());
+        let stamp = a.check("anna", &first, "x").unwrap();
+        let s = a.signed_in("anna", stamp).unwrap();
         save(&mut a, s);
         let session = a.start("anna").unwrap();
         assert!(a.session(&session).unwrap().must_change);
@@ -487,7 +566,7 @@ mod tests {
             a.change_user(&json!({"action": "update", "username": "anna", "disabled": true}), "").unwrap();
         save(&mut a, s);
         assert!(a.session(&session).is_none(), "a disabled user must be out");
-        assert!(a.sign_in("anna", "a much longer one").is_err());
+        assert!(a.check("anna", "a much longer one", "x").is_err());
     }
 
     #[test]

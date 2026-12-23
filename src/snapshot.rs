@@ -42,9 +42,35 @@ fn describe(p: &std::path::Path) -> std::io::Result<Value> {
     )
 }
 
+/// Stops before the disk is full: the data itself needs the rest.
+struct Careful<'a, W> {
+    to: W,
+    db: &'a Db,
+    since: usize,
+}
+
+impl<W: Write> Write for Careful<'_, W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.since += b.len();
+        if self.since > 32 << 20 {
+            self.since = 0;
+            if let Some(free) = self.db.tight() {
+                return Err(std::io::Error::other(crate::Error::Full(free)));
+            }
+        }
+        self.to.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
 pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     if let Some(c) = collection {
         db.get(c)?;
+    }
+    if let Some(free) = db.tight() {
+        return Err(crate::Error::Full(free).into());
     }
     let dir = folder(db, collection)?;
     fs::create_dir_all(&dir).map_err(io)?;
@@ -53,7 +79,7 @@ pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     let tmp = to.with_extension("partial");
     let write = || {
         let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(&tmp).map_err(io)?);
-        db.export(collection, &mut f)?;
+        db.export(collection, &mut Careful { to: &mut f, db, since: 0 })?;
         f.flush().map_err(io)?;
         f.get_ref().sync_all().map_err(io)?;
         fs::rename(&tmp, &to).map_err(io)?;
