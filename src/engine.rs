@@ -289,6 +289,8 @@ pub struct Writer {
     manifest: Manifest,
     log: File,
     log_len: u64,
+    /// Number that belongs to this log, see `frame`.
+    seed: u64,
     delta: Delta,
     next_file: u64,
     failed: Option<Error>,
@@ -348,7 +350,7 @@ impl Writer {
     ) -> Result<Writer> {
         debug_assert_eq!(claimed.token, token);
         let first_log = format!("log-{:020}-{:010}", claimed.epoch, 0);
-        let log = fsio::create_new(&dir.join(&first_log))?;
+        let (log, log_len, seed) = new_log(&dir.join(&first_log))?;
         let status = Arc::new(Status {
             epoch: claimed.epoch,
             version: AtomicU64::new(claimed.version),
@@ -363,7 +365,8 @@ impl Writer {
             options,
             manifest: claimed,
             log,
-            log_len: 0,
+            log_len,
+            seed,
             delta,
             next_file: 1,
             failed: None,
@@ -470,7 +473,7 @@ impl Writer {
     fn append(&mut self, group: &[(Vec<Op>, Sender<Result<()>>)]) -> Result<()> {
         let mut buf = Vec::new();
         for (ops, _) in group {
-            frame::encode(&mut buf, self.log_len, &frame::encode_ops(ops)?)?;
+            frame::encode(&mut buf, self.log_len ^ self.seed, &frame::encode_ops(ops)?)?;
         }
         let half = buf.len() / 2;
         self.log.write_all(&buf[..half])?;
@@ -497,9 +500,7 @@ impl Writer {
         if self.delta.is_empty() {
             return Ok(());
         }
-        let name = self.new_name("log");
-        self.log = fsio::create_new(&self.dir.join(&name))?;
-        let end = std::mem::take(&mut self.log_len);
+        let (name, end) = self.next_log()?;
         self.rotate(name, end, false)
     }
 
@@ -513,10 +514,16 @@ impl Writer {
         if self.manifest.segments.is_empty() || need + need / 8 > fsio::room(&self.dir)?.0 {
             return self.flush();
         }
-        let name = self.new_name("log");
-        self.log = fsio::create_new(&self.dir.join(&name))?;
-        let end = std::mem::take(&mut self.log_len);
+        let (name, end) = self.next_log()?;
         self.rotate(name, end, true)
+    }
+
+    /// Goes on in a new log. Returns its name and the end of the last one.
+    fn next_log(&mut self) -> Result<(String, u64)> {
+        let name = self.new_name("log");
+        let end = self.log_len;
+        (self.log, self.log_len, self.seed) = new_log(&self.dir.join(&name))?;
+        Ok((name, end))
     }
 
     /// Writes the pending changes as a segment and publishes it together with
@@ -557,7 +564,7 @@ impl Writer {
         self.manifest = next;
         self.delta.clear();
         self.check_owner()?;
-        *self.status.at.lock().unwrap() = (self.manifest.log.clone().unwrap_or_default(), 0);
+        *self.status.at.lock().unwrap() = (self.manifest.log.clone().unwrap_or_default(), self.log_len);
         self.status.version.store(self.manifest.version, Ordering::SeqCst);
         crash_point("committed-before-cleanup");
         self.unused.append(&mut obsolete);
@@ -720,6 +727,14 @@ pub(crate) fn new_token() -> Result<String> {
     io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut random)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     Ok(format!("{now:016x}{:032x}", u128::from_le_bytes(random)))
+}
+
+/// Creates a log. Returns its length and number as well.
+fn new_log(path: &Path) -> Result<(File, u64, u64)> {
+    let (start, seed) = frame::log_start()?;
+    let mut log = fsio::create_new(path)?;
+    log.write_all(&start)?;
+    Ok((log, start.len() as u64, seed))
 }
 
 struct SegmentWriter {

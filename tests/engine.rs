@@ -98,6 +98,75 @@ fn damage_to_acknowledged_log_data_is_reported() {
     assert!(matches!(open(&dir), Err(Error::Corrupt(_))));
 }
 
+/// A frame as anybody can compute it.
+fn frame(durable: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = 0x5653_4631u32.to_le_bytes().to_vec();
+    out.extend((payload.len() as u32).to_le_bytes());
+    out.extend(durable.to_le_bytes());
+    let crc = crc32fast::hash(&[&out[..], payload].concat());
+    out.extend(crc.to_le_bytes());
+    out.extend(payload);
+    out
+}
+
+fn put_raw(k: &str, v: &[u8]) -> Vec<u8> {
+    let mut out = vec![1];
+    out.extend((k.len() as u32).to_le_bytes());
+    out.extend((v.len() as u32).to_le_bytes());
+    out.extend(k.as_bytes());
+    out.extend(v);
+    out
+}
+
+#[test]
+fn stored_values_cannot_pass_for_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir).unwrap();
+    e.write(vec![put("a", "1")]).unwrap();
+    let forged: Vec<u8> = (0..600).chain([u64::MAX]).flat_map(|durable| frame(durable, b"")).collect();
+    e.write(vec![Op::Put("b".into(), forged)]).unwrap();
+    drop(e);
+    let log = files(&dir, "log-").pop().unwrap();
+    let bytes = fs::read(&log).unwrap();
+    fs::write(&log, &bytes[..bytes.len() - 1]).unwrap();
+    let e = open(&dir).unwrap();
+    assert_eq!((e.get(b"a"), e.get(b"b")), (Some(b"1".to_vec()), None));
+}
+
+#[test]
+fn a_damaged_start_of_a_log_is_reported() {
+    for at in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(&dir).unwrap();
+        e.write(vec![put("a", "1")]).unwrap();
+        drop(e);
+        let log = files(&dir, "log-").pop().unwrap();
+        let mut bytes = fs::read(&log).unwrap();
+        bytes[at] ^= 1;
+        fs::write(&log, bytes).unwrap();
+        assert!(matches!(open(&dir), Err(Error::Corrupt(_))), "byte {at}");
+    }
+}
+
+#[test]
+fn logs_of_older_versions_are_read() {
+    let old = |damage: Option<usize>| {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(&dir).unwrap());
+        let mut bytes = frame(0, &put_raw("a", b"1"));
+        bytes.extend(frame(bytes.len() as u64, &put_raw("b", b"2")));
+        let whole = bytes.len();
+        bytes.extend(&frame(whole as u64, &put_raw("c", b"3"))[..25]);
+        if let Some(at) = damage {
+            bytes[at] ^= 1;
+        }
+        fs::write(files(&dir, "log-").pop().unwrap(), bytes).unwrap();
+        open(&dir).map(|e| (e.get(b"a"), e.get(b"b"), e.get(b"c")))
+    };
+    assert_eq!(old(None).unwrap(), (Some(b"1".to_vec()), Some(b"2".to_vec()), None));
+    assert!(matches!(old(Some(25)), Err(Error::Corrupt(_))));
+}
+
 #[test]
 fn every_damaged_segment_byte_is_reported() {
     let dir = tempfile::tempdir().unwrap();

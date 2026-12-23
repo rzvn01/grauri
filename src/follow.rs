@@ -113,7 +113,9 @@ impl Follower {
             let Some((_, payload, next)) = frame::decode(&buf, at) else { break };
             let ops = frame::decode_ops(payload).ok_or_else(|| Error::Corrupt(self.log.clone()))?;
             ops.iter().for_each(|op| remember(&mut self.delta, op));
-            batches.push(ops);
+            if !ops.is_empty() {
+                batches.push(ops);
+            }
             at = next;
         }
         self.offset += at as u64;
