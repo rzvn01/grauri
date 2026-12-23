@@ -360,7 +360,7 @@ impl Inner {
         let corpus = corpus.or(visible.as_deref());
         let found = scores.search(&a.terms(q, Use::Ranking), k, b, corpus, &|s| self.is_allowed(s, allowed));
         found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
-        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+        Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
     }
 
     fn kill(&mut self, slot: u32) {
@@ -501,8 +501,37 @@ impl Inner {
         slots.sort_unstable();
         slots.dedup();
         let (exact, test) = (self.exact(f).is_some(), self.test(f));
-        slots.retain(|s| self.passes(*s, &test, exact));
+        slots.retain(|s| rights::shows(self, *s) && self.passes(*s, &test, exact));
         Some(slots)
+    }
+
+    /// The slots of a rule by its index, unless that is not exact.
+    pub fn mask(&self, rule: &Filter) -> Option<Mask> {
+        rule.exact(&self.indexes)?;
+        match rule.find(&self.indexes, self.slots.len()) {
+            Found::Lists(_, lists) => Some(Mask::new(self.slots.len(), &lists)),
+            _ => None,
+        }
+    }
+
+    /// What such a mask says about a slot. None if its payload has to be read.
+    pub fn listed(&self, slot: u32, mask: &Mask) -> Option<bool> {
+        if self.slots[slot as usize].is_none() || !mask.has(slot) {
+            return Some(false);
+        }
+        (!self.replaced.has(slot)).then_some(true)
+    }
+
+    /// The points that a key with a rule may see, for statistics.
+    pub fn visible(&self) -> impl Iterator<Item = u32> + '_ {
+        let live = (0..self.slots.len() as u32).filter(|s| self.slots[*s as usize].is_some());
+        live.inspect(|_| tick(1)).filter(|s| rights::may_show(self, *s))
+    }
+
+    /// Candidates may come from the index, the answer may not.
+    fn shown(&self, mut hits: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+        hits.retain(|h| rights::shows(self, h.0));
+        hits
     }
 
     fn exact(&self, f: &[&Filter]) -> Option<usize> {
@@ -515,7 +544,7 @@ impl Inner {
     /// exact.
     fn passes(&self, s: u32, f: &Test, exact: bool) -> bool {
         if exact && !self.replaced.has(s) {
-            return self.slots[s as usize].is_some() && rights::shows(self, s);
+            return self.slots[s as usize].is_some();
         }
         self.check(s, f)
     }
@@ -530,7 +559,7 @@ impl Inner {
 
     /// The same as `matches`, but reads the payload only if it has to.
     fn check(&self, s: u32, f: &Test) -> bool {
-        if !rights::shows(self, s) {
+        if !rights::may_show(self, s) {
             return false;
         }
         let mut only = f.only;
@@ -596,6 +625,7 @@ impl Inner {
         without: &'a HashSet<u32>,
         among: Option<&HashSet<u32>>,
     ) -> Allowed<'a> {
+        rights::prepare(self);
         let keep = |s: &u32| !without.contains(s);
         if let Some(set) = among {
             let mut slots: Vec<u32> =
@@ -704,7 +734,7 @@ impl Inner {
                     }
                 }
                 scores.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
-                Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+                Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
             }
             Vector::Dense(q) => {
                 let mut q = q.clone();
@@ -749,7 +779,7 @@ impl Inner {
                     }
                     hits = best.finish();
                 }
-                Ok(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect())
+                Ok(self.shown(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect()))
             }
         }
     }
@@ -808,7 +838,7 @@ impl Inner {
                 }
                 top.add(Hit(score(&sims), s));
             });
-            return Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect());
+            return Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()));
         }
         let rows = examples.iter().map(Vector::rows).sum::<usize>();
         for s in self.candidates(allowed, 0) {
@@ -824,7 +854,7 @@ impl Inner {
             }
             top.add(Hit(score(&sims), s));
         }
-        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+        Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
     }
 
     fn vector_ref(&self, name: &str, slot: u32) -> ApiResult<Option<Raw<'_>>> {

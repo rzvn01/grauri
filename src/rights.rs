@@ -7,6 +7,7 @@
 use crate::collection::Inner;
 use crate::db::{Collection, Db};
 use crate::filter::Filter;
+use crate::index::Mask;
 use crate::types::{ApiError, ApiResult};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
@@ -202,8 +203,17 @@ struct View {
     rules: Arc<Rules>,
     /// Collections of this request, and what they show.
     seen: Vec<(Arc<Collection>, Vec<Arc<Filter>>)>,
-    /// Visible points of a collection, for the statistics of words.
-    corpus: Option<(*const Inner, u64, Rc<HashSet<u32>>)>,
+    /// The same collections, as their indexes describe them.
+    listed: Vec<Listed>,
+}
+
+struct Listed {
+    inner: *const Inner,
+    generation: u64,
+    /// Slots that pass the rule by the index, if it knows that exactly.
+    mask: Option<Mask>,
+    /// Visible points for the statistics of words.
+    corpus: Option<Rc<HashSet<u32>>>,
 }
 
 thread_local! {
@@ -211,8 +221,8 @@ thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
 }
 
-static NOTHING: LazyLock<Filter> =
-    LazyLock::new(|| Filter::parse_condition(&json!({"has_id": []})).expect("a valid filter"));
+static NOTHING: LazyLock<Arc<Filter>> =
+    LazyLock::new(|| Arc::new(Filter::parse_condition(&json!({"has_id": []})).expect("a valid filter")));
 
 /// Ends the view, also when the request is stopped.
 pub struct Guard(());
@@ -226,7 +236,7 @@ impl Drop for Guard {
 
 /// From now on, this thread sees only what the rules show.
 pub fn enter(rules: Arc<Rules>) -> Guard {
-    VIEW.set(Some(View { rules, seen: Vec::new(), corpus: None }));
+    VIEW.set(Some(View { rules, seen: Vec::new(), listed: Vec::new() }));
     ACTIVE.set(true);
     Guard(())
 }
@@ -263,13 +273,13 @@ pub fn note(db: &Db, name: &str, c: &Arc<Collection>) -> ApiResult<()> {
 }
 
 /// Calls `f` with the rules for these points.
-fn with<T>(inner: &Inner, f: impl FnOnce(&[&Filter]) -> T) -> T {
+fn with<T>(inner: &Inner, f: impl FnOnce(&[Arc<Filter>]) -> T) -> T {
     VIEW.with_borrow(|view| {
         let seen =
             view.as_ref().and_then(|v| v.seen.iter().find(|(c, _)| std::ptr::eq(c.inner.data_ptr(), inner)));
         match seen {
-            Some((_, rules)) => f(&rules.iter().map(|r| &**r).collect::<Vec<_>>()),
-            None => f(&[&NOTHING]),
+            Some((_, rules)) => f(rules),
+            None => f(std::slice::from_ref(&NOTHING)),
         }
     })
 }
@@ -277,7 +287,45 @@ fn with<T>(inner: &Inner, f: impl FnOnce(&[&Filter]) -> T) -> T {
 /// Whether the request may know about this point.
 #[inline]
 pub fn shows(inner: &Inner, slot: u32) -> bool {
-    !active() || with(inner, |rules| inner.fits(slot, rules))
+    !active() || with(inner, |rules| rules.iter().all(|r| inner.fits(slot, &[r])))
+}
+
+/// The same from the index where possible, because reading payloads is slow. Only to choose
+/// candidates: what is returned must pass `shows`.
+#[inline]
+pub fn may_show(inner: &Inner, slot: u32) -> bool {
+    if !active() {
+        return true;
+    }
+    let quick = VIEW.with_borrow(|v| {
+        let known = v.as_ref()?.listed.iter().find(|l| l.is(inner))?;
+        inner.listed(slot, known.mask.as_ref()?)
+    });
+    quick.unwrap_or_else(|| shows(inner, slot))
+}
+
+impl Listed {
+    fn is(&self, inner: &Inner) -> bool {
+        std::ptr::eq(self.inner, inner) && self.generation == inner.generation
+    }
+}
+
+/// Reads the indexes for `may_show`.
+pub fn prepare(inner: &Inner) {
+    let known = || VIEW.with_borrow(|v| v.as_ref().is_some_and(|v| v.listed.iter().any(|l| l.is(inner))));
+    if !active() || known() {
+        return;
+    }
+    let mask = with(inner, |rules| match rules {
+        [one] => inner.mask(one),
+        _ => None,
+    });
+    let new = Listed { inner, generation: inner.generation, mask, corpus: None };
+    VIEW.with_borrow_mut(|v| {
+        if let Some(v) = v {
+            v.listed.push(new);
+        }
+    });
 }
 
 /// Narrows down with the rule as well. Rules are checked for every point anyway.
@@ -285,7 +333,7 @@ pub fn also<T>(inner: &Inner, f: &[&Filter], then: impl FnOnce(&[&Filter]) -> T)
     if !active() {
         return then(f);
     }
-    with(inner, |rules| then(&[rules, f].concat()))
+    with(inner, |rules| then(&rules.iter().map(|r| &**r).chain(f.iter().copied()).collect::<Vec<_>>()))
 }
 
 /// The points that count for the statistics of words. Those of all points would tell how
@@ -294,16 +342,16 @@ pub fn corpus(inner: &Inner) -> Option<Rc<HashSet<u32>>> {
     if !active() {
         return None;
     }
-    let own = |(at, generation, _): &(*const Inner, u64, Rc<HashSet<u32>>)| {
-        std::ptr::eq(*at, inner) && *generation == inner.generation
-    };
-    let known = VIEW.with_borrow(|v| v.as_ref()?.corpus.as_ref().filter(|c| own(c)).map(|c| c.2.clone()));
+    prepare(inner);
+    let known =
+        VIEW.with_borrow(|v| v.as_ref()?.listed.iter().find(|l| l.is(inner)).and_then(|l| l.corpus.clone()));
     if known.is_some() {
         return known;
     }
-    let made = Rc::new(inner.scan(None, None).collect::<HashSet<u32>>());
+    let made = Rc::new(inner.visible().collect::<HashSet<u32>>());
     VIEW.with_borrow_mut(|v| {
-        v.iter_mut().for_each(|v| v.corpus = Some((inner, inner.generation, made.clone())));
+        let all = v.iter_mut().flat_map(|v| &mut v.listed).filter(|l| l.is(inner));
+        all.for_each(|l| l.corpus = Some(made.clone()));
     });
     Some(made)
 }
@@ -413,8 +461,8 @@ mod tests {
     fn routes(source: &str) -> BTreeSet<String> {
         let source = source.split("#[cfg(test)]").next().unwrap();
         let mut out = BTreeSet::new();
-        for arm in source.split("(\"").skip(1) {
-            let Some((method, rest)) = arm.split_once("\", [") else { continue };
+        for (at, _) in source.match_indices("(\"") {
+            let Some((method, rest)) = source[at + 2..].split_once("\", [") else { continue };
             if !["GET", "PUT", "POST", "PATCH", "DELETE"].contains(&method) {
                 continue;
             }

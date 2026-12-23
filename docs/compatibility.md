@@ -20,7 +20,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Fusion | RRF with `k` and weights, DBSF with weights |
 | Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector, slice |
 | Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
-| Access | API key, read-only key, and tokens (JWT) with the same claims |
+| Access | API key, read-only key, and tokens (JWT) with the same claims; Grauri adds the claim `grauri_documents` for [some documents of a collection](../SECURITY.md#only-some-documents-of-a-collection) |
 | Text to vector | `qdrant/bm25` and embedding models of the BERT family, computed by the server |
 
 ## Not supported
@@ -41,5 +41,6 @@ These requests get an error that names the feature:
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
 - A token without `access` that has a claim Grauri does not know is refused. Qdrant gives it full access.
+- A token with the claim `payload` inside `access`, which older versions of Qdrant had for filters, is refused. Use `grauri_documents`, which has another form and also covers lookups, statistics and points that are named by their id.
 - After a named vector is removed, its values stay in the files until the point is written again. Snapshots do not contain them, and memory is free at once.
 - `version` in search results is always 0.
