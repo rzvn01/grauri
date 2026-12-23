@@ -6,6 +6,7 @@ use crate::db::{Collection, Db, Mode, Selector, Update};
 use crate::explain;
 use crate::filter::Filter;
 use crate::query::{self, Shape};
+use crate::rights;
 use crate::snapshot;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use serde_json::{json, Map, Value};
@@ -151,6 +152,9 @@ pub fn handle(
     mut body: Value,
 ) -> ApiResult<Value> {
     let visible = who.allow(db, method, path, &body)?;
+    // Keys with rules only change collections without one.
+    let rules = who.rules().filter(|_| only_reads(method, path));
+    let _view = rules.clone().map(rights::enter);
     let inside = body["operations"].as_array().into_iter().flatten();
     let inside = inside.filter_map(Value::as_object).flatten().any(|(_, o)| !o["shard_key"].is_null());
     if inside || !body["shard_key"].is_null() {
@@ -174,6 +178,9 @@ pub fn handle(
         })?,
         _ => route(db, method, path, args, body)?,
     };
+    if rules.is_some() {
+        rights::trim(path, &mut answer);
+    }
     if let Some(names) = visible {
         let known = |v: &Value| v.as_str().is_some_and(|n| names.contains(&n));
         if let Some(all) = answer.get_mut("collections").and_then(Value::as_array_mut) {

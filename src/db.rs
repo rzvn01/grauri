@@ -901,7 +901,15 @@ impl Db {
         self.aliases.read().clone()
     }
 
+    /// The collection for a request. Its rules for documents, if there are any, apply from now on.
     pub fn get(&self, name: &str) -> ApiResult<Arc<Collection>> {
+        let c = self.find(name)?;
+        crate::rights::note(self, name, &c)?;
+        Ok(c)
+    }
+
+    /// Only to compare collections: whoever reads points needs `get`.
+    pub fn find(&self, name: &str) -> ApiResult<Arc<Collection>> {
         let real = self.aliases.read().get(name).cloned().unwrap_or_else(|| name.to_string());
         let found = self.collections.read().get(&real).cloned();
         found.ok_or_else(|| ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")))

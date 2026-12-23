@@ -192,6 +192,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/explain.py` | Explanations for missing points and the check of the accuracy, compared with a calculation of its own |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
+| `tests/compat/documents.py` | Keys, users and tokens that see only some points: every request must give the same as for a collection that has only these points, over REST and gRPC, on the leader and a standby |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
@@ -237,6 +238,21 @@ client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
 ```
 
 BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors; requests take turns after every 16 texts; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
+
+## Rules for documents
+
+[Rules](../SECURITY.md#only-some-documents-of-a-collection) are applied in one place, `src/rights.rs`, and not by each kind of query:
+
+- A list has every route of the REST interface with a decision: the answer has nothing from points, hidden points are left out, only for collections without a rule, or never. gRPC calls use the same routes. Requests that are not in the list are refused, and a unit test fails when `src/api.rs` has a route without a decision.
+- While a request of a limited key runs, its thread has a view. Whenever a collection is taken by its name, the view notes which rules apply, also for collections of `lookup_from` and `with_lookup` and behind an alias. A collection that the key does not name is refused there as well.
+- The functions that find points (by id, by a filter, for a search, for statistics) ask the view. A collection that reached them in another way shows nothing.
+- Searches choose their candidates with the payload index where it is exact, and every result is checked against its stored payload before it is returned.
+
+The rule is checked before the filter of the request, so the time that a filter takes does not depend on the contents of hidden points. Indexes and lists of words have entries for all points, and reading them takes longer if there are more.
+
+Limited collections of a user or key are stored apart from the open ones, so that a version that does not know rules gives no access to them.
+
+IDF and BM25 statistics are counted from the visible points for every request, which takes time in proportion to their number.
 
 ## Dashboard
 

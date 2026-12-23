@@ -3,10 +3,12 @@ use crate::access::only_reads;
 use crate::accounts::Role;
 use crate::db::Db;
 use crate::filter::Filter;
+use crate::rights::{self, Documents, Rules};
 use crate::snapshot;
 use crate::types::{ApiError, ApiResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Clocks may differ by this many seconds.
@@ -35,6 +37,8 @@ pub struct Token {
     scope: Scope,
     /// The token is only valid while a point like this exists.
     exists: Option<(String, Filter)>,
+    /// Collections of which only some points are shown.
+    rules: Option<Arc<Rules>>,
 }
 
 fn decode(text: &str) -> Option<Vec<u8>> {
@@ -74,7 +78,30 @@ impl Token {
             (Role::Editor, None) => Scope::Edit,
             (Role::Reader, None) => Scope::Read,
         };
-        Token { scope, exists: None }
+        Token { scope, exists: None, rules: None }
+    }
+
+    /// Adds collections that are limited to some points. They can only be read. If a rule is
+    /// not understood, nothing is allowed at all.
+    pub fn with(mut self, documents: &Documents) -> Token {
+        if documents.is_empty() {
+            return self;
+        }
+        let mut names = match self.scope {
+            Scope::Collections(names) => names,
+            _ => BTreeMap::new(),
+        };
+        self.rules = Rules::new(documents, names.keys().cloned().collect()).map(Arc::new);
+        match &self.rules {
+            Some(_) => names.extend(documents.keys().map(|n| (n.clone(), Right::Read))),
+            None => names.clear(),
+        }
+        self.scope = Scope::Collections(names);
+        self
+    }
+
+    pub fn rules(&self) -> Option<Arc<Rules>> {
+        self.rules.clone()
     }
 
     /// The error is empty if the text is no usable token at all.
@@ -150,7 +177,12 @@ impl Token {
                 Some((v["collection"].as_str()?.to_string(), filter))
             }
         };
-        Some(Token { scope, exists })
+        let token = Token { scope, exists, rules: None };
+        let Some(rules) = claims.get(rights::CLAIM) else { return Some(token) };
+        // Others ignore this claim. They must not find the collection in `access` then.
+        let Scope::Collections(_) = token.scope else { return None };
+        let rules: Documents = rules.as_object()?.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        Some(token.with(&rules)).filter(|t| t.rules.is_some())
     }
 
     pub fn changes(&self) -> bool {
@@ -169,6 +201,9 @@ impl Token {
             if c.inner.read().scan(None, Some(&[filter])).next().is_none() {
                 return Err(ApiError::Unauthorized("the point that this token depends on is missing".into()));
             }
+        }
+        if let Some(rules) = &self.rules {
+            rules.allow(db, method, path)?;
         }
         let refuse = |what: &str| Err(ApiError::Forbidden(format!("this token does not allow {what}")));
         let names = match &self.scope {
@@ -273,6 +308,8 @@ mod tests {
 
     #[test]
     fn claims_that_are_not_understood_give_no_access() {
+        let rule = json!({"must": [{"key": "g", "match": {"value": "x"}}]});
+        assert!(Token::from_claims(&json!({"access": [], "grauri_documents": {"a": rule}})).is_some());
         for bad in [
             json!({"access": "x"}),
             json!({"access": [{"collection": "a", "access": "m"}]}),
@@ -281,6 +318,13 @@ mod tests {
             json!({"acces": "r"}),
             json!([]),
             json!({"value_exists": {"collection": "a"}}),
+            json!({"grauri_documents": {"a": rule}}),
+            json!({"access": "r", "grauri_documents": {"a": rule}}),
+            json!({"access": [], "grauri_documents": {}}),
+            json!({"access": [], "grauri_documents": null}),
+            json!({"access": [], "grauri_documents": [rule]}),
+            json!({"access": [], "grauri_documents": {"a": rule, "b": {}}}),
+            json!({"access": [{"collection": "a", "access": "r"}], "grauri_documents": {"a": rule}}),
         ] {
             assert!(Token::from_claims(&bad).is_none(), "{bad}");
         }

@@ -25,6 +25,7 @@ pub mod models;
 mod query;
 pub mod recall;
 pub mod relay;
+pub mod rights;
 pub mod s3;
 pub mod server;
 pub mod snapshot;
