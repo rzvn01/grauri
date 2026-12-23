@@ -4,10 +4,11 @@
 use crate::types::{ApiError, ApiResult};
 use candle_core::{DType, Device, Module, Tensor, D};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, VarBuilder};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokenizers::{Tokenizer, TruncationParams};
 
@@ -148,22 +149,34 @@ impl Model {
     }
 
     /// One vector per text, not normalised.
-    fn embed(&self, texts: &[&str], query: bool, busy: &Mutex<()>) -> Result<Vec<Vec<f32>>, Fail> {
+    fn embed(&self, texts: &[&str], query: bool, lanes: &Lanes) -> Result<Vec<Vec<f32>>, Fail> {
         let before = &self.before[!query as usize];
         let texts: Vec<String> = texts.iter().map(|t| format!("{before}{}", cut(t))).collect();
         let tokens = self.tokenizer.encode_batch(texts, true)?;
         let mut order: Vec<usize> = (0..tokens.len()).collect();
         order.sort_by_key(|i| tokens[*i].len());
-        let mut out = vec![Vec::new(); tokens.len()];
-        for part in order.chunks(BATCH) {
-            let rows: Vec<&[u32]> = part.iter().map(|i| tokens[*i].get_ids()).collect();
-            // Others get their turn between two parts.
-            let turn = busy.lock();
-            let vectors = self.forward(&rows)?;
-            parking_lot::MutexGuard::unlock_fair(turn);
-            for (i, v) in part.iter().zip(vectors) {
-                out[*i] = v;
+        // The longest first, so that no processor is left with them at the end.
+        let parts: Vec<&[usize]> = order.chunks(BATCH).rev().collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            while let Some(part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let rows: Vec<&[u32]> = part.iter().map(|i| tokens[*i].get_ids()).collect();
+                // Others get their turn between two parts.
+                let _lane = lanes.take();
+                done.extend(part.iter().copied().zip(self.forward(&rows)?));
             }
+            Ok::<_, candle_core::Error>(done)
+        };
+        let mut out = vec![Vec::new(); tokens.len()];
+        let done = std::thread::scope(|s| {
+            let more: Vec<_> = (1..lanes.all.min(parts.len())).map(|_| s.spawn(work)).collect();
+            let mut done = vec![work()];
+            done.extend(more.into_iter().map(|t| t.join().expect("the model does not panic")));
+            done
+        });
+        for one in done {
+            one?.into_iter().for_each(|(i, v)| out[i] = v);
         }
         Ok(out)
     }
@@ -213,13 +226,41 @@ impl Model {
     }
 }
 
+/// Computations at the same time: one for each processor, because most steps of a
+/// computation use only one.
+struct Lanes {
+    all: usize,
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct Lane<'a>(&'a Lanes);
+
+impl Lanes {
+    fn take(&self) -> Lane<'_> {
+        let mut free = self.free.lock();
+        while *free == 0 {
+            self.freed.wait(&mut free);
+        }
+        *free -= 1;
+        Lane(self)
+    }
+}
+
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 struct Models {
     dir: PathBuf,
     names: Vec<String>,
     /// Loaded when they are first used.
     loaded: Mutex<BTreeMap<String, Arc<Model>>>,
-    /// One computation at a time already uses all processors.
-    busy: Mutex<()>,
+    /// For documents and for queries, so that a search does not wait until documents are stored.
+    lanes: [Lanes; 2],
 }
 
 static MODELS: OnceLock<Models> = OnceLock::new();
@@ -243,7 +284,9 @@ pub fn set_directory(dir: PathBuf) -> std::io::Result<Vec<String>> {
         }
     }
     names.sort();
-    let _ = MODELS.set(Models { dir, names: names.clone(), loaded: Mutex::default(), busy: Mutex::new(()) });
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let lanes = [(); 2].map(|_| Lanes { all, free: Mutex::new(all), freed: Condvar::new() });
+    let _ = MODELS.set(Models { dir, names: names.clone(), loaded: Mutex::default(), lanes });
     Ok(names)
 }
 
@@ -328,7 +371,7 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
         let texts: Vec<&str> = list.iter().map(|v| v["text"].as_str().unwrap_or_default()).collect();
         // Everybody waits for the same processors, so a long queue helps nobody.
         let _place = Place::take()?;
-        let vectors = model.embed(&texts, query, &models.busy);
+        let vectors = model.embed(&texts, query, &models.lanes[query as usize]);
         let vectors = vectors.map_err(|e| ApiError::BadRequest(format!("model `{name}`: {e}")))?;
         for (v, vector) in list.into_iter().zip(vectors) {
             *v = json!(vector);
