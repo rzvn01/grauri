@@ -111,7 +111,7 @@ Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example 
 
 ### Checks
 
-A backup counts as proven only after it has been restored. When a backup is made, Grauri reads the segments and records the number of points and a SHA-256 over the contents of every collection, and one more for aliases and accounts. For a check, the leader downloads all files of the backup into the cache directory, joins them as a restore does and compares these values. It also reads the copied logs that follow the backup.
+A backup counts as proven only after it has been restored. When a backup is made, Grauri reads the segments and records the number of points and a SHA-256 over the contents of every collection, and one more for aliases and accounts. For a check, the leader downloads all files of the backup into the cache directory, joins them as a restore does and compares these values. It also reads the copied logs that follow the backup, and compares how far they go with the later backups and with what the leader has copied.
 
 The newest backup is checked right after it was made if the last check is at least `GRAURI_BACKUP_CHECK_HOURS` old, and otherwise when that time is over. The result is in the log, in the metrics and in `GET /backups` under `check`:
 

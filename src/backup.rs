@@ -52,6 +52,9 @@ pub(crate) struct Index {
     log: Option<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contents: Option<Contents>,
+    /// The backup before this one, if the copied logs lead from there to here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
 }
 
 impl Index {
@@ -155,6 +158,7 @@ pub struct Backup {
     in_use: Mutex<Vec<String>>,
     /// A backup is needed before its time.
     pub(crate) wanted: AtomicBool,
+    pub(crate) progress: Mutex<trail::Progress>,
     pub(crate) runtime: tokio::runtime::Handle,
     /// Unix time of the newest good backup, 0 if unknown.
     pub last: AtomicI64,
@@ -346,6 +350,7 @@ impl Backup {
             checking: Mutex::default(),
             in_use: Mutex::default(),
             wanted: AtomicBool::new(false),
+            progress: Mutex::default(),
             runtime,
             last: AtomicI64::new(0),
             failures: AtomicU64::new(0),
@@ -446,6 +451,7 @@ impl Backup {
         let again = || {
             self.wanted.fetch_or(wanted, Ordering::SeqCst);
         };
+        let (linked, breaks) = self.progress.lock().start();
         let frozen = db.freeze().inspect_err(|_| again())?;
         let start = Instant::now();
         let work = async {
@@ -507,9 +513,11 @@ impl Backup {
                 moment: Some(frozen.time),
                 log: log.map(|n| (format!("{n:016x}"), frozen.log.1)),
                 contents: Some(contents),
+                follows: if linked { self.names().await?.pop() } else { None },
             };
             let body = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
             self.s3.put(&format!("backups/{created}.json"), body).await?;
+            self.progress.lock().made(frozen.log.clone(), breaks);
             let size: u64 = index.files.iter().map(|f| f.size).sum();
             self.last.store(time_of(&created).unwrap_or(0), Ordering::Relaxed);
             self.size.store(size, Ordering::Relaxed);
@@ -683,9 +691,12 @@ impl Backup {
         if let Some(e) = index.contents.as_ref().and_then(|want| difference(want, &found)) {
             return Err(Bad::Damaged(e));
         }
-        if index.place().is_some() {
+        if let Some(place) = index.place() {
             let mut ignore = |_| Ok(());
-            let logs = self.changes(&index, None, &mut ignore);
+            let logs = async {
+                self.changes(&index, None, &mut ignore).await?;
+                self.complete(name, place).await
+            };
             self.runtime.block_on(logs).map_err(|e| match e {
                 Bad::Damaged(e) => Bad::Damaged(format!("only the changes after it are affected: {e}")),
                 e => e,

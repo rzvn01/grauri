@@ -174,6 +174,43 @@ fn marks_of(log: &Logged, from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
     Some(marks)
 }
 
+/// How far this leader has copied, so that a check knows what must be there.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// Name, length and number of the log. The copy has no gap up to here.
+    at: Option<(String, u64, u64)>,
+    /// Name and length of the log at the newest backup, if this leader made it.
+    made: Option<(String, u64)>,
+    /// The copy began anew, and no backup was made since.
+    broken: bool,
+    /// How often that happened.
+    breaks: u64,
+}
+
+impl Progress {
+    /// Before a backup: whether the logs lead to it from the last one, and `breaks`.
+    pub fn start(&self) -> (bool, u64) {
+        (self.at.is_some() && !self.broken, self.breaks)
+    }
+
+    pub fn made(&mut self, log: (String, u64), breaks: u64) {
+        self.made = Some(log);
+        self.broken &= self.breaks != breaks;
+    }
+
+    /// What was copied after the newest backup. None if that is not known or not so far.
+    fn place(&self) -> Option<Place> {
+        let (name, end, log) = self.at.as_ref()?;
+        let after = self.made.as_ref().is_none_or(|m| (name, end) >= (&m.0, &m.1));
+        (after && !self.broken).then_some((*log, *end))
+    }
+}
+
+/// Whether a walk goes through a place.
+fn passes(steps: &[(Part, u64)], end: Place, at: Place) -> bool {
+    end.0 == at.0 && end.1 >= at.1 || steps.iter().any(|(p, _)| p.log == at.0 && p.to >= at.1)
+}
+
 /// Copies the logs of the current leader.
 #[derive(Default)]
 struct Copier {
@@ -211,6 +248,8 @@ impl Copier {
             // The last leader may still be doing just that.
             let settle = if db.ha.is_some() { 10 } else { 0 };
             *self = Copier { status: now, ..Copier::default() };
+            let breaks = b.progress.lock().breaks;
+            *b.progress.lock() = Progress { breaks, ..Progress::default() };
             self.due = Some(Instant::now() + Duration::from_secs(settle));
         }
         let Some(status) = self.status.clone() else { return Ok(()) };
@@ -250,20 +289,27 @@ impl Backup {
     /// exists, a new backup is needed, and copying starts again.
     async fn resume(&self, dir: &Path, status: &Status) -> Result<Option<(String, u64)>> {
         let Some((trail, _)) = status.trail() else { return Ok(None) };
-        let base = match self.names().await?.last() {
-            Some(n) => self.index(n).await?.place(),
-            None => None,
-        };
-        if let Some(place) = base {
-            let (_, end) = walk(&self.parts().await?, place);
-            for log in &trail.logs {
+        let (parts, mut found) = (self.parts().await?, None);
+        // If a backup was made since the lead changed, the logs before it are still needed.
+        for n in self.names().await?.iter().rev().take(2) {
+            let Some(place) = self.index(n).await?.place() else { continue };
+            let (_, end) = walk(&parts, place);
+            for (i, log) in trail.logs.iter().enumerate() {
                 // A longer copy would belong to a history that this directory does not have.
                 if seed_of(&dir.join(&log.name)).is_ok_and(|s| s == end.0) && end.1 <= log.end {
-                    return Ok(Some((log.name.clone(), end.1)));
+                    found = Some(found.map_or((i, end), |f: (usize, Place)| f.min((i, end))));
                 }
             }
         }
+        if let Some((i, end)) = found {
+            let name = trail.logs[i].name.clone();
+            self.progress.lock().at = Some((name.clone(), end.1, end.0));
+            return Ok(Some((name, end.1)));
+        }
         println!("backup: the copied logs do not reach the current one; making a new backup");
+        let mut progress = self.progress.lock();
+        (progress.at, progress.broken, progress.breaks) = (None, true, progress.breaks + 1);
+        drop(progress);
         self.wanted.store(true, Ordering::SeqCst);
         Ok(trail.logs.last().map(|l| (l.name.clone(), 0)))
     }
@@ -303,6 +349,12 @@ impl Backup {
                 told |= newest;
                 let part = Part { log: number, from, to, until, exact, next: next.filter(|_| tip) };
                 self.put_part(&part, marks, &raw).await?;
+                if current {
+                    self.progress.lock().at = Some(match (follows, part.next) {
+                        (Some(l), Some(next)) => (l.name.clone(), 0, next),
+                        _ => (log.name.clone(), to, number),
+                    });
+                }
                 match (follows, tip) {
                     (Some(l), true) => {
                         *at = (l.name.clone(), 0);
@@ -352,6 +404,33 @@ impl Backup {
             e.insert(until);
         }
         Ok(ends[&end.0].filter(|u| u.0 == end.1).map_or(known, |u| known.max(u.1)))
+    }
+
+    /// Finds logs that are missing at the end of the chain that starts at a backup. The
+    /// chain has to lead to the later backups and to what this leader has copied.
+    pub(crate) async fn complete(&self, name: &str, place: Place) -> std::result::Result<(), Bad> {
+        // Asked first, so that it is not newer than the list.
+        let copied = self.progress.lock().place();
+        let names = self.names().await?;
+        let (steps, end) = walk(&self.parts().await?, place);
+        let (mut last, mut unbroken) = (name, true);
+        for n in names.iter().filter(|n| n.as_str() > name) {
+            let i = self.index(n).await?;
+            if i.follows.as_deref() != Some(last) {
+                unbroken = false;
+                break;
+            }
+            // The logs may not have been copied up to the newest one.
+            let due = names.last() != Some(n) || copied.is_some();
+            if due && i.place().is_some_and(|p| !passes(&steps, end, p)) {
+                return Err(Bad::Damaged(format!("a part of the log before the backup {n} is missing")));
+            }
+            last = n;
+        }
+        if unbroken && copied.is_some_and(|p| !passes(&steps, end, p)) {
+            return Err(Bad::Damaged("a part of the log that was copied is missing".into()));
+        }
+        Ok(())
     }
 
     /// (length, time): the log was that long at that time.

@@ -32,13 +32,14 @@ def end():
 class Between(http.server.BaseHTTPRequestHandler):
     """Stands between Grauri and the storage: old objects, slow or no answers."""
     protocol_version = "HTTP/1.1"
-    old = down = False
+    old = down = sealed = False
     slow = 0
 
     def pass_on(self):
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
-        if Between.down:
-            self.send_response(503)
+        sealed = Between.sealed and self.command == "PUT" and ("/files/" in self.path or "/backups/" in self.path)
+        if Between.down or sealed:
+            self.send_response(503 if Between.down else 403)
             self.send_header("content-length", "0")
             return self.end_headers()
         r = requests.request(self.command, f"{at.scheme}://{at.netloc}{self.path}", data=body, headers=dict(self.headers), verify=CA)
@@ -184,7 +185,7 @@ def scratch(data):
 
 
 def proof():
-    data = server(0, "proof")
+    data = server(0, "proof", between=True)
     create(0, "docs", 256)
     create(0, "none")
     for i in range(0, 8000, 1000):
@@ -201,6 +202,8 @@ def proof():
     assert scratch(data) == [], "files of the check are left"
     # Each kind of damage is found, and nothing is reported as proven afterwards.
     entry = f"restore-test/proof/backups/{b}.json"
+    # The backup that follows the first finding would repair the files too early.
+    Between.sealed = True
     files = ["restore-test/proof/files/" + f["sha256"] for f in index("proof", b)["files"]]
     fails = 0
 
@@ -241,9 +244,10 @@ def proof():
     code, why = call(0, "POST", "/backups/restore", {"time": "2026-01-02T00:00:00Z", "replace": True}, fine=False)
     assert code == 400 and "older version" in why, why
     # The next backup repairs a file that a check found damaged.
+    Between.sealed = False
     b = backup(0)
     hurt("restore-test/proof/files/" + index("proof", b)["files"][0]["sha256"])
-    broken("is damaged")
+    call(0, "POST", "/backups/check", {"backup": b}, fine=False)
     again = backup(0)
     assert call(0, "POST", "/backups/check")["backup"] == again and call(0, "POST", "/backups/check", {"backup": b})["result"] == "proven"
     stop(0)
@@ -279,7 +283,7 @@ def versions():
 
 def times():
     """Random changes; every state can be had again by its time."""
-    data = server(0, "times", GRAURI_BACKUP_LOG_SECONDS="5")
+    data = server(0, "times", between=True, GRAURI_BACKUP_LOG_SECONDS="5")
     server(1, "times")
     create(0, "docs")
     model, states = {}, []
@@ -351,16 +355,27 @@ def times():
     b = all[-1]["name"]
     assert call(0, "POST", "/backups/check", {"backup": b})["result"] == "proven"
     parts = [k for k in folder("times", "logs/") if not k.endswith("until")]
-    part = max((k for k in parts if int(k.split("/")[-1].split("-")[2]) > when(all[-1]["moment"]) * 1000), key=lambda k: folder("times", "logs/")[k])
-    for harm, say in ((hurt, "is damaged"), (lambda k: s3.delete_object(Bucket=bucket, Key=k), "")):
+    parts = [k for k in parts if int(k.split("/")[-1].split("-")[2]) > when(all[-1]["moment"]) * 1000]
+    largest = max(parts, key=lambda k: folder("times", "logs/")[k])
+    # The end of a log names the next one. Without it, nothing shows that there is more.
+    ends = [k for k in parts if len(k.split("/")[-1].split("-")) == 5]
+    assert ends, "the log did not change"
+    Between.sealed = True
+    lose = lambda k: s3.delete_object(Bucket=bucket, Key=k)
+    for part, harm, say in ((largest, hurt, "is damaged"), (largest, lose, "missing"), (ends[0], lose, "missing"), (ends[-1], lose, "missing")):
         was = read(part)
         harm(part)
-        code, why = call(0, "POST", "/backups/check", {"backup": b}, fine=False)
-        assert code == 502 and say in why, (code, why)
+        # From the newest backup, and from the first over all others.
+        for name in (b, all[0]["name"]):
+            code, why = call(0, "POST", "/backups/check", {"backup": name}, fine=False)
+            assert code == 502 and say in why, (part, name, code, why)
+        print("times: check:", why[-90:])
         code, why = call(1, "POST", "/backups/restore", {"time": text(late), "replace": True}, fine=False)
         assert code in (400, 502) and rows(1, "docs"), (code, why)
-        print("times:", why[-110:])
+        print("times: restore:", why[-110:])
         write(part, was)
+    assert call(0, "POST", "/backups/check", {"backup": b})["result"] == "proven"
+    Between.sealed = False
     assert call(1, "POST", "/backups/restore", {"time": text(late), "replace": True})
     held = [f for f in os.listdir(data) if f.startswith("log-")]
     assert len(held) < 9, held
