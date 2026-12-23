@@ -101,8 +101,12 @@ def call(n, method, path, body=None, fine=True):
 
 
 def backup(n):
-    time.sleep(1.1)
-    return call(n, "POST", "/backups")["name"]
+    while True:
+        time.sleep(1.1)
+        code, r = call(n, "POST", "/backups", fine=False)
+        if code != 409:  # The first one on time can be running.
+            assert code == 200, r
+            return r["name"]
 
 
 def metric(n, name):
@@ -392,6 +396,9 @@ def leaders():
     refused = 0
     for how in (signal.SIGTERM, signal.SIGKILL, signal.SIGTERM, signal.SIGKILL):
         writes(7)
+        # Right after a copy, so that some writes are not copied when the leader ends.
+        copied(leads(), states[-1][0])
+        writes(2)
         old = leads()
         stop(old, how)
         end = time.time() + 30
