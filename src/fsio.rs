@@ -25,6 +25,25 @@ pub fn crash_point(name: &str) {
     }
 }
 
+/// Free bytes for this process, and the size of the file system.
+pub fn room(dir: &Path) -> io::Result<(u64, u64)> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a zero byte, and `s` is read only after success.
+    let s = unsafe {
+        if libc::statvfs(path.as_ptr(), s.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        s.assume_init()
+    };
+    Ok((s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+}
+
+/// Room that is kept for deletions, restarts and changes of the leader, which write too.
+pub fn reserve(total: u64) -> u64 {
+    (total / 20).min(512 << 20).max((160 << 20).min(total / 4))
+}
+
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }

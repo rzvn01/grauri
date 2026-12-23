@@ -15,7 +15,11 @@ At start, an instance claims the directory with a new manifest version, writes i
 
 All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file.
 
-After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. With several instances, one of them reads the data again and takes the lead without a restart. This also happens when the disk is full: free some space first, a single instance does not start without it.
+After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. With several instances, one of them reads the data again and takes the lead without a restart. 
+
+New data is refused before the disk is full: when less than 5 % is free, at most 512 MB, and on small volumes 160 MB or a quarter. Refused requests get status 507 with the reason. Searches, deletions, restarts and a change of the leader go on, and writes start again as soon as there is room. Deleted data leaves the files when they are merged; if room is short, Grauri does that before it refuses anything. The merge itself needs room for what is left, so enlarge the volume if little was deleted.
+
+If something else fills the disk completely, a write can fail. Then free some space first, a single instance does not start without it.
 
 ## High availability
 
@@ -48,7 +52,7 @@ All instances depend on the one volume. High availability does not replace backu
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
 
 ## Memory
 
@@ -128,6 +132,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
+| `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
 | `tests/compat/million.py` | Speed and accuracy with many points |
@@ -145,7 +150,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.2 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.3 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
@@ -185,4 +190,4 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
 | A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
 | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
-| The volume is nearly full | `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > 0.85` |
+| The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |

@@ -14,9 +14,9 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ALIASES: &[u8] = b"m/aliases";
 const META: &str = "m/collection/";
@@ -123,6 +123,10 @@ pub struct Db {
     /// None while another instance leads.
     engine: RwLock<Option<Arc<Engine>>>,
     dir: PathBuf,
+    /// When the free room was looked at, and how much there was if it was too little.
+    checked: Mutex<(Option<Instant>, Option<u64>)>,
+    /// Something was deleted since the files were last written anew.
+    untidy: AtomicBool,
     /// Points of collections whose settings have not arrived: restores in
     /// progress, or interrupted ones.
     early: Mutex<Early>,
@@ -482,6 +486,8 @@ impl Db {
         Arc::new(Db {
             engine: RwLock::new(None),
             dir: dir.to_path_buf(),
+            checked: Mutex::default(),
+            untidy: AtomicBool::new(true),
             early: Mutex::default(),
             ha,
             backup: OnceLock::new(),
@@ -697,8 +703,40 @@ impl Db {
         *self.engine.write() = None;
     }
 
+    /// Free bytes in the data directory if they are too few for new data.
+    pub fn tight(&self) -> Option<u64> {
+        self.room().filter(|(free, _, reserve)| free < reserve).map(|r| r.0)
+    }
+
+    /// Free bytes in the data directory, its size, and how much stays free for emergencies.
+    pub fn room(&self) -> Option<(u64, u64, u64)> {
+        let (free, total) = crate::fsio::room(&self.dir).ok()?;
+        Some((free, total, crate::fsio::reserve(total)))
+    }
+
+    /// Refuses new data before the disk is full, because then not even a restart works.
+    fn check_room(&self, engine: &Engine) -> ApiResult<()> {
+        let mut checked = self.checked.lock();
+        if checked.0.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()));
+        }
+        if self.tight().is_some() && self.untidy.swap(false, Ordering::SeqCst) {
+            // What was deleted still takes up room in the files.
+            engine.tidy()?;
+        }
+        *checked = (Some(Instant::now()), self.tight());
+        checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()))
+    }
+
     fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        // Settings and accounts are small and may be needed to make room.
+        if ops.iter().any(|op| matches!(op, Op::Put(k, _) if !k.starts_with(b"m/"))) {
+            self.check_room(&engine)?;
+        }
+        if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
+            self.untidy.store(true, Ordering::SeqCst);
+        }
         Ok(engine.write(ops)?)
     }
 
@@ -1304,6 +1342,11 @@ fn index_loop(db: Weak<Db>) {
                 let Some(db) = db.upgrade() else { return };
                 if !db.leads_now() {
                     break;
+                }
+                if db.tight().is_some() {
+                    // It can be built again; the points cannot.
+                    c.inner.write().graph_is_stored(&name);
+                    continue;
                 }
                 let leads = || db.still_leads();
                 match stored::save(&dir, c.number, &c.inner, &name, &leads) {

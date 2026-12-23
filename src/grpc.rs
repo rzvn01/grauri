@@ -86,6 +86,7 @@ impl Service {
                 eprintln!("{}; stopping", Error::Fenced);
                 std::process::exit(4);
             }
+            Err(ApiError::Storage(e @ Error::Full(_))) => Err(Status::resource_exhausted(e.to_string())),
             Err(ApiError::Storage(e)) => {
                 eprintln!("write failed: {e}");
                 Err(Status::resource_exhausted(e.to_string()))

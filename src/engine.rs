@@ -37,6 +37,8 @@ pub enum Error {
     /// An earlier write failed. Reopen to continue.
     Stopped(String),
     TooLarge,
+    /// So little room is left that new data is refused. The number is what is free.
+    Full(u64),
 }
 
 impl std::fmt::Display for Error {
@@ -48,6 +50,11 @@ impl std::fmt::Display for Error {
             Error::Fenced => write!(f, "another process took over this data directory"),
             Error::Stopped(e) => write!(f, "writes stopped after an earlier failure: {e}"),
             Error::TooLarge => write!(f, "write is too large"),
+            Error::Full(free) => write!(
+                f,
+                "the disk is almost full ({} MB left), so new data is refused. Searches and deletions still work; enlarge the volume or delete data",
+                free >> 20
+            ),
         }
     }
 }
@@ -120,6 +127,7 @@ enum Msg {
     Freeze(Sender<Result<Frozen>>),
     Write(Vec<Op>, Sender<Result<()>>),
     Flush(Sender<Result<()>>),
+    Tidy(Sender<Result<()>>),
 }
 
 /// What others may know about the writer.
@@ -222,6 +230,11 @@ impl Engine {
     /// Moves the log contents into a segment.
     pub fn flush(&self) -> Result<()> {
         self.send(Msg::Flush)
+    }
+
+    /// Writes all files anew without what was deleted, if there is room for that.
+    pub fn tidy(&self) -> Result<()> {
+        self.send(Msg::Tidy)
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -352,7 +365,7 @@ impl Writer {
             failed: None,
         };
         // Serving starts only if this second commit wins as well.
-        w.rotate(first_log, end)?;
+        w.rotate(first_log, end, false)?;
         w.remove_leftovers();
         Ok(w)
     }
@@ -375,6 +388,11 @@ impl Writer {
                 }
                 Msg::Flush(done) => {
                     let r = self.guarded(Self::flush);
+                    let _ = done.send(r);
+                    continue;
+                }
+                Msg::Tidy(done) => {
+                    let r = self.guarded(Self::tidy);
                     let _ = done.send(r);
                     continue;
                 }
@@ -478,20 +496,36 @@ impl Writer {
         let name = self.new_name("log");
         self.log = fsio::create_new(&self.dir.join(&name))?;
         let end = std::mem::take(&mut self.log_len);
-        self.rotate(name, end)
+        self.rotate(name, end, false)
+    }
+
+    /// Writes everything into one segment without what was deleted, if that fits.
+    fn tidy(&mut self) -> Result<()> {
+        let mut need = 0;
+        merged(&self.dir, &self.manifest.segments, &self.delta, &mut |k, v| {
+            need += v.map_or(0, |v| k.len() + v.len() + 64) as u64;
+            Ok(())
+        })?;
+        if self.manifest.segments.is_empty() || need + need / 8 > fsio::room(&self.dir)?.0 {
+            return self.flush();
+        }
+        let name = self.new_name("log");
+        self.log = fsio::create_new(&self.dir.join(&name))?;
+        let end = std::mem::take(&mut self.log_len);
+        self.rotate(name, end, true)
     }
 
     /// Writes the pending changes as a segment and publishes it together with
     /// the new, empty log.
-    fn rotate(&mut self, log_name: String, end: u64) -> Result<()> {
+    fn rotate(&mut self, log_name: String, end: u64, all: bool) -> Result<()> {
         self.log.sync_all()?;
         let mut next = self.manifest.clone();
         next.before.extend(next.log.replace(log_name).map(|old| (old, end)));
         let extra = next.before.len().saturating_sub(KEEP_LOGS);
         let mut obsolete: Vec<String> = next.before.drain(..extra).map(|b| b.0).collect();
-        if !self.delta.is_empty() {
+        if all || !self.delta.is_empty() {
             let name = self.new_name("seg");
-            let from = self.merge_from(&next.segments)?;
+            let from = if all { 0 } else { self.merge_from(&next.segments)? };
             if from < next.segments.len() {
                 let mut out = SegmentWriter::create(&self.dir, &name)?;
                 // Deletions matter only while an older segment can hold the key.
@@ -546,6 +580,11 @@ impl Writer {
             }
             size += older;
             from -= 1;
+        }
+        // Old and new files exist side by side until the end. Without room for that, more
+        // segments are better than a failure.
+        if (size + size / 8) as u64 > fsio::room(&self.dir)?.0 {
+            return Ok(segments.len());
         }
         let full = segments.len() >= self.options.max_segments;
         Ok(match segments.len() - from {

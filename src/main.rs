@@ -321,6 +321,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             eprintln!("{}; stopping", Error::Fenced);
             std::process::exit(4);
         }
+        Ok(Err(ApiError::Storage(e @ Error::Full(_)))) => (StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
         Ok(Err(ApiError::Storage(e))) => {
             eprintln!("write failed: {e}");
             (
@@ -467,6 +468,11 @@ fn metrics(app: &App) -> String {
         out += &format!(
             "# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes {}\n",
             n * 4096
+        );
+    }
+    if let Some((free, total, reserve)) = app.db.room() {
+        out += &format!(
+            "# TYPE grauri_disk_free_bytes gauge\ngrauri_disk_free_bytes {free}\n# TYPE grauri_disk_size_bytes gauge\ngrauri_disk_size_bytes {total}\n# TYPE grauri_disk_reserve_bytes gauge\ngrauri_disk_reserve_bytes {reserve}\n"
         );
     }
     if let Some(ha) = &app.db.ha {
