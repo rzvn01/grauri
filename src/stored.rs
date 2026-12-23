@@ -255,7 +255,7 @@ mod tests {
     fn nodes_are_read_as_written() {
         let make = |i: u32| Node {
             slot: i,
-            id: if i % 2 == 0 {
+            id: if i.is_multiple_of(2) {
                 PointId::Num(i as u64)
             } else {
                 PointId::Uuid(uuid::Uuid::from_u128(i as u128))

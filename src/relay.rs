@@ -110,7 +110,8 @@ impl Relay {
         let query = r.uri().query().unwrap_or("");
         // Only the leader knows which accounts are locked.
         r.uri().path() == "/users"
-            || query.split('&').any(|p| p.starts_with("consistency=")) || r.headers().contains_key(NEWEST)
+            || query.split('&').any(|p| p.starts_with("consistency="))
+            || r.headers().contains_key(NEWEST)
     }
 
     fn refuse(&self, message: &str, retry: Option<&'static str>) -> Response {
