@@ -34,6 +34,48 @@ pub fn path(db: &Db, collection: Option<&str>, file: &str) -> ApiResult<PathBuf>
     }
 }
 
+/// Lists the snapshots of collections that were deleted. They stay for a restore, but
+/// whoever may read only a new collection of the same name must not get them.
+const EARLIER: &str = ".earlier";
+
+fn names_in(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let names = match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let names: std::io::Result<Vec<String>> = names.collect();
+    Ok(names?.into_iter().filter(|n| n.ends_with(".snapshot")).collect())
+}
+
+/// Called before a collection, or an alias of it, is deleted.
+pub fn detach(db: &Db, collection: &str) -> ApiResult<()> {
+    // Older names may be ones that never had a folder.
+    let Ok(dir) = folder(db, Some(collection)) else { return Ok(()) };
+    let names = names_in(&dir).map_err(io)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let tmp = dir.join(".earlier.partial");
+    let write = || {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(&names)?)?;
+        f.sync_all()?;
+        fs::rename(&tmp, dir.join(EARLIER))?;
+        fs::File::open(&dir)?.sync_all()
+    };
+    write().map_err(io)
+}
+
+/// Snapshots under this name that belong to a deleted collection.
+pub fn earlier(db: &Db, collection: &str) -> ApiResult<Vec<String>> {
+    match fs::read(folder(db, Some(collection))?.join(EARLIER)) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| io(e.into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(io(e)),
+    }
+}
+
 fn describe(p: &std::path::Path) -> std::io::Result<Value> {
     let m = fs::metadata(p)?;
     let time = chrono::DateTime::<chrono::Utc>::from(m.modified()?).format("%Y-%m-%dT%H:%M:%S").to_string();

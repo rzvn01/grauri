@@ -305,6 +305,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let (code, m) = match e {
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             e => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")),
         };
         reply(code, &json!({"status": {"error": m}}))

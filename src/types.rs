@@ -263,6 +263,33 @@ impl Point {
         out
     }
 
+    /// A stored point with only those vectors whose stored name is accepted.
+    pub fn only<'a>(raw: &'a [u8], accepted: &dyn Fn(&str) -> bool) -> Option<Cow<'a, [u8]>> {
+        let word = |at: usize| Some(u32::from_le_bytes(raw.get(at..at + 4)?.try_into().ok()?) as usize);
+        let mut at = 4 + word(0)?;
+        let mut out = Cow::Borrowed(raw);
+        while at < raw.len() {
+            let start = at;
+            let name = at + 3 + u16::from_le_bytes(raw.get(at + 1..at + 3)?.try_into().ok()?) as usize;
+            let accepted = accepted(std::str::from_utf8(raw.get(at + 3..name)?).ok()?);
+            let n = word(name)?;
+            let words = match raw[at] {
+                0 => n,
+                1 => 2 * n,
+                2 => 1 + n,
+                _ => return None,
+            };
+            at = name + 4 + 4 * words;
+            let whole = raw.get(start..at)?;
+            match (&mut out, accepted) {
+                (Cow::Owned(out), true) => out.extend_from_slice(whole),
+                (Cow::Borrowed(_), false) => out = Cow::Owned(raw[..start].to_vec()),
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
     pub fn decode(id: PointId, mut b: &[u8]) -> Option<Point> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (head, rest) = b.split_at_checked(n)?;

@@ -3,6 +3,7 @@ use crate::access::only_reads;
 use crate::accounts::Role;
 use crate::db::Db;
 use crate::filter::Filter;
+use crate::snapshot;
 use crate::types::{ApiError, ApiResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -215,9 +216,19 @@ impl Token {
             }
             _ => {}
         }
-        match others(body).into_iter().find(|n| !names.contains_key(*n)) {
-            Some(other) => refuse(&format!("access to the collection `{other}`")),
-            None => Ok(None),
+        if let Some(other) = others(body).into_iter().find(|n| !names.contains_key(*n)) {
+            return refuse(&format!("access to the collection `{other}`"));
+        }
+        match path {
+            ["collections", _, "snapshots"] if method == "GET" => {
+                Ok(Some(names.keys().map(String::as_str).collect()))
+            }
+            ["collections", _, "snapshots", file]
+                if snapshot::earlier(db, name)?.iter().any(|n| n == file) =>
+            {
+                Err(ApiError::NotFound(format!("Not found: Snapshot {file} not found")))
+            }
+            _ => Ok(None),
         }
     }
 }

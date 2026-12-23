@@ -175,10 +175,14 @@ pub fn handle(
     };
     if let Some(names) = visible {
         let known = |v: &Value| v.as_str().is_some_and(|n| names.contains(&n));
-        if let Some(all) = answer["collections"].as_array_mut() {
+        if let Some(all) = answer.get_mut("collections").and_then(Value::as_array_mut) {
             all.retain(|c| known(&c["name"]));
         }
-        if let Some(all) = answer["aliases"].as_array_mut() {
+        if let (["collections", c, "snapshots"], Some(all)) = (path, answer.as_array_mut()) {
+            let hidden = snapshot::earlier(db, c)?;
+            all.retain(|s| !hidden.iter().any(|n| s["name"] == **n));
+        }
+        if let Some(all) = answer.get_mut("aliases").and_then(Value::as_array_mut) {
             all.retain(|a| known(&a["alias_name"]) && known(&a["collection_name"]));
         }
     }

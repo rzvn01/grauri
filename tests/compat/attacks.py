@@ -266,6 +266,33 @@ s.settimeout(25)
 assert b"413" in s.recv(100)
 alive("a sign-in that never ends")
 
+# Snapshots of a deleted collection do not pass to those who may read a new one of that name.
+old = {"vectors": {"kept": {"size": 2, "distance": "Dot"}, "gone": {"size": 2, "distance": "Dot"}}}
+mine = token({"access": [{"collection": "again", "access": "rw"}]})
+files = lambda key: [s["name"] for s in json.loads(send("GET", "/collections/again/snapshots", key=key)[1])["result"]]
+secret = struct.pack("<2f", 0.123, 0.456)
+assert send("PUT", "/collections/again", old)[0] == 200
+assert send("PUT", "/collections/again/points?wait=true", {"points": [{"id": i, "vector": {"kept": [1, 2], "gone": [0.123, 0.456]}} for i in (1, 2)]})[0] == 200
+first = json.loads(send("POST", "/collections/again/snapshots", key=mine)[1])["result"]["name"]
+assert secret in send("GET", f"/collections/again/snapshots/{first}", key=mine)[1] and files(mine) == [first]
+# Values of removed vectors are not in new snapshots.
+assert send("DELETE", "/collections/again/vectors/gone?wait=true")[0] == 200
+second = json.loads(send("POST", "/collections/again/snapshots", key=mine)[1])["result"]["name"]
+content = send("GET", f"/collections/again/snapshots/{second}", key=mine)[1]
+assert secret not in content and content.count(struct.pack("<2f", 1, 2)) == 2, "removed vectors in a snapshot"
+assert upload("again2", content)[0] == 200 and json.loads(send("GET", "/collections/again2/points/1")[1])["result"]["vector"] == {"kept": [1, 2]}
+assert send("DELETE", "/collections/again")[0] == 200
+assert send("GET", f"/collections/again/snapshots/{first}", key=mine)[0] == 404
+assert send("PUT", "/collections/again", old)[0] == 200
+third = json.loads(send("POST", "/collections/again/snapshots", key=mine)[1])["result"]["name"]
+assert files(mine) == [third] and files(KEY) == [first, second, third] == files(READ), (files(mine), files(KEY))
+assert send("GET", f"/collections/again/snapshots/{first}", key=mine)[0] == 404 == send("DELETE", f"/collections/again/snapshots/{first}", key=mine)[0]
+assert send("GET", f"/collections/again/snapshots/{third}", key=mine)[0] == 200 == send("GET", f"/collections/again/snapshots/{first}")[0]
+assert send("PUT", "/collections/again/snapshots/recover", {"location": f"file:///data/snapshots/again/{first}"})[0] == 200, "still there for a restore"
+back = json.loads(send("GET", "/collections/again/points/1")[1])["result"]["vector"]["gone"]
+assert [round(x, 3) for x in back] == [0.123, 0.456]
+alive("snapshots of deleted collections and removed vectors")
+
 # Without a key, no page of another website may use gRPC either.
 where = tempfile.mkdtemp()
 q = start(8250, where, keys=False)

@@ -14,11 +14,11 @@ People sign in to the dashboard with a user name, applications send an API key. 
 | Editor | Also change points, collections, indexes and snapshots, and start backups |
 | Administrator | Everything: also users, keys and restoring backups |
 
-Readers and editors can be limited to some collections. They then see nothing of the others and cannot create collections. A key can have an end date and works over REST and gRPC like the main key, but with fewer rights.
+Readers and editors can be limited to some collections. They then see nothing of the others and cannot create collections. Snapshots of a deleted collection stay for a restore, but these keys do not get them when a new collection has the same name. A key can have an end date and works over REST and gRPC like the main key, but with fewer rights.
 
 - Passwords have at least 12 characters and are stored as PBKDF2-SHA256 with 600,000 rounds. Of keys only a hash is stored, so they are shown once.
-- After 10 wrong passwords, an account is locked for 15 minutes on that instance. Administrators can unlock it.
-- A session ends after 12 hours, and at once when the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
+- After 10 wrong passwords from one address, an account is locked for that address for 15 minutes, after 200 for every address. Administrators can unlock it.
+- A session ends after 12 hours, and at once when the person signs out, the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
 - Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
 
@@ -43,6 +43,10 @@ token = jwt.encode({
 | `value_exists` | `{"collection": "users", "matches": [{"key": "name", "value": "ana"}]}`: the token is valid as long as a point with these values exists. Delete the point to withdraw the token |
 
 A new API key makes all tokens invalid. Use a long random key: whoever has a token can try to guess a short one. Creating, changing and deleting collections, aliases and backups needs `"m"`.
+
+## Inside a cluster
+
+Without a certificate for the pods (`tlsSecret`), requests between pods are not encrypted: from the ingress to a pod, and from a standby to the leader with the key of the client. Right after a leader has failed, its address may already belong to another pod. Set `tlsSecret` where you do not trust everything on the network of the cluster. A standby then accepts only the certificate that the leader named in the shared directory. For ingress-nginx, set `ingress.verifySecret` as well, because it does not check the certificate of a pod by itself.
 
 ## Limits
 

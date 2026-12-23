@@ -284,13 +284,8 @@ impl Collection {
             return;
         }
         p.vectors.retain_mut(|(stored, _)| {
-            let (name, version) = match stored.split_once('\0') {
-                Some((name, v)) => (name, v.parse().unwrap_or(0)),
-                None => (stored.as_str(), 0),
-            };
-            let current = versions.get(name).copied().unwrap_or(0) == version;
-            *stored = name.to_string();
-            current
+            let name = current_name(&versions, stored).map(String::from);
+            name.map(|n| *stored = n).is_some()
         });
     }
 
@@ -312,6 +307,15 @@ fn change_setting(config: &mut Value, key: &str, new: &Value) {
         ("quantization_config", _, Value::String(s)) if s == "Disabled" => config[key] = Value::Null,
         _ => config[key] = new.clone(),
     }
+}
+
+/// The name under which a vector was stored, or None if that name was removed since.
+fn current_name<'a>(versions: &BTreeMap<String, u64>, stored: &'a str) -> Option<&'a str> {
+    let (name, version) = match stored.split_once('\0') {
+        Some((name, v)) => (name, v.parse().unwrap_or(0)),
+        None => (stored, 0),
+    };
+    (versions.get(name).copied().unwrap_or(0) == version).then_some(name)
 }
 
 fn versions_of(meta: &Value) -> BTreeMap<String, u64> {
@@ -1039,6 +1043,9 @@ impl Db {
         };
         let mut dropped = c.dropped.lock();
         let mut aliases = self.aliases.read().clone();
+        for old in aliases.iter().filter(|(_, to)| *to == name).map(|(a, _)| a.as_str()).chain([name]) {
+            crate::snapshot::detach(self, old)?;
+        }
         aliases.retain(|_, to| to != name);
         let mut ops: Vec<Op> = {
             let inner = c.inner.read();
@@ -1082,6 +1089,7 @@ impl Db {
         };
         // The collection that is being written, and how many points it has so far.
         let mut open: Option<(u64, u64)> = None;
+        let (mut versions, mut names) = (BTreeMap::new(), Vec::new());
         let start = |put: PutFrame, name: &String, meta: &Vec<u8>| {
             if only.is_none() {
                 put(SECTION, name.as_bytes())?;
@@ -1111,8 +1119,17 @@ impl Db {
                     }
                     start(&mut put, &name, &meta)?;
                     open = Some((number, 0));
+                    let meta: Value = read_json(&meta).ok_or_else(|| damaged(&k))?;
+                    versions = versions_of(&meta);
+                    let (dense, sparse) = self.names_in(&meta["config"]).map_err(|_| damaged(&k))?;
+                    names = dense.into_keys().chain(sparse.into_keys()).collect();
                 }
                 let id = &k[10..];
+                // Values of removed vectors stay in the files, but are not handed out.
+                let known = |stored: &str| {
+                    current_name(&versions, stored).is_some_and(|n| names.iter().any(|x| x == n))
+                };
+                let v = Point::only(&v, &known).ok_or_else(|| damaged(&k))?;
                 put(SNAPSHOT, &[&[id.len() as u8], id, &v].concat())?;
                 open = open.map(|(c, n)| (c, n + 1));
             }

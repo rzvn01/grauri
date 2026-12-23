@@ -41,5 +41,5 @@ These requests get an error that names the feature:
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
 - A token without `access` that has a claim Grauri does not know is refused. Qdrant gives it full access.
-- After a named vector is removed, its values stay in the files until the point is written again. Memory is free at once.
+- After a named vector is removed, its values stay in the files until the point is written again. Snapshots do not contain them, and memory is free at once.
 - `version` in search results is always 0.
