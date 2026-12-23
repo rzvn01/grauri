@@ -304,7 +304,11 @@ mod tests {
         // One of two that need too much together may go on, the other one is refused.
         let (r, held) = run(true, || {
             let _kept = (borrow(200 << 20), borrow(100 << 20));
-            let other = || run(true, || Ok(drop(borrow(200 << 20)))).0;
+            let ask = || {
+                drop(borrow(200 << 20));
+                Ok(())
+            };
+            let other = move || run(true, ask).0;
             Ok(std::thread::spawn(other).join().unwrap())
         });
         assert!(matches!(r.unwrap(), Err(ApiError::BadRequest(m)) if m == BUSY));
