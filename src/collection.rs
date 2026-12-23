@@ -1,7 +1,7 @@
 //! In-memory view of one collection. All durable state lives in the engine.
 use crate::column::Column;
 use crate::distance::Distance;
-use crate::filter::{Ctx, Doc, Filter, Indexes, Payload};
+use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Prepared};
 use crate::hnsw::Hit;
 use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
@@ -9,11 +9,13 @@ use crate::packed::{pack, View};
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
+use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Much memory was given back, so the allocator should return it to the system.
 pub static FREED: AtomicBool = AtomicBool::new(false);
@@ -334,12 +336,12 @@ impl Inner {
         }
     }
 
-    pub fn schema(&self) -> &HashMap<String, Field> {
+    pub fn schema(&self) -> &HashMap<String, Arc<Field>> {
         &self.indexes.1
     }
 
     /// An index over all payloads, for `put_schema`. Nothing may change in between.
-    pub fn build_index(&self, path: &str, field: Field) -> Result<(Field, FieldIndex), String> {
+    pub fn build_index(&self, path: &str, field: Field) -> Result<(Arc<Field>, FieldIndex), String> {
         let all = self.slots.iter().enumerate();
         self.index_of(path, field, all.filter_map(|(slot, s)| Some((s.as_ref()?.payload, slot as u32))))
     }
@@ -349,21 +351,21 @@ impl Inner {
         path: &str,
         field: Field,
         all: impl Iterator<Item = (Place, u32)>,
-    ) -> Result<(Field, FieldIndex), String> {
+    ) -> Result<(Arc<Field>, FieldIndex), String> {
         let (mut index, mut failed) = (FieldIndex::new(&field), None);
         self.payloads.each(all, &mut |slot, raw| match raw {
             Ok(raw) => index.add(*slot, raw.view(), path, &field),
             Err(e) => failed = Some(e),
         });
-        failed.map_or(Ok((field, index)), Err)
+        failed.map_or(Ok((Arc::new(field), index)), Err)
     }
 
     /// Returns what was replaced.
     pub fn put_schema(
         &mut self,
         path: &str,
-        new: Option<(Field, FieldIndex)>,
-    ) -> Option<(Field, FieldIndex)> {
+        new: Option<(Arc<Field>, FieldIndex)>,
+    ) -> Option<(Arc<Field>, FieldIndex)> {
         let old = self.indexes.1.remove(path).zip(self.indexes.0.remove(path));
         if let Some((field, index)) = new {
             self.indexes.0.insert(path.to_string(), index);
@@ -517,6 +519,11 @@ impl Inner {
         self.payloads.each(all, &mut |s, raw| f(*s, readable(raw).view()));
     }
 
+    /// The payloads of these slots are read soon.
+    pub fn expect(&self, slots: impl Iterator<Item = u32>) {
+        self.payloads.expect(slots.map(|s| self.place(s)));
+    }
+
     /// Payloads go to files in this directory, or stay in memory.
     pub fn keep_payloads(&mut self, cache: Option<PathBuf>) {
         self.payloads.keep_in(cache);
@@ -566,10 +573,29 @@ impl Inner {
     pub fn matches(&self, slot: u32, f: Option<&[&Filter]>) -> bool {
         let Some(s) = &self.slots[slot as usize] else { return false };
         let Some(f) = f else { return true };
+        if let Some(yes) = self.answered(slot, f) {
+            return yes;
+        }
         match self.payloads.in_memory(s.payload) {
             Some(v) => self.fits(slot, &Doc::Here(v), f),
             None => self.fits(slot, &Doc::Later(&|| self.raw(slot), Default::default()), f),
         }
+    }
+
+    /// What was found out before the request got hold of the collection.
+    fn answered(&self, slot: u32, all: &[&Filter]) -> Option<bool> {
+        let mut open = false;
+        for f in all {
+            let known = f.known.as_ref().filter(|k| {
+                k.generation == self.generation && self.payloads.known_at(self.place(slot), &k.moment)
+            });
+            match known.map(|k| k.passed.has(slot)) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => open = true,
+            }
+        }
+        (!open).then_some(true)
     }
 
     fn fits(&self, slot: u32, doc: &Doc, all: &[&Filter]) -> bool {
@@ -624,7 +650,7 @@ impl Inner {
         for f in filters {
             only &= f.numbers(&self.indexes, &mut numbers);
         }
-        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads()) }
+        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && f.known.is_none()) }
     }
 
     /// Those of the slots that pass, ascending. Payloads in files are read together.
@@ -665,11 +691,14 @@ impl Inner {
             }
         }
         let live = self.slots[s as usize].is_some();
-        (only || !live).then_some(live)
+        if only || !live {
+            return Some(live);
+        }
+        self.answered(s, f.filters)
     }
 
-    /// Share of points that pass, estimated from an even sample.
-    fn share(&self, f: &Test) -> f64 {
+    /// Some points from everywhere.
+    fn sample(&self) -> Vec<u32> {
         // Pseudo-random slots: a fixed step would hit the same group every time in
         // regular data.
         let total = self.slots.len() as u64;
@@ -678,7 +707,12 @@ impl Inner {
             ((x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 20) % total.max(1)
         });
         let live = |s: &u32| self.slots.get(*s as usize).is_some_and(Option::is_some);
-        let sample: Vec<u32> = sample.map(|s| s as u32).filter(live).collect();
+        sample.map(|s| s as u32).filter(live).collect()
+    }
+
+    /// Share of points that pass, estimated from a sample.
+    fn share(&self, f: &Test) -> f64 {
+        let sample = self.sample();
         self.passing(sample.iter().copied(), f, false).len() as f64 / sample.len().max(1) as f64
     }
 
@@ -716,6 +750,29 @@ impl Inner {
             let found = Mask::new(total, &[&self.passing(next.iter().copied(), &test, false)]);
             ready = next.into_iter().filter(|s| found.has(*s)).collect::<Vec<_>>().into_iter();
         }))
+    }
+
+    /// Whether searches in some vectors go without the index.
+    fn compares_all(&self) -> bool {
+        let slots = self.slots.len();
+        let all =
+            |d: &Column| slots * d.params.size * 4 <= d.params.full_scan || d.indexed + INDEX_FROM < slots;
+        self.dense.values().any(all)
+    }
+
+    /// Whether a request reads so many payloads from files for this filter that it should not
+    /// keep the collection meanwhile.
+    fn wants(&self, f: &Filter, complete: bool) -> bool {
+        if !self.payloads.many_in_files() || !f.reads() || f.names_vectors() {
+            return false;
+        }
+        let (one, total) = ([f], self.slots.len());
+        let test = self.test(&one);
+        if test.only || self.exact(&one).is_some() {
+            return false;
+        }
+        let may = self.lists(&one, total / 2).map_or(total, |l| l.iter().map(|l| l.len()).sum());
+        may > TOGETHER && (complete || may <= FEW || self.share(&test) < 0.02)
     }
 
     pub fn allowed<'a>(
@@ -1173,6 +1230,102 @@ impl Inner {
     }
 }
 
+/// Looks for the filters in a request and finds out which points pass, where that means
+/// reading many payloads from files. Changes and other requests go on meanwhile. To be kept
+/// until the request is answered. `complete` is for requests that look at all points.
+pub fn prepare(lock: &RwLock<Inner>, body: &Value, complete: bool) -> ApiResult<Prepared> {
+    fn filters<'a>(body: &'a Value, complete: bool, out: &mut Vec<(&'a Value, bool)>) {
+        let q = &body["query"];
+        let nearest = q.is_array() || q.is_u64() || q.is_string() || !q["nearest"].is_null();
+        let complete = complete || !nearest || body["params"]["exact"] == json!(true);
+        if body["filter"].is_object() && !out.iter().any(|f| f.0 == &body["filter"] && (f.1 || !complete)) {
+            out.push((&body["filter"], complete));
+        }
+        match &body["prefetch"] {
+            Value::Array(parts) => parts.iter().for_each(|p| filters(p, false, out)),
+            one @ Value::Object(_) => filters(one, false, out),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    if lock.read().payloads.many_in_files() {
+        filters(body, complete, &mut all);
+    }
+    let mut known = Vec::new();
+    for (v, complete) in all {
+        let Some(f) = Filter::parse(Some(v))? else { continue };
+        let (complete, payloads, sample) = {
+            let inner = lock.read();
+            let places: Vec<Place> = inner.sample().into_iter().map(|s| inner.place(s)).collect();
+            (complete || inner.compares_all(), inner.payloads.clone(), places)
+        };
+        if !complete && f.reads() {
+            // The system keeps what was read, so the next step takes no time.
+            payloads.each(sample.into_iter().map(|p| (p, ())), &mut |_, _| {});
+        }
+        let wanted = lock.read().wants(&f, complete);
+        if wanted {
+            known.extend(look_through(lock, &f).map(|k| (v.clone(), Arc::new(k))));
+        }
+    }
+    Ok(Prepared::new(known))
+}
+
+/// None if the slots get new numbers meanwhile.
+fn look_through(lock: &RwLock<Inner>, f: &Filter) -> Option<Known> {
+    let one = [f];
+    let (generation, moment, may, total) = {
+        let inner = lock.read();
+        let total = inner.slots.len();
+        let may = inner.lists(&one, total / 2).map(|l| Mask::new(total, &l));
+        (inner.generation, inner.payloads.moment(), may, total as u32)
+    };
+    let mut passed = Mask::default();
+    for from in (0..total).step_by(1 << 16) {
+        let mut read = Vec::new();
+        let (payloads, schema) = {
+            let inner = lock.read();
+            if inner.generation != generation {
+                return None;
+            }
+            let test = inner.test(&one);
+            for s in (from..total.min(from + (1 << 16))).filter(|s| may.as_ref().is_none_or(|m| m.has(*s))) {
+                match inner.known(s, &test) {
+                    Some(true) => passed.add(s),
+                    None if !inner.about(s, |c| f.rejects(c)) => {
+                        read.push((inner.place(s), (s, inner.id(s))))
+                    }
+                    _ => {}
+                }
+            }
+            (inner.payloads.clone(), inner.schema().clone())
+        };
+        payloads.each(read.into_iter(), &mut |(s, id), raw| {
+            let ctx = Ctx { id: *id, has_vector: &|_| false, schema: &schema };
+            if f.matches(&Doc::Here(readable(raw).view()), &ctx) {
+                passed.add(*s);
+            }
+        });
+    }
+    Some(Known { generation, moment, passed })
+}
+
+/// Calls `f` with the payloads of all points that pass. Nobody waits while many are read
+/// from files.
+pub fn each_passing(lock: &RwLock<Inner>, filter: Option<&Filter>, mut f: impl FnMut(View)) {
+    let (payloads, places) = {
+        let inner = lock.read();
+        let one = filter.map(|f| vec![f]);
+        let slots = inner.scan(None, one.as_deref());
+        if !inner.payloads.many_in_files() {
+            return inner.each_payload(slots, |_, v| f(v));
+        }
+        let places: Vec<Place> = slots.map(|s| inner.place(s)).collect();
+        (inner.payloads.clone(), places)
+    };
+    payloads.each(places.into_iter().map(|p| (p, ())), &mut |_, raw| f(readable(raw).view()));
+}
+
 enum Raw<'a> {
     Rows(Cow<'a, [f32]>),
     Sparse(&'a [u32], &'a [f32]),
@@ -1564,6 +1717,43 @@ mod tests {
             trusted += c.exact(&all).is_some() as usize;
         }
         assert!(some > 2000 && trusted > 1000, "{some} {trusted}");
+        // What was found out before a change counts only for points that are still the same.
+        let lock = RwLock::new(c);
+        let mut used = 0;
+        for round in 0..300 {
+            let one = json!({"key": "x", "match": {"any": [pick(3), 1.5]}});
+            let other = json!({"key": "k", "match": {"any": ["a", 1]}});
+            let f = [
+                json!({"must": [one.clone()]}),
+                json!({"should": [one.clone(), other.clone()]}),
+                json!({"must": [other], "must_not": [one]}),
+            ];
+            let body = json!({"query": [1], "filter": f[round % 3], "prefetch": {"filter": f[1]}});
+            let prepared = prepare(&lock, &body, round % 2 == 0).unwrap();
+            let (known, again) = (parse(body["filter"].clone()), parse(json!({"must": [body["filter"]]})));
+            used += usize::from(known.known.is_some());
+            let mut c = lock.write();
+            for _ in 0..40 {
+                let id = PointId::Num(pick(1700) as u64);
+                let payload = json!({"x": pick(3), "k": words[pick(5)]});
+                let point = Point { id, payload: serde_json::from_value(payload).unwrap(), vectors: vec![] };
+                c.apply(if pick(5) == 0 { Change::Delete(id) } else { Change::Put(point) });
+            }
+            if round % 3 == 0 {
+                while let Some(job) = c.payload_job() {
+                    c.payloads_moved(job.run());
+                }
+            }
+            let c = &*c;
+            let right: Vec<u32> =
+                (0..c.slots.len() as u32).filter(|s| c.matches(*s, Some(&[&again]))).collect();
+            assert_eq!(c.passing(0..c.slots.len() as u32, &c.test(&[&known]), false), right);
+            let found: HashSet<u32> = c.scan(None, Some(&[&known])).collect();
+            assert_eq!(found, right.into_iter().collect());
+            drop(prepared);
+            assert!(parse(body["filter"].clone()).known.is_none());
+        }
+        assert_eq!(used > 50, cache.is_some(), "{used}");
     }
 
     /// The numbers of the slots change, the payloads and what the indexes say do not.

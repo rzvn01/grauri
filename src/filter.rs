@@ -1,14 +1,15 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
-use crate::index::{Field, FieldIndex, Found, Numbers};
+use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
 use crate::packed::View;
-use crate::payloads::Raw;
+use crate::payloads::{Moment, Raw};
 use crate::text::{Analyzer, Use};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub type Payload = Map<String, Value>;
 
@@ -18,6 +19,37 @@ pub struct Filter {
     should: Vec<Cond>,
     must_not: Vec<Cond>,
     min_should: Option<(Vec<Cond>, usize)>,
+    /// Slots that were looked at before.
+    pub known: Option<Arc<Known>>,
+}
+
+/// The slots that passed a filter at some moment.
+#[derive(Debug)]
+pub struct Known {
+    pub generation: u64,
+    pub moment: Moment,
+    pub passed: Mask,
+}
+
+thread_local! {
+    /// Results for filters that the current request is going to parse.
+    static PREPARED: RefCell<Vec<(Value, Arc<Known>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps results for a request that runs in this thread.
+pub struct Prepared(());
+
+impl Prepared {
+    pub fn new(all: Vec<(Value, Arc<Known>)>) -> Prepared {
+        PREPARED.set(all);
+        Prepared(())
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        PREPARED.take();
+    }
 }
 
 #[derive(Debug)]
@@ -52,12 +84,12 @@ pub enum Test {
 }
 
 /// Indexes and settings by payload path.
-pub struct Indexes(pub HashMap<String, FieldIndex>, pub HashMap<String, Field>);
+pub struct Indexes(pub HashMap<String, FieldIndex>, pub HashMap<String, Arc<Field>>);
 
 pub struct Ctx<'a> {
     pub id: PointId,
     pub has_vector: &'a dyn Fn(&str) -> bool,
-    pub schema: &'a HashMap<String, Field>,
+    pub schema: &'a HashMap<String, Arc<Field>>,
 }
 
 /// What a filter looks at.
@@ -122,7 +154,11 @@ impl Filter {
     pub fn parse(v: Option<&Value>) -> ApiResult<Option<Filter>> {
         match v {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => Self::parse_one(v).map(Some),
+            Some(v) => {
+                let mut f = Self::parse_one(v)?;
+                f.known = PREPARED.with_borrow(|all| all.iter().find(|p| p.0 == *v).map(|p| p.1.clone()));
+                Ok(Some(f))
+            }
         }
     }
 
@@ -148,6 +184,7 @@ impl Filter {
             should: list(obj.get("should"))?,
             must_not: list(obj.get("must_not"))?,
             min_should,
+            known: None,
         })
     }
 
@@ -155,6 +192,15 @@ impl Filter {
     pub fn reads(&self) -> bool {
         let some = self.min_should.iter().flat_map(|m| &m.0);
         self.must.iter().chain(&self.should).chain(&self.must_not).chain(some).any(Cond::reads)
+    }
+
+    /// Whether any condition is about the vectors of a point.
+    pub fn names_vectors(&self) -> bool {
+        let some = self.min_should.iter().flat_map(|m| &m.0);
+        self.must.iter().chain(&self.should).chain(&self.must_not).chain(some).any(|c| match c {
+            Cond::Sub(f) | Cond::Nested(_, f) => f.names_vectors(),
+            c => matches!(c, Cond::HasVector(_)),
+        })
     }
 
     /// If a condition that needs no payload already fails.

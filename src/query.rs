@@ -1,5 +1,5 @@
 //! Read requests: search, hybrid queries, scrolling, groups and facets.
-use crate::collection::{average, Allowed, Inner, SearchParams};
+use crate::collection::{average, each_passing, prepare, Allowed, Inner, SearchParams};
 use crate::db::Db;
 use crate::filter::{parse_date, Filter};
 use crate::formula::{Expr, Row};
@@ -7,6 +7,7 @@ use crate::limits::{spend, weight};
 use crate::packed::View;
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
+use parking_lot::RwLock;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -682,6 +683,7 @@ fn hits(inner: &Inner, body: &Value, using: &str, take: usize) -> ApiResult<Scor
 pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let c = db.get(name)?;
     let body = &*look_up(db, name, body)?;
+    let _prepared = prepare(&c.inner, body, false)?;
     let inner = &*c.inner.read();
     let (limit, offset) = (count_of(body, "limit", 10)?, count_of(body, "offset", 0)?);
     let using = body["using"].as_str().unwrap_or("");
@@ -721,9 +723,11 @@ pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Val
         return Err(bad("`sample` must be from 2 to 2000, and `limit` at least 1"));
     }
     let using = body["using"].as_str().unwrap_or("");
-    let filter = Filter::parse(body.get("filter"))?;
+    Filter::parse(body.get("filter"))?;
     let has = Filter::parse_condition(&json!({"has_vector": using}))?;
     let c = db.get(name)?;
+    let _prepared = prepare(&c.inner, body, true)?;
+    let filter = Filter::parse(body.get("filter"))?;
     let inner = &*c.inner.read();
     if !inner.has_vector_name(using) {
         return Err(bad(format!("Wrong input: Not existing vector name error: {using}")));
@@ -805,7 +809,9 @@ pub fn groups(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
         None if lookup.is_null() => None,
         None => return Err(bad("`with_lookup` needs a `collection`")),
     };
+    let prepared = prepare(&c.inner, body, false)?;
     let mut out = grouped(&c.inner.read(), body)?;
+    drop(prepared);
     let Some(other) = other else { return Ok(out) };
     let shape = Shape::new(lookup, true);
     let inner = other.inner.read();
@@ -860,15 +866,19 @@ fn grouped(inner: &Inner, body: &Value) -> ApiResult<Value> {
     }
 }
 
-pub fn scroll(inner: &Inner, body: &Value) -> ApiResult<Value> {
+pub fn scroll(inner: &RwLock<Inner>, body: &Value) -> ApiResult<Value> {
     let limit = count_of(body, "limit", 10)?;
     if limit == 0 {
         return Err(bad("limit must be at least 1"));
     }
+    let ordered = body.get("order_by").is_some_and(|o| !o.is_null());
+    // Without an order, only as many payloads are read as needed.
+    let _prepared = if ordered { Some(prepare(inner, body, true)?) } else { None };
+    let inner = &*inner.read();
     let filter = Filter::parse(body.get("filter"))?;
     let shape = Shape::new(body, true);
     let one = filter.as_ref().map(|f| vec![f]);
-    if body.get("order_by").is_some_and(|o| !o.is_null()) {
+    if ordered {
         let rows = order_by(inner, &body["order_by"], one.as_deref(), limit)?;
         let one = |(s, v): (u32, Value)| {
             let mut p = shape.point(inner, s);
@@ -885,22 +895,27 @@ pub fn scroll(inner: &Inner, body: &Value) -> ApiResult<Value> {
     };
     let mut slots: Vec<u32> = inner.scan(from, one.as_deref()).take(limit.saturating_add(1)).collect();
     let next = (slots.len() > limit).then(|| inner.id(slots.pop().unwrap()).json());
+    if shape.payload != json!(false) {
+        inner.expect(slots.iter().copied());
+    }
     let points: Vec<_> = slots.into_iter().map(|s| Value::Object(shape.point(inner, s))).collect();
     Ok(json!({"points": points, "next_page_offset": next}))
 }
 
-pub fn count(inner: &Inner, body: &Value) -> ApiResult<Value> {
+pub fn count(inner: &RwLock<Inner>, body: &Value) -> ApiResult<Value> {
+    let _prepared = prepare(inner, body, true)?;
+    let inner = &*inner.read();
     let f = Filter::parse(body.get("filter"))?;
     let n = f.map_or(inner.len(), |f| inner.scan(None, Some(&[&f])).count());
     Ok(json!({"count": n}))
 }
 
-pub fn facet(inner: &Inner, body: &Value) -> ApiResult<Value> {
+pub fn facet(inner: &RwLock<Inner>, body: &Value) -> ApiResult<Value> {
     let key = body["key"].as_str().ok_or_else(|| bad("`key` is required"))?;
+    let _prepared = prepare(inner, body, true)?;
     let f = Filter::parse(body.get("filter"))?;
-    let f = f.as_ref().map(|f| vec![f]);
     let mut counts: BTreeMap<String, (Value, usize)> = BTreeMap::new();
-    inner.each_payload(inner.scan(None, f.as_deref()), |_, p| {
+    each_passing(inner, f.as_ref(), |p| {
         let mut seen = HashSet::new();
         for v in p.at(key).into_iter().flat_map(View::each) {
             if v.is_object() || v.is_null() {

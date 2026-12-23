@@ -295,9 +295,9 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             let found = ids.iter().filter_map(|i| inner.slot(*i));
             Value::Array(found.map(|s| Value::Object(shape.point(&inner, s))).collect())
         }
-        ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&db.get(c)?.inner.read(), &body)?,
-        ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner.read(), &body)?,
-        ("POST", ["collections", c, "facet"]) => query::facet(&db.get(c)?.inner.read(), &body)?,
+        ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&db.get(c)?.inner, &body)?,
+        ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner, &body)?,
+        ("POST", ["collections", c, "facet"]) => query::facet(&db.get(c)?.inner, &body)?,
         ("POST", ["collections", c, "points", "query"]) => {
             json!({"points": query::query(db, c, &body)?})
         }

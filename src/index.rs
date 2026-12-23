@@ -82,7 +82,7 @@ impl Numbers<'_> {
 }
 
 /// One bit per slot.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Mask(Vec<u64>);
 
 impl Mask {

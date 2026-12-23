@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,7 +49,7 @@ impl Drop for Cached {
 
 #[derive(Clone, Default)]
 struct Part {
-    /// Tells parts apart that had the same number one after the other.
+    /// No other part has the same, in no collection.
     id: u64,
     /// The first `written` bytes are here, the others in `rest`.
     file: Option<Arc<Cached>>,
@@ -58,11 +59,11 @@ struct Part {
     live: usize,
 }
 
+#[derive(Clone)]
 pub struct Payloads {
     parts: Vec<Option<Part>>,
     /// The part that grows.
     open: usize,
-    last: u64,
     /// Bytes in all parts.
     total: usize,
     cache: Option<PathBuf>,
@@ -83,6 +84,15 @@ impl Raw<'_> {
     pub fn view(&self) -> View<'_> {
         View::new(&self.bytes)
     }
+}
+
+/// What was there at some moment: the parts and their sizes.
+#[derive(Debug)]
+pub struct Moment(Vec<(u64, usize)>);
+
+fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 fn checked(bytes: &[u8], place: Place) -> Result<(), String> {
@@ -219,9 +229,8 @@ impl Part {
 impl Default for Payloads {
     fn default() -> Payloads {
         Payloads {
-            parts: vec![Some(Part::default())],
+            parts: vec![Some(Part { id: next_id(), ..Part::default() })],
             open: 0,
-            last: 0,
             total: 0,
             cache: None,
             failed: None,
@@ -279,6 +288,33 @@ impl Payloads {
         }
     }
 
+    /// Whether there are so many that reading all of them takes a while.
+    pub fn many_in_files(&self) -> bool {
+        self.parts.iter().flatten().map(|p| p.written).sum::<usize>() > PIECE * 16
+    }
+
+    pub fn moment(&self) -> Moment {
+        Moment(self.parts.iter().map(|p| p.as_ref().map_or((0, 0), |p| (p.id, p.len()))).collect())
+    }
+
+    /// Whether this payload was there already. A payload that changes gets a new place.
+    pub fn known_at(&self, p: Place, then: &Moment) -> bool {
+        let now = self.part(p.part).id;
+        then.0.get(p.part as usize).is_some_and(|(id, len)| *id == now && (p.at as usize) < *len)
+    }
+
+    /// Asks the system to fetch payloads from files that are read soon.
+    pub fn expect(&self, all: impl Iterator<Item = Place>) {
+        for p in all {
+            let part = self.part(p.part);
+            if let Some(f) = part.file.as_ref().filter(|_| part.written > p.at as usize) {
+                let file = std::os::fd::AsRawFd::as_raw_fd(&f.file);
+                // SAFETY: this is only a hint, and the file is open.
+                unsafe { libc::posix_fadvise(file, p.at.into(), p.len.into(), libc::POSIX_FADV_WILLNEED) };
+            }
+        }
+    }
+
     pub fn put(&mut self, raw: &[u8]) -> Place {
         if self.parts[self.open].as_ref().is_some_and(|p| p.len() >= self.full()) {
             self.close();
@@ -291,8 +327,7 @@ impl Payloads {
     }
 
     fn add(&mut self, mut part: Part) -> usize {
-        self.last += 1;
-        part.id = self.last;
+        part.id = next_id();
         self.total += part.len();
         match self.parts.iter().position(Option::is_none) {
             Some(free) => {

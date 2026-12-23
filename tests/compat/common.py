@@ -12,6 +12,10 @@ if os.environ.get("QUANTIZED"):
     # Only the second server saves memory; the answers must not change.
     create = B.create_collection
     B.create_collection = lambda *a, **k: create(*a, **k, quantization_config=m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type="int8")))
+if os.environ.get("ON_DISK"):
+    # The same for payloads in cache files.
+    make = B.create_collection
+    B.create_collection = lambda *a, **k: make(*a, **{"on_disk_payload": True, **k})
 R = random.Random(7)
 DIM = 24
 passed, failed = 0, []
