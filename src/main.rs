@@ -706,7 +706,10 @@ async fn main() {
     });
     if let Some(models) = env("GRAURI_MODELS") {
         match models::set_directory(models.clone().into()) {
-            Ok(names) => println!("models: {}", names.join(", ")),
+            Ok(names) => {
+                println!("models: {}", names.join(", "));
+                models::warm();
+            }
             Err(e) => fail(format!("GRAURI_MODELS: {models}: {e}"), 2),
         }
     }

@@ -290,6 +290,14 @@ pub fn set_directory(dir: PathBuf) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Loads the model in the background, so that the first search does not wait for it.
+/// With several models it is unknown which ones are needed; they are loaded when used.
+pub fn warm() {
+    if let Some(models) = MODELS.get().filter(|m| m.names.len() == 1) {
+        std::thread::spawn(|| drop(models.get(&models.names[0])));
+    }
+}
+
 /// Names and vector sizes.
 pub fn list() -> Value {
     let Some(models) = MODELS.get() else { return json!([]) };
