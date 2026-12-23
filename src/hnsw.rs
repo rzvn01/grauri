@@ -1,11 +1,14 @@
 //! HNSW graph over vectors that live elsewhere. Insertion works through a
 //! shared reference so that several threads can build while others search.
+use crate::index::Mask;
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 const ENTRIES: usize = 16;
+/// With a mask, this many nodes are compared for each one that is opened.
+const AROUND: usize = 32;
 
 /// Similarity with a total order; larger is closer.
 #[derive(Clone, Copy, PartialEq)]
@@ -122,7 +125,7 @@ impl Hnsw {
             starts = self.closer(&starts, layer, near);
         }
         for layer in (0..=level.min(top)).rev() {
-            let found = self.search_layer(&starts, layer, self.ef_construct, near, &|n| n != id);
+            let found = self.search_layer(&starts, layer, self.ef_construct, near, &|n| n != id, None);
             if found.is_empty() {
                 continue;
             }
@@ -180,7 +183,7 @@ impl Hnsw {
     /// A few good entry points for the layer below. A single one can end in the
     /// wrong cluster.
     fn closer(&self, starts: &[u32], layer: usize, near: &impl Fn(u32) -> f32) -> Vec<u32> {
-        self.search_layer(starts, layer, ENTRIES, near, &|_| true).into_iter().map(|h| h.1).collect()
+        self.search_layer(starts, layer, ENTRIES, near, &|_| true, None).into_iter().map(|h| h.1).collect()
     }
 
     /// Best `ef` accepted nodes, closest first. Rejected nodes are still walked.
@@ -191,6 +194,7 @@ impl Hnsw {
         ef: usize,
         near: &impl Fn(u32) -> f32,
         accept: &impl Fn(u32) -> bool,
+        mask: Option<&Mask>,
     ) -> Vec<Hit> {
         VISITED.with_borrow_mut(|(seen, stamp)| {
             seen.resize(seen.len().max(self.nodes.len()), 0);
@@ -213,7 +217,7 @@ impl Hnsw {
             while best.len() > ef {
                 best.pop();
             }
-            let mut around = Vec::new();
+            let (mut around, mut behind) = (Vec::new(), Vec::new());
             while let Some(h) = open.pop() {
                 if best.len() >= ef && h.0 < best.peek().unwrap().0 .0 {
                     break;
@@ -222,10 +226,26 @@ impl Hnsw {
                 if let Some(l) = self.nodes[h.1 as usize].links.read().get(layer) {
                     around.extend_from_slice(l);
                 }
-                for &n in &around {
-                    if std::mem::replace(&mut seen[n as usize], *stamp) == *stamp {
-                        continue;
+                around.retain(|n| std::mem::replace(&mut seen[*n as usize], *stamp) != *stamp);
+                if let Some(m) = mask {
+                    // Comparing nodes that cannot be accepted would take most of the time.
+                    // Their neighbours are looked at instead.
+                    behind.clear();
+                    behind.extend(around.iter().copied().filter(|n| !m.has(*n)));
+                    around.retain(|n| m.has(*n));
+                    for &b in &behind {
+                        if around.len() >= AROUND {
+                            break;
+                        }
+                        if let Some(l) = self.nodes[b as usize].links.read().get(layer) {
+                            let new = |n: &u32| {
+                                m.has(*n) && std::mem::replace(&mut seen[*n as usize], *stamp) != *stamp
+                            };
+                            around.extend(l.iter().copied().filter(new));
+                        }
                     }
+                }
+                for &n in &around {
                     let hit = Hit(near(n), n);
                     if best.len() < ef || hit > best.peek().unwrap().0 {
                         open.push(hit);
@@ -244,7 +264,14 @@ impl Hnsw {
         })
     }
 
-    pub fn search(&self, ef: usize, near: &impl Fn(u32) -> f32, accept: &impl Fn(u32) -> bool) -> Vec<Hit> {
+    /// Nodes outside of the mask cannot be accepted.
+    pub fn search(
+        &self,
+        ef: usize,
+        near: &impl Fn(u32) -> f32,
+        accept: &impl Fn(u32) -> bool,
+        mask: Option<&Mask>,
+    ) -> Vec<Hit> {
         let Some((at, top)) = *self.entry.read() else {
             return Vec::new();
         };
@@ -252,6 +279,11 @@ impl Hnsw {
         for layer in (1..=top).rev() {
             starts = self.closer(&starts, layer, near);
         }
-        self.search_layer(&starts, 0, ef, near, accept)
+        let found = self.search_layer(&starts, 0, ef, near, accept, mask);
+        if mask.is_some() && found.len() < ef {
+            // Every way on led through more than one rejected node.
+            return self.search_layer(&starts, 0, ef, near, accept, None);
+        }
+        found
     }
 }

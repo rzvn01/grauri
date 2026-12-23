@@ -64,6 +64,21 @@ pub struct FieldIndex {
     order: BTreeMap<Num, Vec<u32>>,
 }
 
+/// One bit per slot.
+pub struct Mask(Vec<u64>);
+
+impl Mask {
+    pub fn new(slots: usize, lists: &[&[u32]]) -> Mask {
+        let mut bits = vec![0u64; slots.div_ceil(64)];
+        lists.iter().flat_map(|l| l.iter()).for_each(|s| bits[*s as usize / 64] |= 1 << (s % 64));
+        Mask(bits)
+    }
+
+    pub fn has(&self, slot: u32) -> bool {
+        self.0[slot as usize / 64] >> (slot % 64) & 1 == 1
+    }
+}
+
 /// Slots that may match, as lists to be joined.
 pub enum Found<'a> {
     Unknown,

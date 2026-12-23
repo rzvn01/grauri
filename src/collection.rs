@@ -3,7 +3,7 @@ use crate::column::Column;
 use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
-use crate::index::{Field, FieldIndex, Found};
+use crate::index::{Field, FieldIndex, Found, Mask};
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
@@ -114,8 +114,9 @@ pub struct SearchParams<'a> {
 pub enum Allowed<'a> {
     /// Exactly these slots, ascending.
     Few(Vec<u32>),
-    /// Slots are checked when a search reaches them.
-    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>),
+    /// Slots are checked when a search reaches them. Those outside of the mask cannot
+    /// pass; the others still have to be checked.
+    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>, Option<Mask>),
 }
 
 impl Inner {
@@ -436,11 +437,17 @@ impl Inner {
         f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
     }
 
+    /// Lists that contain every slot that passes the filters, and maybe others.
+    fn lists(&self, f: &[&Filter], limit: usize) -> Option<Vec<&[u32]>> {
+        match f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both) {
+            Found::Lists(_, lists) => Some(lists),
+            _ => None,
+        }
+    }
+
     /// Slots that pass the filters, ascending, if the indexes narrow them down.
     fn narrow(&self, f: &[&Filter], limit: usize) -> Option<Vec<u32>> {
-        let found = f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
-        let Found::Lists(_, lists) = found else { return None };
-        let mut slots = lists.concat();
+        let mut slots = self.lists(f, limit)?.concat();
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|s| self.matches(*s, Some(f)));
@@ -499,23 +506,30 @@ impl Inner {
             slots.sort_unstable();
             return Allowed::Few(slots);
         }
-        let Some(f) = f else { return Allowed::Check(None, without) };
+        let Some(f) = f else { return Allowed::Check(None, without, None) };
         if let Some(mut slots) = self.narrow(f, FEW) {
             slots.retain(keep);
             return Allowed::Few(slots);
         }
         // Walking the graph works well unless hardly any point passes.
-        if self.share(f) < 0.02 {
+        let share = self.share(f);
+        if share < 0.02 {
             let all = 0..self.slots.len() as u32;
             return Allowed::Few(all.filter(|s| keep(s) && self.matches(*s, Some(f))).collect());
         }
-        Allowed::Check(Some(f), without)
+        // Reading the payload of every point on the way is slow, so the indexes reject
+        // most of them first. If many pass, that would not save enough.
+        let total = self.slots.len();
+        let mask = (share < 0.3).then(|| self.lists(f, total / 2)).flatten();
+        Allowed::Check(Some(f), without, mask.map(|l| Mask::new(total, &l)))
     }
 
     fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
         match allowed {
             Allowed::Few(slots) => slots.binary_search(&s).is_ok(),
-            Allowed::Check(f, without) => !without.contains(&s) && self.matches(s, *f),
+            Allowed::Check(f, without, mask) => {
+                mask.as_ref().is_none_or(|m| m.has(s)) && !without.contains(&s) && self.matches(s, *f)
+            }
         }
     }
 
@@ -635,10 +649,11 @@ impl Inner {
         let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
         if start > 0 {
             let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
+            let mask = if let Allowed::Check(_, _, m) = allowed { m.as_ref() } else { None };
             // Nodes that are being inserted right now are compared one by one below.
             let ok =
                 |s: u32| (s as usize) < d.indexed && d.present[s as usize] && self.is_allowed(s, allowed);
-            let found = d.graph.search(ef, near, &ok);
+            let found = d.graph.search(ef, near, &ok, mask);
             let seen: HashSet<u32> =
                 if d.open.is_empty() { HashSet::new() } else { found.iter().map(|h| h.1).collect() };
             found.into_iter().for_each(|h| top.add(h));
@@ -1079,4 +1094,129 @@ pub fn ignored_settings(config: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn random(x: &mut u64) -> f32 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        (*x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    }
+
+    /// Groups of similar vectors, as real data has them.
+    fn vector(seed: u64, size: usize) -> Vec<f32> {
+        let (mut a, mut b) = ((seed % 500 + 1) * 0x9e37_79b9_7f4a_7c15, (seed + 1) * 0xbf58_476d_1ce4_e5b9);
+        (0..size).map(|_| random(&mut a) + random(&mut b)).collect()
+    }
+
+    fn filled(points: u64, size: usize, vector: impl Fn(u64, usize) -> Vec<f32>) -> Inner {
+        let params = Params {
+            size,
+            distance: Distance::Cosine,
+            m: 16,
+            ef_construct: 100,
+            full_scan: 0,
+            multi: false,
+            bits: 0,
+            kind: Type::Full,
+            cache: PathBuf::new(),
+        };
+        let mut c = Inner::new(&[(String::new(), params)].into(), &BTreeMap::new());
+        for f in ["tenth", "area"] {
+            c.set_schema(f, Some(Field::new(&json!("integer")).unwrap()));
+        }
+        for i in 0..points {
+            let mut v = vector(i, size);
+            Distance::Cosine.prepare(&mut v);
+            let payload =
+                json!({ "tenth": i.wrapping_mul(7919) / 7 % 10, "area": i % 500 / 50, "text": "some words" });
+            let vectors = vec![(String::new(), Vector::Dense(v))];
+            let payload = serde_json::from_value(payload).unwrap();
+            c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors }));
+        }
+        while c.dense[""].indexed < points as usize {
+            c.index_reserve();
+            let done = c.index_step(4);
+            c.index_commit(done, 4);
+        }
+        c
+    }
+
+    /// Prints time and accuracy for each way through a filtered search.
+    fn compare(points: u64, size: usize, queries: u64) {
+        let c = filled(points, size, vector);
+        // The values of `area` belong to similar vectors, those of `tenth` to any.
+        for (key, tenths) in [("tenth", 1), ("tenth", 2), ("tenth", 5), ("area", 1), ("area", 2)] {
+            let any: Vec<u64> = (0..tenths).collect();
+            let f = Filter::parse(Some(&json!({"must": [{"key": key, "match": {"any": any}}]})))
+                .unwrap()
+                .unwrap();
+            let (f, none) = ([&f], HashSet::new());
+            let run = |way: &str| {
+                let (mut found, start) = (Vec::new(), Instant::now());
+                for q in 0..queries {
+                    let q = Vector::Dense(vector(points + q * 7, size));
+                    let total = c.slots.len();
+                    let allowed = match way {
+                        "payload" => Allowed::Check(Some(&f), &none, None),
+                        "mask" => {
+                            Allowed::Check(Some(&f), &none, c.lists(&f, total).map(|l| Mask::new(total, &l)))
+                        }
+                        _ => Allowed::Few(c.narrow(&f, total).unwrap()),
+                    };
+                    let p = SearchParams::default();
+                    let hits = c.search("", &q, 10, &allowed, p).unwrap();
+                    found.push(hits.into_iter().map(|h| h.0).collect::<HashSet<_>>());
+                }
+                (found, start.elapsed().as_secs_f64() * 1000.0 / queries as f64)
+            };
+            let (right, all) = run("all");
+            for way in ["payload", "mask"] {
+                let (found, ms) = run(way);
+                let same: usize = found.iter().zip(&right).map(|(a, b)| a.intersection(b).count()).sum();
+                let recall = same as f64 / (queries * 10) as f64;
+                println!(
+                    "{key} {tenths} of 10 {way:8} {ms:7.2} ms, recall {recall:.3}, complete {all:.2} ms"
+                );
+                assert!(recall > 0.9);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_searches_find_the_nearest() {
+        compare(6000, 32, 50);
+    }
+
+    /// Everything around the query is rejected, and what may be found is far away.
+    #[test]
+    fn filtered_searches_reach_far_groups() {
+        let far = |i: u64, size: usize| {
+            let mut v: Vec<f32> = vector(i, size).iter().map(|x| x * 0.1).collect();
+            v[usize::from(i % 500 / 50 == 0)] += 1.0;
+            v
+        };
+        let c = filled(6000, 32, far);
+        let f =
+            Filter::parse(Some(&json!({"must": [{"key": "area", "match": {"value": 0}}]}))).unwrap().unwrap();
+        let (f, none) = ([&f], HashSet::new());
+        for q in 6050..6450 {
+            let mask = c.lists(&f, 6000).map(|l| Mask::new(6000, &l));
+            let allowed = Allowed::Check(Some(&f), &none, mask);
+            let hits =
+                c.search("", &Vector::Dense(far(q, 32)), 10, &allowed, SearchParams::default()).unwrap();
+            assert_eq!(hits.len(), 10, "query {q}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn filtered_searches_speed() {
+        compare(100_000, 384, 200);
+    }
 }
