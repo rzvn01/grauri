@@ -56,16 +56,44 @@ All instances depend on the one volume. High availability does not replace backu
 
 ## Memory
 
-Vectors, the index and payloads are in memory. Measured with one million points of 384 dimensions and four small payload fields:
+Vectors, the index and payloads are in memory, payloads in a compact form of about the size of their JSON. Measured after a restart with 200,000 points of 384 dimensions and four small payload fields:
 
-| | Memory of the process |
-| --- | --- |
-| Normal | 2.8 GB |
-| Quantized | 1.5 GB |
+| | In memory | Payloads in files |
+| --- | --- | --- |
+| With the search index | 445 MB | 433 MB |
+| Without the index | 420 MB | |
+| Without the index, with a text of 1 KB per point in addition | 660 MB | 385 MB |
+| Quantized, without the index | 158 MB | 212 MB |
+
+Up to 64 MB of each value are recent changes that wait to be written as a segment, so small differences mean nothing.
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
 A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else.
+
+### Payloads in files
+
+With `on_disk_payload: true`, a collection keeps its payloads in files in the cache directory. In memory are their places, about 50 bytes per point with the id, and the payload indexes. This is worth it for long texts; four small fields take hardly more room than their place.
+
+- The files are filled at every start, like those of quantized vectors, and are never synced. The data is in the log and the segments.
+- Payloads are appended. When more than half of a file is no longer used, what is left moves to a new one. Until then, replaced and deleted payloads take up room.
+- Every payload has a checksum. If a file is damaged or cannot be read, requests that need it fail with status 500 and nothing wrong is stored; a restart fills the cache again.
+- If the cache directory cannot be written or is nearly full, new payloads stay in memory. The log says so, and the collection info has a warning. Writing is tried again after a minute.
+- A filter without a payload index has to read payloads. If it needs many, they are read before the search begins, so that changes do not wait. An order by a field, and a search that checks payloads on its way through the index, hold changes up while they read.
+- Reads count against the same limits as everything else.
+
+### Memory while loading
+
+The memory of a start is not higher than afterwards. An upload needs more: every request in progress holds its body and the values read from it, and up to 64 MiB of new changes stay in memory until they are written as a segment. Measured with 200,000 points of 384 dimensions, without an index:
+
+| Upload | Highest above the memory after a restart |
+| --- | --- |
+| 1 client, 100 points per request, gRPC | 36 MB |
+| 4 clients, 1,000 points, gRPC | 101 MB |
+| 8 clients, 2,000 points, gRPC | 295 MB |
+| 4 clients, 1,000 points, REST | 341 MB |
+
+Part of it is only given back to the system later. Small requests and few clients keep the peak low.
 
 ## Speed
 
@@ -188,7 +216,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
 | `tests/nfs/failover.py` | Two servers on two NFS clients. Kills, stops, freezes and disconnects the leader while clients write and search |
 | `tests/compat/ha_load.py` | Load for a failover test on Kubernetes |
-| `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` saves memory in Grauri |
+| `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` and `ON_DISK=1` save memory in Grauri |
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/explain.py` | Explanations for missing points and the check of the accuracy, compared with a calculation of its own |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
@@ -198,6 +226,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
+| `tests/compat/payloads.py` | Payloads in files: the same answers as from memory, also after changes, crashes and a change of the setting; unused room, damaged and full caches |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
 | `tests/compat/million.py` | Speed and accuracy with many points |
 | `tests/integrations/frameworks.py` | LangChain, LlamaIndex, Haystack and Mem0. The other files there run inside the containers of Dify, Flowise, n8n and Open WebUI |
