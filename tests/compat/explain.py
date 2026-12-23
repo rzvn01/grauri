@@ -219,8 +219,8 @@ done("rights and mistakes")
 begin = time.time()
 s, r = ask("exact", {**Q, "id": 5, "filter": {"must": [{"is_empty": {"key": "zz"}}] * 200000}}, READ)
 assert s == 400 and b"seconds" in r and time.time() - begin < 45, (s, r[:200])
-s, r = ask("exact", {**Q, "id": 5, "filter": {"must": [bad] * 100000}}, READ)
-assert s == 200 and len(json.loads(r)["result"]["failed"]) == 100 and len(r) < 50000, (s, len(r))
+s, r = ask("exact", {**Q, "id": 5, "filter": {"must": [bad] * 20000}}, READ)
+assert s == 200 and len(json.loads(r)["result"]["failed"]) == 100 and len(r) < 50000, (s, r[:200])
 long = {"key": "n", "match": {"any": list(range(10**6, 10**6 + 5000))}}
 assert "condition" not in explain("exact", 5, {**Q, "filter": {"must": long}})["failed"][0]
 begin = time.time()

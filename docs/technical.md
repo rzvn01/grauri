@@ -194,6 +194,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
+| `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |

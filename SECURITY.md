@@ -50,6 +50,6 @@ Without a certificate for the pods (`tlsSecret`), requests between pods are not 
 
 ## Limits
 
-These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds.
+These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds. An answer that nobody reads for 30 seconds is dropped, and all answers that are made or sent together may take about 320 MB.
 
 A key that may write can still fill the memory with data, so give it only to applications you trust. Without an API key, everyone who reaches the server has full access; requests that a browser sends for other websites are refused.

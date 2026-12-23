@@ -13,9 +13,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 const SECONDS: u64 = 30;
 /// Estimated memory of one answer and of what it needs on the way.
 const ONE: usize = 192 << 20;
-/// The same for all answers that are being made or sent. The text that is sent takes up to
-/// twice as much again.
+/// The same for all answers that are being made or sent.
 const ALL: usize = 320 << 20;
+const BUSY: &str = "too many large answers at the same time; try again in a moment";
 /// Small answers do not count together.
 const SMALL: usize = 4 << 20;
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -37,23 +37,44 @@ thread_local! {
 struct Stop(String);
 
 /// Memory of an answer. To be dropped once the answer is written.
-pub struct Held(usize);
+pub struct Held {
+    counted: usize,
+    size: usize,
+}
+
+impl Held {
+    /// Estimated memory of the answer.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Counts all of it, because the client may take its time.
+    pub fn whole(&mut self) -> Result<(), String> {
+        let more = self.size.saturating_sub(self.counted);
+        self.counted += more;
+        if more > 0 && USED.fetch_add(more, Ordering::Relaxed) + more > ALL {
+            return Err(BUSY.into());
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        USED.fetch_sub(self.0, Ordering::Relaxed);
+        USED.fetch_sub(self.counted, Ordering::Relaxed);
     }
 }
 
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
 pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     if !reads {
-        return (f(), Held(0));
+        return (f(), Held { counted: 0, size: 0 });
     }
     let until = Instant::now() + Duration::from_secs(SECONDS);
     WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0 }));
     let done = catch_unwind(AssertUnwindSafe(f));
-    let held = Held(WORK.take().map_or(0, |w| w.held));
+    let held = WORK.take().map_or((0, 0), |w| (w.held, w.bytes));
+    let held = Held { counted: held.0, size: held.1 };
     match done {
         Ok(r) => (r, held),
         Err(e) => match e.downcast::<Stop>() {
@@ -97,7 +118,7 @@ pub fn spend(bytes: usize) {
             w.held = w.bytes;
             cell.set(Some(w));
             if USED.fetch_add(more, Ordering::Relaxed) + more > ALL {
-                stop("too many large answers at the same time; try again in a moment".into());
+                stop(BUSY.into());
             }
         }
         cell.set(Some(w));

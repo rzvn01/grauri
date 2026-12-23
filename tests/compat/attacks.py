@@ -201,6 +201,27 @@ for what, (path, body) in large.items():
     alive(what)
 assert 200 in {s for s, _ in together(8, lambda: send("POST", B + "/points", {"ids": [0] * 40000}, key=READ))}
 alive("many large answers at the same time")
+# Clients that ask for much and read nothing. Their answers are given up after 30 seconds.
+memory = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 >> 20
+ids, lazy = json.dumps({"ids": [0] * 40000}).encode(), []
+for _ in range(20):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", 8210))
+    s.sendall(f"POST {B}/points HTTP/1.1\r\nhost: x\r\napi-key: {READ}\r\ncontent-type: application/json\r\ncontent-length: {len(ids)}\r\n\r\n".encode() + ids)
+    lazy.append(s)
+    time.sleep(0.2)
+time.sleep(2)
+held = memory()
+assert held < 1300, f"memory {held} MB"
+assert send("POST", B + "/points", {"ids": [0] * 40000}, key=READ)[0] == 400, "all the memory for answers is in use"
+assert send("POST", B + "/points/scroll", {"limit": 10}, key=READ)[0] == 200, "small answers go on"
+end = time.time() + 75
+while send("POST", B + "/points", {"ids": [0] * 40000}, key=READ)[0] != 200:
+    assert time.time() < end, "answers that nobody reads are kept"
+    time.sleep(2)
+[s.close() for s in lazy]
+alive(f"answers that nobody reads ({held} MB)")
 for what, body in {
     "very many prefetches": {"prefetch": [{"query": [1] * 8, "limit": 10000}] * 1000, "query": {"fusion": "rrf"}, "limit": 1},
     "the same example again and again": {"query": {"recommend": {"positive": [1] * 900000, "strategy": "best_score"}}, "limit": 1},

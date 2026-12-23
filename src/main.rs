@@ -9,7 +9,7 @@ use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, copy, db::Db, grpc, limits, models, recall, s3, server, snapshot, Error};
+use grauri::{answer, api, copy, db::Db, grpc, limits, models, recall, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -382,9 +382,12 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         Ok((v?, held))
     });
     let (code, msg) = match result.await {
-        Ok(Ok((v, _held))) => {
+        Ok(Ok((v, held))) => {
             let time = start.elapsed().as_secs_f64();
-            return reply(StatusCode::OK, &json!({"result": v, "status": "ok", "time": time}));
+            match answer::body(json!({"result": v, "status": "ok", "time": time}), held) {
+                Ok(b) => return ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
+                Err(m) => (StatusCode::BAD_REQUEST, m),
+            }
         }
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),
