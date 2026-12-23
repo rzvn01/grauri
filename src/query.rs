@@ -72,6 +72,8 @@ impl Shape {
             for k in keys {
                 let found = values_at(p, &k);
                 if let Some(v) = found.first() {
+                    // Many spellings can mean the same value.
+                    spend(found.iter().map(|v| weight(v)).sum());
                     let v = if k.contains("[]") { json!(found) } else { (*v).clone() };
                     let parts: Vec<&str> = k.split('.').map(|x| x.trim_end_matches("[]")).collect();
                     let mut now = &mut out;

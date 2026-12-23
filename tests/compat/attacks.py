@@ -123,6 +123,7 @@ alive("slow downloads")
 silent = [socket.create_connection(("127.0.0.1", 8210), source_address=("127.0.0.2", 0)) for _ in range(150)]
 half = [socket.create_connection(("127.0.0.1", 8210), source_address=("127.0.0.2", 0)) for _ in range(50)]
 [s.sendall(b"GET / HTTP/1.1\r\nhost: x\r\n") for s in half]
+[s.sendall(b"P") for s in silent[:50]]
 alive("silent connections")
 time.sleep(22)
 closed = 0
@@ -203,6 +204,7 @@ alive("many large answers at the same time")
 for what, body in {
     "very many prefetches": {"prefetch": [{"query": [1] * 8, "limit": 10000}] * 1000, "query": {"fusion": "rrf"}, "limit": 1},
     "the same example again and again": {"query": {"recommend": {"positive": [1] * 900000, "strategy": "best_score"}}, "limit": 1},
+    "the same value in many spellings": {"filter": {"must": [{"has_id": [0]}]}, "limit": 1, "with_payload": ["t", "t[]"] + [f"t[{i}]" for i in range(300000)]},
     "the same vector again and again": {"query": [1] * 8, "limit": 10000, "with_vector": ["s"] * 900000},
 }.items():
     assert send("POST", B + "/points/query", body, key=READ)[0] in (200, 400), what

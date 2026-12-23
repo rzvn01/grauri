@@ -113,9 +113,13 @@ fn connections() -> usize {
     ((limit.rlim_cur as usize).saturating_sub(300) / 3).clamp(50, MOST)
 }
 
-/// Fails if the first byte takes too long.
+/// Bytes that show the version of HTTP. Its own time limits start after them.
+const PREFACE: usize = 24;
+
+/// Fails if the first bytes take too long.
 struct Patient<S> {
     stream: S,
+    missing: usize,
     limit: Option<Pin<Box<Sleep>>>,
 }
 
@@ -125,9 +129,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Patient<S> {
         c: &mut Context<'_>,
         b: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        let before = b.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(c, b);
         if read.is_ready() {
-            self.limit = None;
+            self.missing = self.missing.saturating_sub(b.filled().len() - before);
+            if self.missing == 0 {
+                self.limit = None;
+            }
         } else if let Some(limit) = &mut self.limit {
             if limit.as_mut().poll(c).is_ready() {
                 return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
@@ -176,7 +184,7 @@ where
         let from = from.ip().to_canonical();
         // An ingress is one address too, so it may use most of them.
         let Some(guest) = guests.enter(from, most * 3 / 4) else { continue };
-        let io = Patient { stream, limit: Some(Box::pin(tokio::time::sleep(FIRST))) };
+        let io = Patient { stream, missing: PREFACE, limit: Some(Box::pin(tokio::time::sleep(FIRST))) };
         let service = TowerToHyperService::new(router.clone().layer(axum::middleware::map_request(
             move |mut r: axum::extract::Request| async move {
                 r.extensions_mut().insert(Source(from));
