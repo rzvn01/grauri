@@ -204,6 +204,8 @@ READS = {
     "quantized raw": ("POST", "/collections/small/points/query", {"query": near, "limit": 30, "params": {"quantization": {"rescore": False}}}),
     "quantized feedback": ("POST", "/collections/small/points/query", {"query": {"recommend": {"positive": [2], "strategy": "best_score"}}, "limit": 30}),
 }
+# Why a visible point is or is not in a result, for each of the queries.
+READS.update({f"explain {k}": ("POST", path.replace("/query", "/explain"), {**body, "id": 4}) for k, (_, path, body) in list(READS.items()) if path.endswith("/points/query")})
 
 
 def twin(v):
@@ -232,13 +234,14 @@ def tidy(v):
     if isinstance(v, (list, tuple)):
         v = [tidy(x) for x in v]
         if v and all(isinstance(x, dict) and ("score" in x or "id" in x or "count" in x) for x in v):
-            v.sort(key=lambda x: (-round(x.get("score", x.get("count", 0)), 3), str(x.get("id", x.get("value", x.get("a")))), str(x.get("b"))))
+            v.sort(key=lambda x: (-round(x.get("score") or x.get("count") or 0, 3), str(x.get("id", x.get("value", x.get("a")))), str(x.get("b"))))
     return v
 
 
 def clean(what, v):
     """No trace of a hidden point."""
-    text = json.dumps(v)
+    # An explanation repeats the conditions of the request.
+    text = re.sub(r'"condition": \{"key": "(team|secret)", "match": \{[^{}]*\}\}', "", json.dumps(v))
     assert HIDDEN not in text and "777.1" not in text, (what, text[:600])
 
     def walk(x, key=""):
@@ -310,6 +313,12 @@ for what, make_ in EXAMPLES.items():
             assert blank(a, i) == blank(b, other), (what, a, b)
             assert what == "batch" or a[0] in (400, 404), (what, a)
             checked += 1
+for body in ({"query": near}, {"filter": secret}, q({"fusion": "rrf"}, prefetch=[{"query": near}])[2]):
+    for i, other in ((hid, gone), (uuid, no_uuid)):
+        for key in KEYS.values():
+            a, b = (send("POST", P + "/explain", {**body, "id": x}, key) for x in (i, other))
+            assert a[0] == 200 and a[1]["reason"] == "missing" and json.dumps(a).replace(str(i), "?") == json.dumps(b).replace(str(other), "?"), (a, b)
+            checked += 1
 print("documents: hidden points as examples do not exist", flush=True)
 
 # --- What says something about all points. ---
@@ -336,7 +345,7 @@ for name, key in {**KEYS, "alias": around}.items():
             ("PUT", P_ + "/points/vectors", {"points": [{"id": hid, "vector": near}]}), ("POST", P_ + "/points/vectors/delete", {"points": [hid], "vector": ["s"]}), ("POST", P_ + "/points/batch", {"operations": [{"delete": {"points": [hid]}}]}),
             ("PUT", P_ + "/index", {"field_name": "groups", "field_schema": "keyword"}), ("DELETE", P_ + "/index/text", None), ("PUT", P_ + "/vectors/new", {"sparse": {}}), ("DELETE", P_ + "/vectors/s", None),
             ("PUT", P_, {"vectors": {}}), ("PATCH", P_, {}), ("DELETE", P_, None), ("POST", "/collections/aliases", {"actions": []}), ("GET", P_ + "/cluster", None), ("GET", "/telemetry", None), ("GET", "/cluster", None),
-            ("POST", P_ + "/points/explain", {"query": near, "id": hid}), ("POST", P_ + "/points/query/explain", {"query": near}), ("POST", P_ + "/points/discover", {"target": 2}), ("POST", P_ + "/points/new", {}), ("HEAD", P_ + "/points/1", None),
+            ("POST", P_ + "/points/other", {"query": near, "id": hid}), ("POST", P_ + "/points/query/explain", {"query": near}), ("POST", P_ + "/points/discover", {"target": 2}), ("POST", P_ + "/points/new", {}), ("HEAD", P_ + "/points/1", None),
         ]:
             assert send(method, path, body, key)[0] == 403, (name, method, path)
             checked += 1

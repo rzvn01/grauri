@@ -410,6 +410,7 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("POST", "collections/*/points/count", Filtered),
     ("POST", "collections/*/facet", Filtered),
     ("POST", "collections/*/points/query", Filtered),
+    ("POST", "collections/*/points/explain", Filtered),
     ("POST", "collections/*/points/query/batch", Filtered),
     ("POST", "collections/*/points/query/groups", Filtered),
     ("POST", "collections/*/points/search/matrix/pairs", Filtered),
@@ -512,7 +513,7 @@ mod tests {
     #[test]
     fn unknown_requests_are_refused() {
         for (m, p) in [
-            ("POST", &["collections", "a", "points", "explain"][..]),
+            ("POST", &["collections", "a", "points", "other"][..]),
             ("POST", &["collections", "a", "points", "query", "new"]),
             ("GET", &["collections", "a", "new"]),
             ("HEAD", &["collections", "a", "points", "1"]),
