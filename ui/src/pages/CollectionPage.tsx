@@ -1,6 +1,6 @@
 import { useMutation } from '@tanstack/react-query'
 import { useEffect, useState, type SyntheticEvent } from 'react'
-import { call, client, link, useCollection, useInfo, useRights, vectorsOf, type Collection, type Id, type Info, type Point } from '@/api'
+import { call, client, link, useCollection, useInfo, useRights, vectorsOf, type Collection, type Id, type Failed, type Info, type Point, type Why } from '@/api'
 import { createStore, useStore } from '@/lib/store'
 import { ask, notify, report } from '@/messages'
 import { Bar, Code, Nothing, PageHeader, Part } from '@/parts/bits'
@@ -53,6 +53,50 @@ function waysOf(info: Collection, server?: Info): Way[] {
   ]
 }
 
+/** Asks why one point is not in the result that is shown. */
+function WhyNot({ name, body }: { name: string; body: object }) {
+  const [id, setId] = useState('')
+  const why = useMutation({ mutationFn: (id: string) => call<Why>('POST', link(name) + '/points/explain', { ...body, id: idOf(id.trim()) }) })
+  const w = why.data
+  const facts = w && [
+    ['Place in the result', w.place ?? undefined],
+    ['Score', w.score?.toFixed(4)],
+    ['Exact rank', w.rank ? `${count(w.rank)} of ${count(w.compared ?? 0)}${w.ties ? `, ${count(w.ties)} others have the same score` : ''}` : undefined],
+  ].filter(([, v]) => v !== undefined)
+  return (
+    <details className="border-t px-(--edge) py-3">
+      <summary className="w-max text-[13px] text-action underline-offset-3 hover:underline">Why not?</summary>
+      <form className="mt-2 flex flex-wrap items-end gap-3" onSubmit={(e) => { e.preventDefault(); if (id.trim()) why.mutate(id) }}>
+        <Field name="ID of the point you expected" className="w-96"><Input value={id} onChange={(e) => setId(e.target.value)} required autoComplete="off" /></Field>
+        <Button type="submit" aria-disabled={why.isPending || undefined}>Explain</Button>
+      </form>
+      <div aria-live="polite" className="mt-3 max-w-[110ch]">
+        {why.error ? <ErrorText>{messageOf(why.error)}</ErrorText> : w && (
+          <>
+            <p className="font-semibold">{w.message.charAt(0).toUpperCase() + w.message.slice(1)}.</p>
+            <dl className="mt-1 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4">{facts?.map(([k, v]) => <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd>{v}</dd></div>)}</dl>
+            {!!w.failed?.length && <FailedList all={w.failed} />}
+          </>
+        )}
+      </div>
+    </details>
+  )
+}
+
+const FailedList = ({ all }: { all: Failed[] }) => (
+  <ul className="mt-2 grid gap-1.5">
+    {all.map((f) => (
+      <li key={f.at} className="wrap-anywhere">
+        <code className="font-mono text-[13px]">{f.at}</code>
+        {f.conditions ? ` needs ${f.needs}, and ${f.matched} matched` : f.rule === 'must_not' ? ' must not match, but does' : ' does not match'}
+        {f.condition !== undefined && <code className="block font-mono text-[13px] text-muted">{JSON.stringify(f.condition)}</code>}
+        {f.values && <span className="block text-muted">The point has {f.values.length ? f.values.map((v) => JSON.stringify(v)).join(', ') : 'no such field'}</span>}
+        {f.conditions && <div className="pl-4"><FailedList all={f.conditions} /></div>}
+      </li>
+    ))}
+  </ul>
+)
+
 function Search({ name, info, server }: { name: string; info: Collection; server?: Info }) {
   const ways = waysOf(info, server)
   const [text, setText] = useState('')
@@ -65,7 +109,7 @@ function Search({ name, info, server }: { name: string; info: Collection; server
       const start = performance.now()
       const body = { query: way.query(text.trim()), using: way.using || undefined, limit: Number(limit), with_payload: true, filter: readFilter(filter) }
       const { points } = await call<{ points: Point[] }>('POST', link(name) + '/points/query', body)
-      return { points, ms: Math.round(performance.now() - start) }
+      return { points, body, ms: Math.round(performance.now() - start) }
     },
   })
   const byId = ways.findIndex((w) => w.text.startsWith('Like the point'))
@@ -93,6 +137,7 @@ function Search({ name, info, server }: { name: string; info: Collection; server
         <section aria-live="polite" className={run.isPending ? 'opacity-60' : undefined}>
           <p className="px-(--edge) py-2 text-[13px] text-muted">{count(run.data.points.length)} found in {run.data.ms} ms</p>
           <PointList name={name} points={run.data.points} onGone={(id) => run.data.points.splice(run.data.points.findIndex((p) => p.id === id), 1)} />
+          <WhyNot key={JSON.stringify(run.data.body)} name={name} body={run.data.body} />
         </section>
       ) : (
         <Nothing>{run.isPending ? 'Searching …' : way.text.startsWith('Meaning') ? 'Describe what you look for, in any language the model knows.' : 'Enter what you look for.'}</Nothing>
