@@ -38,6 +38,7 @@ These requests get an error that names the feature:
 - `consistency` in the query of a REST request, as gRPC metadata, or `read_consistency` in a gRPC message, with any value: the leader answers.
 - All quantization methods use the same kind of codes, with 8, 4, 2 or 1 bits per dimension: scalar 8, binary 1 or 2, turbo 1 to 8, product the size that was asked for, at most x32. With the distance Manhattan, always 8. Searches compare the best candidates again with the original vectors unless `rescore` is `false`.
 - `on_disk` for vectors keeps 8 bits per dimension in memory.
+- `on_disk_payload` is `false` unless it is set; in Qdrant the default is `true`. The collection info reports what is used. `grauri copy` takes the setting over from the source. `payload.memory` is `cold` for files and `cached` for memory.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.
 - A token without `access` that has a claim Grauri does not know is refused. Qdrant gives it full access.

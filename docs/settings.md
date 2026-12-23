@@ -12,7 +12,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
 | `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
-| `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space |
+| `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections and for payloads with `on_disk_payload`. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space |
 | `GRAURI_MODELS` | `models.existingClaim` | empty | Directory with embedding models, see [Technical notes](technical.md#models-in-the-server) |
 | `GRAURI_BACKUP_URL` | `backup.url` | empty | Turns on backups: `https://server/bucket/folder`, or `http://` in a trusted network. The folder is required and must belong to this installation alone |
 | `GRAURI_BACKUP_ACCESS_KEY` | Secret | empty | S3 access key. It needs to read, write, list and delete objects in the folder |
@@ -36,6 +36,7 @@ These settings of a collection have an effect. Other settings of Qdrant are acce
 | Setting | Effect |
 | --- | --- |
 | `quantization_config`, or `on_disk: true` on a vector | Short codes stay in memory (8 bits per dimension for `scalar`, down to 1 for `binary`), originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
+| `on_disk_payload: true`, or `payload: {"memory": "cold"}` | Payloads go to files in the cache directory, memory keeps their places and the payload indexes. Can be changed later under `params`; the payloads then move in the background while everything goes on. Default: `false`. See [Memory](technical.md#payloads-in-files) |
 | `hnsw_config.m`, `hnsw_config.ef_construct` | Size and quality of the index. Defaults 16 and 100. `m: 0` turns the index off, for example during a large import; a later change builds it. With `m: 0`, `payload_m` is used as `m` |
 | `hnsw_config.full_scan_threshold` | Vector data up to this many KiB is compared completely instead of using the index. Default 65536 |
 | `params.hnsw_ef` in a search | Higher finds more of the true neighbours and takes longer. Default: `ef_construct`, but at least 200 |
