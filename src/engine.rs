@@ -149,6 +149,41 @@ pub struct Logged {
     pub marks: Vec<(u64, u64)>,
 }
 
+/// More times are not kept in memory.
+const TRAIL_MARKS: usize = 100_000;
+
+impl Trail {
+    pub fn marks(&self) -> usize {
+        self.logs.iter().map(|l| l.marks.len()).sum()
+    }
+
+    /// Notes that the current log was acknowledged up to `end`. False if there are too many
+    /// times to go on, which takes more than a day without a copy.
+    fn grow(&mut self, now: u64, end: u64) -> bool {
+        let Some(log) = self.logs.last_mut() else { return true };
+        log.end = end;
+        match log.marks.last_mut() {
+            Some(m) if m.0 == now => m.1 = end,
+            _ => log.marks.push((now, end)),
+        }
+        if self.marks() <= TRAIL_MARKS {
+            return true;
+        }
+        // The last one of each second also holds for the writes before it.
+        for log in &mut self.logs {
+            log.marks.dedup_by(|next, kept| {
+                let same = next.0 / 1000 == kept.0 / 1000;
+                if same {
+                    *kept = *next;
+                }
+                same
+            });
+        }
+        // With hardly any room gained, this would be done for every write.
+        self.marks() <= TRAIL_MARKS / 10 * 9
+    }
+}
+
 /// More finished logs are not held back for the backup storage.
 const TRAIL_LOGS: usize = 16;
 
@@ -201,7 +236,7 @@ impl Status {
     /// Number of logs in the trail, and of the times that are kept for them.
     pub fn waiting(&self) -> Option<(usize, usize)> {
         let trail = self.trail.lock().unwrap();
-        trail.as_ref().map(|t| (t.logs.len(), t.logs.iter().map(|l| l.marks.len()).sum()))
+        trail.as_ref().map(|t| (t.logs.len(), t.marks()))
     }
 
     /// The logs before `name` and this one up to `to` are no longer needed.
@@ -556,14 +591,10 @@ impl Writer {
         self.check_owner()?;
         self.log_len += buf.len() as u64;
         self.status.at.lock().unwrap().1 = self.log_len;
-        if let Some(log) = self.status.trail.lock().unwrap().as_mut().and_then(|t| t.logs.last_mut()) {
-            log.end = self.log_len;
-            // The time is taken before anybody gets the answer.
-            let now = now_ms();
-            match log.marks.last_mut() {
-                Some(m) if m.0 == now => m.1 = self.log_len,
-                _ => log.marks.push((now, self.log_len)),
-            }
+        let mut trail = self.status.trail.lock().unwrap();
+        // The time is taken before anybody gets the answer.
+        if trail.as_mut().is_some_and(|t| !t.grow(now_ms(), self.log_len)) {
+            *trail = None;
         }
         Ok(())
     }
@@ -1025,4 +1056,36 @@ fn ops_size(ops: &[Op]) -> usize {
             Op::Delete(k) => 9 + k.len(),
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_times_of_writes_are_limited() {
+        let log = |name: &str| Logged { name: name.into(), end: 0, done: false, blind: 0, marks: Vec::new() };
+        let mut t = Trail { since: 0, logs: vec![log("a")] };
+        // 500 writes per second, for more than an hour.
+        for n in 1..=2_000_000u64 {
+            if n == 1_000_000 {
+                t.logs.push(log("b"));
+            }
+            assert!(t.grow(n * 2, n * 100));
+            assert!(t.marks() <= TRAIL_MARKS);
+        }
+        for (log, last) in t.logs.iter().zip([999_999u64, 2_000_000]) {
+            assert_eq!((log.end, log.marks.last()), (last * 100, Some(&(last * 2, last * 100))));
+            assert!(log.marks.windows(2).all(|m| m[0].0 < m[1].0 && m[0].1 < m[1].1));
+            // No write gets a time that is too early, or more than a second too late.
+            for m in log.marks.windows(2) {
+                let first = (m[0].1 / 100 + 1) * 2;
+                assert!(m[1].0 == m[1].1 / 50 && m[1].0 - first < 1000);
+            }
+        }
+        // One write per second cannot be thinned out, so it ends at some point.
+        let mut t = Trail { since: 0, logs: vec![log("a")] };
+        let end = (1..200_000u64).find(|n| !t.grow(n * 1000, *n));
+        assert_eq!(end, Some(TRAIL_MARKS as u64 + 1));
+    }
 }

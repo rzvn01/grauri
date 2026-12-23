@@ -222,6 +222,14 @@ fn logs_stay_until_they_are_copied() {
         e.flush().unwrap();
     }
     assert!(status.trail().is_none() && files(&dir, "log-").len() <= 4);
+    // A copy that was still going on ends after that.
+    status.copied(&trail.logs[0].name, 5);
+    assert!(status.waiting().is_none());
+    e.write(vec![put("after", "1")]).unwrap();
+    e.flush().unwrap();
+    e.record().unwrap();
+    status.copied(&trail.logs[0].name, 5);
+    assert!(status.waiting().is_some());
     drop(e);
     assert_eq!(open(&dir).unwrap().get(b"k"), Some(b"19".to_vec()));
 }

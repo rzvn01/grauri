@@ -222,7 +222,7 @@ impl Copier {
         }
         let early = |t: &Option<Instant>| t.is_some_and(|t| Instant::now() < t);
         let (logs, marks) = status.waiting().unwrap_or_default();
-        if early(&self.pause) || (early(&self.due) && logs <= MANY && marks < 100_000) {
+        if early(&self.pause) || (early(&self.due) && logs <= MANY && marks < 50_000) {
             return Ok(());
         }
         if self.at.is_none() {
