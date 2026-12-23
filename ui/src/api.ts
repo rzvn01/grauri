@@ -14,6 +14,9 @@ export interface Collection {
 }
 export type Id = number | string
 export interface Point { id: Id; score?: number; payload?: Record<string, unknown>; vector?: unknown }
+/** Why a point is or is not in a result, for every level of a query. */
+export interface Failed { at: string; rule: string; condition?: unknown; values?: unknown[]; needs?: number; matched?: number; conditions?: Failed[] }
+export interface Why { exists?: boolean; returned?: boolean; place?: number | null; score?: number | null; rank?: number | null; ties?: number; compared?: number; failed?: Failed[]; reason: string | null; message: string }
 export interface Snapshot { name: string; size: number; creation_time: string; of: string; path: string }
 export interface BackupEntry { name: string; size: number; collections: Record<string, number> }
 export interface Account { username: string; name: string; role: Role; collections: string[] | null; disabled: boolean; mustChange: boolean; locked: boolean; created: number; lastLogin: number | null }

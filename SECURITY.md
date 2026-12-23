@@ -44,12 +44,38 @@ token = jwt.encode({
 
 A new API key makes all tokens invalid. Use a long random key: whoever has a token can try to guess a short one. Creating, changing and deleting collections, aliases and backups needs `"m"`.
 
+## Only some documents of a collection
+
+A reader, a key or a token can be limited to the points of a collection that match a filter. The server applies this rule to every request, so the application cannot forget it. For a key or a user, send the rule with the names of the collections (`POST /keys`, `POST /users`):
+
+```json
+{"name": "chat of the HR team", "role": "reader", "collections": ["docs", "images"],
+ "documents": {"docs": {"must": [{"key": "groups", "match": {"any": ["hr", "all"]}}]}}}
+```
+
+This key reads all of `images`, and of `docs` only the points whose `groups` contain `hr` or `all`. In a token, limited collections are in a claim of their own and not in `access`, which has to be there, even if it is empty:
+
+```python
+rule = {"must": [{"key": "groups", "match": {"any": ["hr", "all"]}}]}
+token = jwt.encode({"exp": int(time.time()) + 3600, "access": [], "grauri_documents": {"docs": rule}}, API_KEY, algorithm="HS256")
+```
+
+**A rule** has the lists `must`, `should` and `must_not` with at least one condition each: `match` with `value`, `any` or `except`, `range`, `is_empty`, `is_null`, `has_id`, `nested`, or another filter. Everything else, a spelling mistake and an empty filter are refused, and a token with such a rule gives no access at all. Prefer `must`: with `must_not`, points without the field are visible. Changes of a rule or of a point count from the next request on.
+
+**Hidden points do not exist** for such a key: not in results, groups, counts, facets, samples and distances, not by their id, and not as an example or in `lookup_from` and `with_lookup`. Statistics for IDF and BM25 come from the visible points only, so scores do not tell which words the others contain. Scores always come from the original vectors, also with `rescore: false`. The information about the collection counts the visible points and gives 0 indexed vectors.
+
+**What cannot be limited is refused:** every change of the collection, its snapshots, backups, metrics, and every kind of request that Grauri does not list as safe. An alias does not lead around a rule for its collection. A token may still change other collections that `access` names.
+
+Some things stay visible: names and settings of the collection, with its fields that have an index, and how long an answer takes, which grows with the number of all points and with how many of them contain a searched word. If that is too much, use a collection of its own. Whoever may change points can also change the field that a rule looks at.
+
+Create a payload index for the field of the rule, or every search reads the payload of all points it meets. Versions of Grauri without this function, and Qdrant, give such keys and tokens no access to the limited collections.
+
 ## Inside a cluster
 
 Without a certificate for the pods (`tlsSecret`), requests between pods are not encrypted: from the ingress to a pod, and from a standby to the leader with the key of the client. Right after a leader has failed, its address may already belong to another pod. Set `tlsSecret` where you do not trust everything on the network of the cluster. A standby then accepts only the certificate that the leader named in the shared directory. For ingress-nginx, set `ingress.verifySecret` as well, because it does not check the certificate of a pod by itself.
 
 ## Limits
 
-These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds.
+These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds. An answer that nobody reads for 30 seconds is dropped, and all answers that are made or sent together may take about 450 MB.
 
 A key that may write can still fill the memory with data, so give it only to applications you trust. Without an API key, everyone who reaches the server has full access; requests that a browser sends for other websites are refused.

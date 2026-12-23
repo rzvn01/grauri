@@ -79,6 +79,15 @@ impl Access {
 }
 
 impl Access {
+    /// Rules that show only some points.
+    pub fn rules(&self) -> Option<Arc<crate::rights::Rules>> {
+        match self {
+            Access::Token(t) => t.rules(),
+            Access::Person(p) => p.rights.rules(),
+            _ => None,
+        }
+    }
+
     /// Whether these rights allow any change at all.
     pub fn changes(&self) -> bool {
         match self {
@@ -144,7 +153,7 @@ pub fn only_reads(method: &str, parts: &[&str]) -> bool {
         ("GET", _) => true,
         ("POST", ["collections", _, "points"] | ["collections", _, "facet"]) => true,
         ("POST", ["collections", _, "points", what, ..]) => {
-            ["scroll", "count", "search", "query", "recommend", "discover"].contains(what)
+            ["scroll", "count", "search", "query", "recommend", "discover", "explain"].contains(what)
         }
         _ => false,
     }

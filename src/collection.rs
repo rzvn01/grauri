@@ -7,6 +7,7 @@ use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
 use crate::packed::{pack, View};
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
+use crate::rights;
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use parking_lot::RwLock;
@@ -124,6 +125,8 @@ pub struct SearchParams<'a> {
     /// Only these points count for the statistics.
     pub corpus: Option<&'a HashSet<u32>>,
     pub exact: bool,
+    /// Look at every point instead of using the index, but still on codes.
+    pub complete: bool,
     pub ef: Option<usize>,
     /// Skip re-scoring with the original vectors.
     pub raw_codes: bool,
@@ -206,14 +209,21 @@ impl Inner {
     }
 
     pub fn len(&self) -> usize {
+        if rights::active() {
+            return self.scan(None, None).count();
+        }
         self.ids.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.len() == 0
     }
 
     pub fn indexed(&self) -> usize {
+        if rights::active() {
+            // It would tell about the number of all points.
+            return 0;
+        }
         self.dense.values().map(|d| d.indexed).sum()
     }
 
@@ -401,9 +411,11 @@ impl Inner {
             return Err(Fault::unfit(msg));
         };
         let mut top = Top::new(take);
+        let visible = rights::corpus(self);
+        let corpus = corpus.or(visible.as_deref());
         let found = scores.search(&a.terms(q, Use::Ranking), k, b, corpus, &|s| self.is_allowed(s, allowed));
         found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
-        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+        Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
     }
 
     fn kill(&mut self, slot: u32) {
@@ -493,8 +505,9 @@ impl Inner {
         FREED.store(true, Ordering::Relaxed);
     }
 
+    /// None for a hidden point, as for one that does not exist.
     pub fn slot(&self, id: PointId) -> Option<u32> {
-        self.ids.get(&id).copied()
+        self.ids.get(&id).copied().filter(|s| rights::shows(self, *s))
     }
 
     pub fn id(&self, slot: u32) -> PointId {
@@ -570,15 +583,21 @@ impl Inner {
         Point { id: self.id(slot), payload: self.payload(slot), vectors: self.vectors(slot) }
     }
 
+    /// Hidden points match nothing. Their rule comes first, so that the time a filter takes
+    /// does not tell what is in them.
     pub fn matches(&self, slot: u32, f: Option<&[&Filter]>) -> bool {
+        rights::shows(self, slot) && self.fits(slot, f.unwrap_or(&[]))
+    }
+
+    /// The same without the rule for the key.
+    pub fn fits(&self, slot: u32, all: &[&Filter]) -> bool {
         let Some(s) = &self.slots[slot as usize] else { return false };
-        let Some(f) = f else { return true };
-        if let Some(yes) = self.answered(slot, f) {
+        if let Some(yes) = self.answered(slot, all) {
             return yes;
         }
         match self.payloads.in_memory(s.payload) {
-            Some(v) => self.fits(slot, &Doc::Here(v), f),
-            None => self.fits(slot, &Doc::Later(&|| self.raw(slot), Default::default()), f),
+            Some(v) => self.holds(slot, &Doc::Here(v), all),
+            None => self.holds(slot, &Doc::Later(&|| self.raw(slot), Default::default()), all),
         }
     }
 
@@ -598,7 +617,7 @@ impl Inner {
         (!open).then_some(true)
     }
 
-    fn fits(&self, slot: u32, doc: &Doc, all: &[&Filter]) -> bool {
+    fn holds(&self, slot: u32, doc: &Doc, all: &[&Filter]) -> bool {
         self.about(slot, |c| all.iter().all(|f| f.matches(doc, c)))
     }
 
@@ -616,7 +635,9 @@ impl Inner {
 
     /// Lists that contain every slot that passes the filters, and maybe others.
     fn lists(&self, f: &[&Filter], limit: usize) -> Option<Vec<&[u32]>> {
-        match f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both) {
+        let find =
+            |f: &[&Filter]| f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
+        match rights::also(self, f, find) {
             Found::Lists(_, lists) => Some(lists),
             _ => None,
         }
@@ -628,11 +649,42 @@ impl Inner {
         slots.sort_unstable();
         slots.dedup();
         let (exact, test) = (self.exact(f).is_some(), self.test(f));
-        Some(self.passing(slots.into_iter(), &test, exact))
+        let shown = slots.into_iter().filter(|s| rights::shows(self, *s));
+        Some(self.passing(shown, &test, exact))
+    }
+
+    /// The slots of a rule by its index, unless that is not exact.
+    pub fn mask(&self, rule: &Filter) -> Option<Mask> {
+        rule.exact(&self.indexes)?;
+        match rule.find(&self.indexes, self.slots.len()) {
+            Found::Lists(_, lists) => Some(Mask::new(self.slots.len(), &lists)),
+            _ => None,
+        }
+    }
+
+    /// What such a mask says about a slot. None if its payload has to be read.
+    pub fn listed(&self, slot: u32, mask: &Mask) -> Option<bool> {
+        if self.slots[slot as usize].is_none() || !mask.has(slot) {
+            return Some(false);
+        }
+        (!self.replaced.has(slot)).then_some(true)
+    }
+
+    /// The points that a key with a rule may see, for statistics.
+    pub fn visible(&self) -> impl Iterator<Item = u32> + '_ {
+        let live = (0..self.slots.len() as u32).filter(|s| self.slots[*s as usize].is_some());
+        live.inspect(|_| tick(1)).filter(|s| rights::may_show(self, *s))
+    }
+
+    /// Candidates may come from the index, the answer may not.
+    fn shown(&self, mut hits: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+        hits.retain(|h| rights::shows(self, h.0));
+        hits
     }
 
     fn exact(&self, f: &[&Filter]) -> Option<usize> {
-        let [one] = f else { return None };
+        // The lists may come from the rule of the key instead.
+        let ([one], false) = (f, rights::active()) else { return None };
         one.exact(&self.indexes)
     }
 
@@ -653,13 +705,15 @@ impl Inner {
         Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && f.known.is_none()) }
     }
 
-    /// Those of the slots that pass, ascending. Payloads in files are read together.
+    /// Those of the slots that pass, ascending. Payloads in files are read together. As with
+    /// `check`, these are candidates: what is returned must pass `rights::shows`.
     fn passing(&self, slots: impl Iterator<Item = u32>, f: &Test, exact: bool) -> Vec<u32> {
         if !f.reads || !self.payloads.any_in_files() {
             return slots.filter(|s| self.passes(*s, f, exact)).collect();
         }
         let (mut out, mut read) = (Vec::new(), Vec::new());
-        let unknown = slots.filter(|s| {
+        // The rule for the key comes first. For hidden points, nothing is read for the filter.
+        let unknown = slots.filter(|s| rights::may_show(self, *s)).filter(|s| {
             let known = if exact && !self.replaced.has(*s) {
                 Some(self.slots[*s as usize].is_some())
             } else {
@@ -669,7 +723,7 @@ impl Inner {
             let more = known.is_none();
             more && !self.about(*s, |c| f.filters.iter().any(|f| f.rejects(c)))
         });
-        self.each_payload(unknown, |s, v| read.extend(self.fits(s, &Doc::Here(v), f.filters).then_some(s)));
+        self.each_payload(unknown, |s, v| read.extend(self.holds(s, &Doc::Here(v), f.filters).then_some(s)));
         out.extend(read);
         out.sort_unstable();
         out
@@ -677,10 +731,10 @@ impl Inner {
 
     /// The same as `matches`, but reads the payload only if it has to.
     fn check(&self, s: u32, f: &Test) -> bool {
-        self.known(s, f).unwrap_or_else(|| self.matches(s, Some(f.filters)))
+        rights::may_show(self, s) && self.known(s, f).unwrap_or_else(|| self.fits(s, f.filters))
     }
 
-    /// None if the payload has to be read.
+    /// None if the payload has to be read. Says nothing about the rule for the key.
     fn known(&self, s: u32, f: &Test) -> Option<bool> {
         let mut only = f.only;
         for n in &f.numbers {
@@ -722,7 +776,11 @@ impl Inner {
         from: Option<PointId>,
         f: Option<&'a [&'a Filter]>,
     ) -> Box<dyn Iterator<Item = u32> + 'a> {
-        if let Some(slots) = f.and_then(|f| self.narrow(f, self.slots.len() / 4)) {
+        let narrowed = match f {
+            None if !rights::active() => None,
+            f => self.narrow(f.unwrap_or(&[]), self.slots.len() / 4),
+        };
+        if let Some(slots) = narrowed {
             let mut ids: Vec<(PointId, u32)> = slots.into_iter().map(|s| (self.id(s), s)).collect();
             ids.retain(|(id, _)| from.is_none_or(|f| *id >= f));
             ids.sort_unstable();
@@ -730,7 +788,11 @@ impl Inner {
         }
         let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
         let all = self.ids.range((start, std::ops::Bound::Unbounded)).map(|(_, s)| *s);
-        let Some(filters) = f else { return Box::new(all) };
+        let filters = match f {
+            Some(f) => f,
+            None if rights::active() => &[],
+            None => return Box::new(all),
+        };
         if !self.payloads.any_in_files() {
             return Box::new(all.filter(move |s| self.matches(*s, f)));
         }
@@ -747,7 +809,8 @@ impl Inner {
                 return None;
             }
             size *= 8;
-            let found = Mask::new(total, &[&self.passing(next.iter().copied(), &test, false)]);
+            let shown = next.iter().copied().filter(|s| rights::shows(self, *s));
+            let found = Mask::new(total, &[&self.passing(shown, &test, false)]);
             ready = next.into_iter().filter(|s| found.has(*s)).collect::<Vec<_>>().into_iter();
         }))
     }
@@ -781,9 +844,10 @@ impl Inner {
         without: &'a HashSet<u32>,
         among: Option<&HashSet<u32>>,
     ) -> Allowed<'a> {
+        rights::prepare(self);
         let keep = |s: &u32| !without.contains(s);
         if let Some(set) = among {
-            let live = |s: &u32| keep(s) && self.slots[*s as usize].is_some();
+            let live = |s: &u32| keep(s) && self.slots[*s as usize].is_some() && rights::shows(self, *s);
             let mut slots: Vec<u32> = set.iter().copied().filter(live).collect();
             if let Some(f) = f {
                 slots = self.passing(slots.into_iter(), &self.test(f), false);
@@ -791,7 +855,11 @@ impl Inner {
             slots.sort_unstable();
             return Allowed::Few(slots);
         }
-        let Some(f) = f else { return Allowed::Check(None, without, None) };
+        let f = match f {
+            Some(f) => f,
+            None if rights::active() => &[],
+            None => return Allowed::Check(None, without, None),
+        };
         let test = self.test(f);
         if let Some(mut slots) = self.narrow(f, FEW) {
             slots.retain(keep);
@@ -877,11 +945,13 @@ impl Inner {
                 let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
                 let mut scores: HashMap<u32, f32> = HashMap::new();
                 let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
-                let documents = p.corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
+                let visible = if s.idf { rights::corpus(self) } else { None };
+                let corpus = p.corpus.or(visible.as_deref());
+                let documents = corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
                 for (t, w) in terms.iter().zip(weights) {
                     let Some(list) = s.lists.get(t) else { continue };
                     let w = if s.idf {
-                        let having = match p.corpus {
+                        let having = match corpus {
                             None => s.counts[t],
                             Some(c) => list.iter().filter(|x| c.contains(&x.0)).count(),
                         };
@@ -898,7 +968,7 @@ impl Inner {
                     }
                 }
                 scores.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
-                Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+                Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
             }
             Vector::Dense(q) => {
                 let mut q = q.clone();
@@ -906,7 +976,8 @@ impl Inner {
                 let d = &self.dense[name];
                 let metric = d.params.distance;
                 let quick = d.params.bits > 0 && !p.exact;
-                let rescore = quick && !p.raw_codes;
+                // The scale of the codes comes from all vectors, hidden ones too.
+                let rescore = quick && (!p.raw_codes || rights::active());
                 let pool = if rescore {
                     // The coarser the codes, the more candidates are compared again.
                     let (more, least) = match d.params.bits {
@@ -942,9 +1013,26 @@ impl Inner {
                     }
                     hits = best.finish();
                 }
-                Ok(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect())
+                Ok(self.shown(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect()))
             }
         }
+    }
+
+    /// Whether a search for `k` points compares all of them.
+    fn scans(&self, d: &Column, k: usize, p: SearchParams) -> bool {
+        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
+        p.exact || small || k >= d.indexed / 4
+    }
+
+    /// Whether searches compare short codes first.
+    pub fn compressed(&self, name: &str) -> bool {
+        self.dense.get(name).is_some_and(|d| d.params.bits > 0)
+    }
+
+    /// Whether a search in these vectors may miss some of the nearest points.
+    pub fn approximate(&self, name: &str, k: usize, p: SearchParams) -> bool {
+        let Some(d) = self.dense.get(name) else { return false };
+        !p.exact && (d.params.bits > 0 || !self.scans(d, k, p))
     }
 
     /// Collects the nearest points from the graph and from vectors outside it.
@@ -957,9 +1045,8 @@ impl Inner {
         near: &impl Fn(u32) -> f32,
         top: &mut Top,
     ) {
-        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
         let few = matches!(allowed, Allowed::Few(_));
-        let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
+        let start = if few || p.complete || self.scans(d, k, p) { 0 } else { d.indexed };
         if start > 0 {
             let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
             let mask = match allowed {
@@ -1001,7 +1088,7 @@ impl Inner {
                 }
                 top.add(Hit(score(&sims), s));
             });
-            return Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect());
+            return Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()));
         }
         let rows = examples.iter().map(Vector::rows).sum::<usize>();
         for s in self.candidates(allowed, 0) {
@@ -1017,7 +1104,7 @@ impl Inner {
             }
             top.add(Hit(score(&sims), s));
         }
-        Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
+        Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
     }
 
     fn vector_ref(&self, name: &str, slot: u32) -> ApiResult<Option<Raw<'_>>> {
@@ -1259,7 +1346,7 @@ pub fn prepare(lock: &RwLock<Inner>, body: &Value, complete: bool) -> ApiResult<
             let places: Vec<Place> = inner.sample().into_iter().map(|s| inner.place(s)).collect();
             (complete || inner.compares_all(), inner.payloads.clone(), places)
         };
-        if !complete && f.reads() {
+        if !complete && f.reads() && !rights::active() {
             // The system keeps what was read, so the next step takes no time.
             payloads.each(sample.into_iter().map(|p| (p, ())), &mut |_, _| {});
         }
@@ -1268,6 +1355,8 @@ pub fn prepare(lock: &RwLock<Inner>, body: &Value, complete: bool) -> ApiResult<
             known.extend(look_through(lock, &f).map(|k| (v.clone(), Arc::new(k))));
         }
     }
+    // Points may change before the request reads them.
+    rights::forget();
     Ok(Prepared::new(known))
 }
 
@@ -1276,6 +1365,7 @@ fn look_through(lock: &RwLock<Inner>, f: &Filter) -> Option<Known> {
     let one = [f];
     let (generation, moment, may, total) = {
         let inner = lock.read();
+        rights::prepare(&inner);
         let total = inner.slots.len();
         let may = inner.lists(&one, total / 2).map(|l| Mask::new(total, &l));
         (inner.generation, inner.payloads.moment(), may, total as u32)
@@ -1289,7 +1379,8 @@ fn look_through(lock: &RwLock<Inner>, f: &Filter) -> Option<Known> {
                 return None;
             }
             let test = inner.test(&one);
-            for s in (from..total.min(from + (1 << 16))).filter(|s| may.as_ref().is_none_or(|m| m.has(*s))) {
+            let part = (from..total.min(from + (1 << 16))).filter(|s| may.as_ref().is_none_or(|m| m.has(*s)));
+            for s in part.filter(|s| rights::may_show(&inner, *s)) {
                 match inner.known(s, &test) {
                     Some(true) => passed.add(s),
                     None if !inner.about(s, |c| f.rejects(c)) => {

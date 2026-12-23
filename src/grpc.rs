@@ -2,6 +2,7 @@
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
 use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT, WHO};
+use crate::answer::{self, MADE};
 use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
@@ -67,8 +68,10 @@ impl Service {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
             limits::run(only_reads(method, &path), || api::handle(&db, &who, method, &path, &args, body))
         };
-        let (result, _held) =
+        let (result, held) =
             tokio::task::spawn_blocking(work).await.map_err(|_| Status::internal("internal error"))?;
+        // Kept until the answer is sent.
+        let _ = MADE.try_with(|m| m.borrow_mut().push(held));
         match result {
             Ok(v) => Ok((v, start.elapsed().as_secs_f64())),
             Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
@@ -1631,7 +1634,15 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
                         let why = "the request has too many values; send it in parts";
                         return Status::resource_exhausted(why).into_http();
                     }
-                    WHO.scope(who, next.run(axum::extract::Request::from_parts(head, raw.into()))).await
+                    let run = next.run(axum::extract::Request::from_parts(head, raw.into()));
+                    let run = async {
+                        let answer = run.await;
+                        answer::message(answer, MADE.with(|m| m.take()))
+                    };
+                    match MADE.scope(Default::default(), WHO.scope(who, run)).await {
+                        Ok(answer) => answer,
+                        Err(why) => return Status::resource_exhausted(why).into_http(),
+                    }
                 }
             };
             // Errors come as a header; a stream that starts well has none.

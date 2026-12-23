@@ -6,16 +6,27 @@ use http_body_util::BodyExt;
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 const SECONDS: u64 = 30;
 /// Estimated memory of one answer and of what it needs on the way.
 const ONE: usize = 192 << 20;
-/// The same for all answers that are being made or sent. The text that is sent takes up to
-/// twice as much again.
-const ALL: usize = 320 << 20;
+/// The same for all answers that are being made or sent.
+const ALL: usize = 256 << 20;
+/// Without this, large requests at the same time could all refuse each other. One of them
+/// may always go on.
+static FIRST: AtomicBool = AtomicBool::new(false);
+
+fn is_full(more: usize, first: &mut bool) -> bool {
+    let full = USED.fetch_add(more, Ordering::Relaxed) + more > ALL;
+    if full && !*first {
+        *first = !FIRST.swap(true, Ordering::Relaxed);
+    }
+    full && !*first
+}
+const BUSY: &str = "too many large answers at the same time; try again in a moment";
 /// Small answers do not count together.
 const SMALL: usize = 4 << 20;
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -27,6 +38,7 @@ struct Work {
     bytes: usize,
     /// Part of `bytes` that is in `USED`.
     held: usize,
+    first: bool,
 }
 
 thread_local! {
@@ -37,23 +49,48 @@ thread_local! {
 struct Stop(String);
 
 /// Memory of an answer. To be dropped once the answer is written.
-pub struct Held(usize);
+pub struct Held {
+    counted: usize,
+    size: usize,
+    first: bool,
+}
+
+impl Held {
+    /// Estimated memory of the answer.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Counts all of it, because the client may take its time.
+    pub fn whole(&mut self) -> Result<(), String> {
+        let more = self.size.saturating_sub(self.counted);
+        self.counted += more;
+        if more > 0 && is_full(more, &mut self.first) {
+            return Err(BUSY.into());
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        USED.fetch_sub(self.0, Ordering::Relaxed);
+        USED.fetch_sub(self.counted, Ordering::Relaxed);
+        if self.first {
+            FIRST.store(false, Ordering::Relaxed);
+        }
     }
 }
 
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
 pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     if !reads {
-        return (f(), Held(0));
+        return (f(), Held { counted: 0, size: 0, first: false });
     }
     let until = Instant::now() + Duration::from_secs(SECONDS);
-    WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0 }));
+    WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
     let done = catch_unwind(AssertUnwindSafe(f));
-    let held = Held(WORK.take().map_or(0, |w| w.held));
+    let held = WORK.take().map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
+    let held = Held { counted: held.0, size: held.1, first: held.2 };
     match done {
         Ok(r) => (r, held),
         Err(e) => match e.downcast::<Stop>() {
@@ -96,8 +133,10 @@ pub fn spend(bytes: usize) {
             let more = w.bytes - w.held;
             w.held = w.bytes;
             cell.set(Some(w));
-            if USED.fetch_add(more, Ordering::Relaxed) + more > ALL {
-                stop("too many large answers at the same time; try again in a moment".into());
+            let full = is_full(more, &mut w.first);
+            cell.set(Some(w));
+            if full {
+                stop(BUSY.into());
             }
         }
         cell.set(Some(w));
@@ -108,13 +147,14 @@ pub fn spend(bytes: usize) {
 /// Large memory that a reader needs only for a moment. It counts with all answers until the
 /// value is dropped.
 pub fn borrow(bytes: usize) -> Option<Held> {
-    if bytes < 1 << 20 || WORK.get().is_none() {
-        return None;
-    }
-    let held = Held(bytes);
-    if USED.fetch_add(bytes, Ordering::Relaxed) + bytes > ALL {
+    let mut w = WORK.get().filter(|_| bytes >= 1 << 20)?;
+    let full = is_full(bytes, &mut w.first);
+    // The right to go on belongs to the whole answer.
+    WORK.set(Some(w));
+    let held = Held { counted: bytes, size: bytes, first: false };
+    if full {
         drop(held);
-        stop("too many large answers at the same time; try again in a moment".into());
+        stop(BUSY.into());
     }
     Some(held)
 }
@@ -261,17 +301,13 @@ mod tests {
             Ok(())
         });
         assert!(r.is_ok(), "changes have no limit");
-        let (r, _held) = run(true, || {
-            let _kept = borrow(200 << 20);
-            drop(borrow(2 << 20));
-            drop(borrow(200 << 20));
-            Ok(())
+        // One of two that need too much together may go on, the other one is refused.
+        let (r, held) = run(true, || {
+            let _kept = (borrow(200 << 20), borrow(100 << 20));
+            let other = || run(true, || Ok(drop(borrow(200 << 20)))).0;
+            Ok(std::thread::spawn(other).join().unwrap())
         });
-        assert!(matches!(r, Err(ApiError::BadRequest(m)) if m.contains("at the same time")));
-        let again = || {
-            drop(borrow(200 << 20));
-            Ok(())
-        };
-        assert!(run(true, again).0.is_ok(), "the share came back");
+        assert!(matches!(r.unwrap(), Err(ApiError::BadRequest(m)) if m == BUSY));
+        drop(held);
     }
 }

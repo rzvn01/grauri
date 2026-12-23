@@ -38,6 +38,7 @@ pub struct Collection {
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
     operations: AtomicU64,
+    pub recall: crate::recall::Counts,
 }
 
 /// A consistent state of all collections on disk.
@@ -265,6 +266,7 @@ impl Collection {
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
+            recall: Default::default(),
         })
     }
 
@@ -927,7 +929,15 @@ impl Db {
         self.aliases.read().clone()
     }
 
+    /// The collection for a request. Its rules for documents, if there are any, apply from now on.
     pub fn get(&self, name: &str) -> ApiResult<Arc<Collection>> {
+        let c = self.find(name)?;
+        crate::rights::note(self, name, &c)?;
+        Ok(c)
+    }
+
+    /// Only to compare collections: whoever reads points needs `get`.
+    pub fn find(&self, name: &str) -> ApiResult<Arc<Collection>> {
         let real = self.aliases.read().get(name).cloned().unwrap_or_else(|| name.to_string());
         let found = self.collections.read().get(&real).cloned();
         found.ok_or_else(|| ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")))

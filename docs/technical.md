@@ -52,7 +52,7 @@ All instances depend on the one volume. High availability does not replace backu
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points` and `grauri_indexed_vectors`.
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
 
 ## Memory
 
@@ -85,6 +85,66 @@ Loading took about two minutes. The index was complete after 7 to 11 minutes; un
 After a start, the first searches of a quantized collection are slower, because original vectors are read from the cache directory for the first time. A local disk for `GRAURI_CACHE` helps.
 
 Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. An index only suggests candidates; each is checked against the stored payload.
+
+## Why a point is missing
+
+`POST /collections/{name}/points/explain` takes the body of `/points/query` and the `id` of one point:
+
+```json
+{"id": 42, "query": [0.1, 0.9], "limit": 10, "filter": {"must": [{"key": "city", "match": {"value": "Paris"}}]}}
+```
+
+```json
+{"id": 42, "exists": true, "returned": false, "place": null, "score": 0.71, "rank": 14, "ties": 0, "compared": 5210,
+ "failed": [{"at": "filter.must[0]", "rule": "must", "condition": {"key": "city", "match": {"value": "Paris"}}, "values": ["Rome"]}],
+ "reason": "filter", "message": "it does not pass the filter, see `failed`"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `returned`, `place` | Whether the normal search returns the point, and at which place. `place` starts at 1 and counts the results that `offset` skips |
+| `score`, `rank` | The score with the original vectors, and the exact place among the points that pass the filter. A point that does not pass gets the place it would have |
+| `ties` | Other points with the same score. They share one `rank` |
+| `compared` | Number of points in this ranking. In sparse and `text` queries, only points with one of the terms are ranked |
+| `failed` | The conditions that the point fails, at most 100, with their position in the request and the values in the payload. For `should` and `min_should`: how many conditions `needs` to hold, how many `matched`, and in `conditions` those that failed. Conditions and values above 4 KB are left out. A `nested` condition is named as a whole |
+| `reason`, `message` | One reason, as a word and as a sentence. `null` if the point is returned |
+| `prefetch` | The same for every branch. `rank` and `score` above it are then the ones after combining the branches |
+
+| `reason` | Meaning |
+| --- | --- |
+| `missing` | There is no such point |
+| `filter` | It does not pass the filter |
+| `example` | The query names it as an example |
+| `no_vector`, `no_match` | It has no such vector, or no term, word or value in common with the query |
+| `prefetch` | No branch returned it |
+| `score_threshold` | Its score does not reach the limit |
+| `rank` | Others are closer |
+| `offset` | It is on an earlier page |
+| `ties` | Others with the same score took the last places |
+| `mmr` | It was a candidate, but others differ more from each other |
+| `index` | It is close enough, but the search in the index missed it: the same search without the index finds it |
+| `compression` | It is close enough, but not by its short code, so it was not compared with its original vector |
+| `unexplained` | The query returns random points (`sample`), or the cause is not known |
+
+The request only reads, needs the same rights as a query, and has the same limits of time and memory. It compares all points that pass the filter, so it takes about as long as a search with `exact`: with 200,000 points of 384 dimensions, 27 ms (21 ms for the exact search, 3 ms for a normal one), quantized 65 ms (64 and 2). Every branch of a prefetch takes that long again. Groups cannot be explained.
+
+## Accuracy
+
+The index and short codes are quick because they do not look at everything, so a search can miss a point. Every instance compares a few of its own searches with the exact answer and counts the result for each collection:
+
+| Metric | Meaning |
+| --- | --- |
+| `grauri_recall_checks_total` | Searches that were checked |
+| `grauri_recall_expected_total` | Points that they should have found |
+| `grauri_recall_found_total` | Points that they did find |
+
+The share that was found is `sum by (collection) (increase(grauri_recall_found_total[1d])) / sum by (collection) (increase(grauri_recall_expected_total[1d]))`. If it falls, raise `hnsw_ef` in searches or `m` and `ef_construct` of the collection, or use more bits.
+
+One search in 10 seconds is taken, at most (`GRAURI_RECALL_SECONDS`). Only searches among dense vectors count, also inside of a prefetch, with up to 1,000 results and without `mmr`. Searches that compare everything anyway are left out, so small collections have no checks. The comparison runs in the background after the answer was sent. It reads the vectors in parts of about 2 ms and rests four times as long after each. After a check that was busy for a second, the next one waits 100 seconds, so this takes about 1 % of one processor at most: with 100,000 points of 384 dimensions, a check took about 50 ms of it. It is on by default because it costs so little: a loss of accuracy gives no error, and nobody sees it otherwise.
+
+The originals of a quantized collection are read from the cache directory for a check, all of them if there is no filter. Turn the check off if that directory is slow and shared with others.
+
+Queries are kept in memory until they were compared. They are never written to disk or to the log, and the metrics contain only numbers and names of collections.
 
 ## Backups
 
@@ -130,9 +190,12 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/ha_load.py` | Load for a failover test on Kubernetes |
 | `tests/compat/compare.py` | Sends the same requests to Qdrant and Grauri and compares the answers. `GRPC=1` uses gRPC, `QUANTIZED=1` saves memory in Grauri |
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
+| `tests/compat/explain.py` | Explanations for missing points and the check of the accuracy, compared with a calculation of its own |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
+| `tests/compat/documents.py` | Keys, users and tokens that see only some points: every request must give the same as for a collection that has only these points, over REST and gRPC, on the leader and a standby |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
+| `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
@@ -151,7 +214,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.9.8 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.10.0 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
@@ -176,9 +239,24 @@ client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
 
 BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors; requests take turns after every 16 texts; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
 
+## Rules for documents
+
+[Rules](../SECURITY.md#only-some-documents-of-a-collection) are applied in one place, `src/rights.rs`, and not by each kind of query:
+
+- A list has every route of the REST interface with a decision: the answer has nothing from points, hidden points are left out, only for collections without a rule, or never. gRPC calls use the same routes. Requests that are not in the list are refused, and a unit test fails when `src/api.rs` has a route without a decision.
+- While a request of a limited key runs, its thread has a view. Whenever a collection is taken by its name, the view notes which rules apply, also for collections of `lookup_from` and `with_lookup` and behind an alias. A collection that the key does not name is refused there as well.
+- The functions that find points (by id, by a filter, for a search, for statistics) ask the view. A collection that reached them in another way shows nothing.
+- Searches choose their candidates with the payload index where it is exact, and every result is checked against its stored payload before it is returned.
+
+The rule is checked before the filter of the request, so the time that a filter takes does not depend on the contents of hidden points. Indexes and lists of words have entries for all points, and reading them takes longer if there are more.
+
+Limited collections of a user or key are stored apart from the open ones, so that a version that does not know rules gives no access to them.
+
+IDF and BM25 statistics are counted from the visible points for every request, which takes time in proportion to their number.
+
 ## Dashboard
 
-`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, and handles snapshots, backups, users and API keys. It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
+`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, tells why a point is missing from a result, and handles snapshots, backups, users and API keys. It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
 
 The first sign-in uses the API key of the server. Then add users: each gets a role and a temporary password. See [Security](../SECURITY.md#users-and-api-keys).
 
@@ -191,4 +269,5 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
 | A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
 | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
+| Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |
 | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |

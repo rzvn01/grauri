@@ -1,6 +1,7 @@
 //! Read requests: search, hybrid queries, scrolling, groups and facets.
 use crate::collection::{average, each_passing, prepare, Allowed, Inner, SearchParams};
 use crate::db::Db;
+use crate::explain::Mode;
 use crate::filter::{parse_date, Filter};
 use crate::formula::{Expr, Row};
 use crate::limits::{spend, weight};
@@ -12,13 +13,13 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-type Scored = Vec<(u32, f32)>;
+pub type Scored = Vec<(u32, f32)>;
 
 fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
 }
 
-fn count_of(v: &Value, key: &str, default: usize) -> ApiResult<usize> {
+pub fn count_of(v: &Value, key: &str, default: usize) -> ApiResult<usize> {
     match &v[key] {
         Value::Null => Ok(default),
         x => {
@@ -184,7 +185,7 @@ fn each_example(query: &mut Value, f: &mut dyn FnMut(&mut Value) -> ApiResult<()
 }
 
 /// Finds the points that serve as examples anywhere in a request.
-fn named(inner: &Inner, body: &Value, out: &mut HashSet<u32>) -> ApiResult<()> {
+pub fn named(inner: &Inner, body: &Value, out: &mut HashSet<u32>) -> ApiResult<()> {
     let q = &body["query"];
     // Plain vectors, the usual case, name no points.
     if !q.is_array() && !q["nearest"].is_array() {
@@ -202,7 +203,7 @@ fn named(inner: &Inner, body: &Value, out: &mut HashSet<u32>) -> ApiResult<()> {
 
 /// Replaces the ids of points in other collections by their vectors. This comes
 /// first, so that a request never holds two collections at once.
-fn look_up<'a>(db: &Db, own: &str, body: &'a Value) -> ApiResult<Cow<'a, Value>> {
+pub fn look_up<'a>(db: &Db, own: &str, body: &'a Value) -> ApiResult<Cow<'a, Value>> {
     fn wanted(body: &Value) -> bool {
         let parts = &body["prefetch"];
         !body["lookup_from"].is_null()
@@ -252,14 +253,23 @@ fn stored(inner: &Inner, id: PointId, name: &str) -> ApiResult<Vector> {
     v.ok_or_else(|| Fault::missing(format!("Vector with name \"{name}\" for point not found")))
 }
 
-struct Request<'a> {
-    inner: &'a Inner,
-    body: &'a Value,
-    using: String,
+pub struct Request<'a> {
+    pub inner: &'a Inner,
+    pub body: &'a Value,
+    pub using: String,
     /// Filters of this level and all levels above.
-    filters: Vec<&'a Filter>,
+    pub filters: Vec<&'a Filter>,
     /// Points named as examples at any level. No level returns them.
-    without: &'a HashSet<u32>,
+    pub without: &'a HashSet<u32>,
+    pub mode: Mode<'a>,
+}
+
+pub fn parts_of(body: &Value) -> Vec<&Value> {
+    match body.get("prefetch") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(one) => vec![one],
+    }
 }
 
 fn order_by(
@@ -324,11 +334,12 @@ fn fuse_dbsf(lists: &[Scored], weights: &[f32]) -> Scored {
     sum.into_iter().collect()
 }
 
-fn search_params<'a>(v: &Value, corpus: Option<&'a HashSet<u32>>) -> ApiResult<SearchParams<'a>> {
+pub fn search_params<'a>(v: &Value, corpus: Option<&'a HashSet<u32>>) -> ApiResult<SearchParams<'a>> {
     let p = &v["params"];
     Ok(SearchParams {
         idf: !p["idf"].is_null(),
         corpus,
+        complete: false,
         exact: p["exact"].as_bool().unwrap_or(false),
         ef: match count_of(p, "hnsw_ef", 0)? {
             0 => None,
@@ -337,6 +348,11 @@ fn search_params<'a>(v: &Value, corpus: Option<&'a HashSet<u32>>) -> ApiResult<S
         raw_codes: p["quantization"]["rescore"] == json!(false),
         oversampling: p["quantization"]["oversampling"].as_f64(),
     })
+}
+
+/// How many points `mmr` chooses from.
+pub fn pool_of(mmr: &Value, take: usize) -> ApiResult<usize> {
+    Ok(count_of(mmr, "candidates_limit", take)?.clamp(take, take.max(16_384)))
 }
 
 /// Maps any similarity into 0..1 without changing the order.
@@ -379,6 +395,9 @@ impl<'a> Request<'a> {
         score: impl Fn(&[f32]) -> f32,
     ) -> ApiResult<Scored> {
         let allowed = self.inner.allowed(filters, without, among);
+        if let Mode::Watch(w) = self.mode {
+            return w.rank(self.inner, &self.using, &examples, &allowed, score);
+        }
         let mut hits = self.inner.rank(&self.using, &examples, take, &allowed, score)?;
         if let Some(t) = self.body["score_threshold"].as_f64() {
             hits.retain(|h| h.1 >= t as f32);
@@ -409,22 +428,18 @@ impl<'a> Request<'a> {
     }
 
     /// `take` results starting from the best one.
-    fn run(&self, take: usize) -> ApiResult<Scored> {
+    pub fn run(&self, take: usize) -> ApiResult<Scored> {
         no(self.body, &["shard_key"])?;
         let (inner, without) = (self.inner, self.without);
         let own = Filter::parse(self.body.get("filter"))?;
         let mut filters = self.filters.clone();
         filters.extend(own.as_ref());
-        let parts: Vec<&Value> = match self.body.get("prefetch") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) => a.iter().collect(),
-            Some(one) => vec![one],
-        };
+        let parts = parts_of(self.body);
         let mut lists = Vec::new();
         for body in &parts {
             let using = body["using"].as_str().unwrap_or("").to_string();
             let limit = count_of(body, "limit", 10)?;
-            let part = Request { inner, body, using, filters: filters.clone(), without };
+            let part = Request { inner, body, using, filters: filters.clone(), without, mode: Mode::Normal };
             let found = part.run(limit)?;
             // Kept until all of them are done, here and in two tables.
             spend(300 + 60 * found.len());
@@ -443,9 +458,13 @@ impl<'a> Request<'a> {
         };
         let corpus = Filter::parse(self.body["params"]["idf"].get("corpus"))?;
         let corpus: Option<HashSet<u32>> = corpus.map(|f| inner.scan(None, Some(&[&f])).collect());
-        let params = search_params(self.body, corpus.as_ref())?;
+        let mut params = search_params(self.body, corpus.as_ref())?;
+        params.complete = matches!(self.mode, Mode::Complete);
         let nearest = |q: &Vector| {
             let allowed = inner.allowed(all, without, among.as_ref());
+            if let Mode::Watch(w) = self.mode {
+                return w.nearest(inner, &self.using, q, &allowed, params);
+            }
             inner.search(&self.using, q, take, &allowed, params)
         };
         let mut hits = match query {
@@ -519,7 +538,12 @@ impl<'a> Request<'a> {
                     return Err(bad("`k` must not be negative and `b` must be between 0 and 1"));
                 }
                 let allowed = inner.allowed(all, without, among.as_ref());
-                inner.text_scores(&self.using, words, (k, b), take, corpus.as_ref(), &allowed)?
+                let find =
+                    |a: &Allowed, n| inner.text_scores(&self.using, words, (k, b), n, corpus.as_ref(), a);
+                match self.mode {
+                    Mode::Watch(w) => w.list(inner, &allowed, find)?,
+                    _ => find(&allowed, take)?,
+                }
             }
             Value::Object(o) if o.contains_key("sample") => {
                 let slots = pick(inner.scan(None, all).collect(), take);
@@ -646,7 +670,7 @@ impl<'a> Request<'a> {
                 match mmr {
                     None => nearest(&q)?,
                     Some(m) => {
-                        let pool = count_of(m, "candidates_limit", take)?.clamp(take, take.max(16_384));
+                        let pool = pool_of(m, take)?;
                         let allowed = inner.allowed(all, without, among.as_ref());
                         let found = inner.search(&self.using, &q, pool, &allowed, params)?;
                         let diversity = m["diversity"].as_f64().unwrap_or(0.5) as f32;
@@ -663,7 +687,9 @@ impl<'a> Request<'a> {
         if fused {
             hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| inner.id(a.0).cmp(&inner.id(b.0))));
         }
-        if let Some(t) = self.body["score_threshold"].as_f64() {
+        // An explanation compares with it later.
+        let threshold = self.body["score_threshold"].as_f64();
+        if let Some(t) = threshold.filter(|_| !matches!(self.mode, Mode::Watch(_))) {
             let t = t as f32;
             let small = !fused && inner.distance(&self.using).is_some_and(|d| d.smaller_is_better());
             hits.retain(|h| if small { h.1 <= t } else { h.1 >= t });
@@ -677,7 +703,7 @@ fn hits(inner: &Inner, body: &Value, using: &str, take: usize) -> ApiResult<Scor
     let mut without = HashSet::new();
     named(inner, body, &mut without)?;
     let using = using.to_string();
-    Request { inner, body, using, filters: Vec::new(), without: &without }.run(take)
+    Request { inner, body, using, filters: Vec::new(), without: &without, mode: Mode::Normal }.run(take)
 }
 
 pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
@@ -688,6 +714,7 @@ pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let (limit, offset) = (count_of(body, "limit", 10)?, count_of(body, "offset", 0)?);
     let using = body["using"].as_str().unwrap_or("");
     let found = hits(inner, body, using, limit.saturating_add(offset))?;
+    crate::recall::offer(&c, inner, body, limit.saturating_add(offset));
     Ok(Shape::new(body, false).scored(inner, found.get(offset..).unwrap_or(&[])))
 }
 
