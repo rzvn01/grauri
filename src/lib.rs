@@ -22,6 +22,7 @@ pub mod limits;
 pub mod models;
 mod query;
 pub mod relay;
+pub mod rights;
 pub mod s3;
 pub mod server;
 pub mod snapshot;

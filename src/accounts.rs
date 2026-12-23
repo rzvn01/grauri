@@ -1,5 +1,6 @@
 //! People who sign in to the dashboard, and API keys for single applications.
 //! Both are stored with the data, so every instance knows them.
+use crate::rights::{self, Documents};
 use crate::token::Token;
 use crate::types::{ApiError, ApiResult};
 use parking_lot::Mutex;
@@ -41,6 +42,9 @@ pub struct User {
     /// None: all collections.
     #[serde(default)]
     pub collections: Option<Vec<String>>,
+    /// Further collections of which only some points are shown.
+    #[serde(default, skip_serializing_if = "Documents::is_empty")]
+    pub documents: Documents,
     password: String,
     #[serde(default)]
     pub disabled: bool,
@@ -61,6 +65,8 @@ pub struct ApiKey {
     pub role: Role,
     #[serde(default)]
     pub collections: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Documents::is_empty")]
+    pub documents: Documents,
     /// SHA-256 of the key. The key itself is long and random, so this is enough.
     hash: String,
     pub by: String,
@@ -278,9 +284,9 @@ impl Accounts {
             username: username.into(),
             name: if u.name.is_empty() { username.into() } else { u.name.clone() },
             role: u.role,
-            collections: u.collections.clone(),
+            collections: rights::all(&u.collections, &u.documents),
             must_change: u.must_change,
-            rights: Arc::new(Token::of(u.role, u.collections.as_deref())),
+            rights: Arc::new(Token::of(u.role, u.collections.as_deref()).with(&u.documents)),
         })
     }
 
@@ -356,13 +362,14 @@ impl Accounts {
         let id = given.strip_prefix("grk_")?.split('_').next()?;
         let k = self.keys.get(id)?;
         let valid = k.expires.is_none_or(|e| e > now()) && same(&k.hash, &digest_of(given));
-        valid.then(|| Arc::new(Token::of(k.role, k.collections.as_deref())))
+        valid.then(|| Arc::new(Token::of(k.role, k.collections.as_deref()).with(&k.documents)))
     }
 
     /// Everything except secrets.
     pub fn list_users(&self) -> Value {
         let one = |(username, u): (&String, &User)| {
-            json!({"username": username, "name": u.name, "role": u.role, "collections": u.collections,
+            json!({"username": username, "name": u.name, "role": u.role,
+                "collections": rights::all(&u.collections, &u.documents), "documents": u.documents,
                 "disabled": u.disabled, "mustChange": u.must_change, "locked": locked_anywhere(username),
                 "created": u.created, "lastLogin": u.last_login})
         };
@@ -371,7 +378,8 @@ impl Accounts {
 
     pub fn list_keys(&self) -> Value {
         let one = |(id, k): (&String, &ApiKey)| {
-            json!({"id": id, "name": k.name, "role": k.role, "collections": k.collections, "by": k.by,
+            json!({"id": id, "name": k.name, "role": k.role,
+                "collections": rights::all(&k.collections, &k.documents), "documents": k.documents, "by": k.by,
                 "created": k.created, "expires": k.expires})
         };
         json!({"keys": self.keys.iter().map(one).collect::<Vec<_>>()})
@@ -400,6 +408,7 @@ impl Accounts {
                     name: String::new(),
                     role: role_of(&ask["role"])?,
                     collections: None,
+                    documents: Documents::new(),
                     password: hash(&password),
                     disabled: false,
                     must_change: true,
@@ -432,8 +441,11 @@ impl Accounts {
         if !ask["role"].is_null() {
             user.role = role_of(&ask["role"])?;
         }
-        if ask.get("collections").is_some() {
-            user.collections = collections_of(&ask["collections"])?;
+        let listed = ask.get("collections").map(collections_of).transpose()?;
+        (user.collections, user.documents) =
+            rights::change(ask, listed, (&user.collections, &user.documents))?;
+        if user.role != Role::Reader && !user.documents.is_empty() {
+            return Err(bad("only a reader can be limited to some documents"));
         }
         if user.role == Role::Admin && user.collections.is_some() {
             return Err(bad("an administrator always has access to all collections"));
@@ -473,8 +485,13 @@ impl Accounts {
         };
         let id = hex(&random(6));
         let key = format!("grk_{id}_{}", hex(&random(24)));
-        let (collections, hash) = (collections_of(&ask["collections"])?, digest_of(&key));
-        let new = ApiKey { name, role, collections, hash, by: by.into(), created: now(), expires };
+        let listed = collections_of(&ask["collections"])?;
+        let (collections, documents) = rights::change(ask, Some(listed), (&None, &Documents::new()))?;
+        if role != Role::Reader && !documents.is_empty() {
+            return Err(bad("only a reader can be limited to some documents"));
+        }
+        let hash = digest_of(&key);
+        let new = ApiKey { name, role, collections, documents, hash, by: by.into(), created: now(), expires };
         Ok((json!({"id": id, "key": key}), vec![stored("key", &id, &new)]))
     }
 

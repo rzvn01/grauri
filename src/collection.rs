@@ -5,6 +5,7 @@ use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
 use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
+use crate::rights;
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
@@ -193,14 +194,21 @@ impl Inner {
     }
 
     pub fn len(&self) -> usize {
+        if rights::active() {
+            return self.scan(None, None).count();
+        }
         self.ids.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.len() == 0
     }
 
     pub fn indexed(&self) -> usize {
+        if rights::active() {
+            // It would tell about the number of all points.
+            return 0;
+        }
         self.dense.values().map(|d| d.indexed).sum()
     }
 
@@ -348,6 +356,8 @@ impl Inner {
             return Err(Fault::unfit(msg));
         };
         let mut top = Top::new(take);
+        let visible = rights::corpus(self);
+        let corpus = corpus.or(visible.as_deref());
         let found = scores.search(&a.terms(q, Use::Ranking), k, b, corpus, &|s| self.is_allowed(s, allowed));
         found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
         Ok(top.finish().into_iter().map(|h| (h.1, h.0)).collect())
@@ -422,8 +432,9 @@ impl Inner {
         FREED.store(true, Ordering::Relaxed);
     }
 
+    /// None for a hidden point, as for one that does not exist.
     pub fn slot(&self, id: PointId) -> Option<u32> {
-        self.ids.get(&id).copied()
+        self.ids.get(&id).copied().filter(|s| rights::shows(self, *s))
     }
 
     pub fn id(&self, slot: u32) -> PointId {
@@ -454,7 +465,14 @@ impl Inner {
         Point { id: self.id(slot), payload: self.payload(slot).clone(), vectors: self.vectors(slot) }
     }
 
+    /// Hidden points match nothing. Their rule comes first, so that the time a filter takes
+    /// does not tell what is in them.
     pub fn matches(&self, slot: u32, f: Option<&[&Filter]>) -> bool {
+        rights::shows(self, slot) && self.fits(slot, f.unwrap_or(&[]))
+    }
+
+    /// The same without the rule for the key.
+    pub fn fits(&self, slot: u32, all: &[&Filter]) -> bool {
         let Some(s) = &self.slots[slot as usize] else { return false };
         let has = |name: &str| match self.dense.get(name) {
             Some(d) => d.present[slot as usize],
@@ -464,12 +482,14 @@ impl Inner {
             }
         };
         let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.indexes.1 };
-        f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
+        all.iter().all(|f| f.matches(&s.payload, &ctx))
     }
 
     /// Lists that contain every slot that passes the filters, and maybe others.
     fn lists(&self, f: &[&Filter], limit: usize) -> Option<Vec<&[u32]>> {
-        match f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both) {
+        let find =
+            |f: &[&Filter]| f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
+        match rights::also(self, f, find) {
             Found::Lists(_, lists) => Some(lists),
             _ => None,
         }
@@ -486,7 +506,8 @@ impl Inner {
     }
 
     fn exact(&self, f: &[&Filter]) -> Option<usize> {
-        let [one] = f else { return None };
+        // The lists may come from the rule of the key instead.
+        let ([one], false) = (f, rights::active()) else { return None };
         one.exact(&self.indexes)
     }
 
@@ -494,7 +515,7 @@ impl Inner {
     /// exact.
     fn passes(&self, s: u32, f: &Test, exact: bool) -> bool {
         if exact && !self.replaced.has(s) {
-            return self.slots[s as usize].is_some();
+            return self.slots[s as usize].is_some() && rights::shows(self, s);
         }
         self.check(s, f)
     }
@@ -509,6 +530,9 @@ impl Inner {
 
     /// The same as `matches`, but reads the payload only if it has to.
     fn check(&self, s: u32, f: &Test) -> bool {
+        if !rights::shows(self, s) {
+            return false;
+        }
         let mut only = f.only;
         for n in &f.numbers {
             match n.check(s) {
@@ -520,7 +544,7 @@ impl Inner {
         if only {
             return self.slots[s as usize].is_some();
         }
-        self.matches(s, Some(f.filters))
+        self.fits(s, f.filters)
     }
 
     /// Share of points that pass, estimated from an even sample.
@@ -551,7 +575,11 @@ impl Inner {
         from: Option<PointId>,
         f: Option<&'a [&'a Filter]>,
     ) -> Box<dyn Iterator<Item = u32> + 'a> {
-        if let Some(slots) = f.and_then(|f| self.narrow(f, self.slots.len() / 4)) {
+        let narrowed = match f {
+            None if !rights::active() => None,
+            f => self.narrow(f.unwrap_or(&[]), self.slots.len() / 4),
+        };
+        if let Some(slots) = narrowed {
             let mut ids: Vec<(PointId, u32)> = slots.into_iter().map(|s| (self.id(s), s)).collect();
             ids.retain(|(id, _)| from.is_none_or(|f| *id >= f));
             ids.sort_unstable();
@@ -575,7 +603,11 @@ impl Inner {
             slots.sort_unstable();
             return Allowed::Few(slots);
         }
-        let Some(f) = f else { return Allowed::Check(None, without, None) };
+        let f = match f {
+            Some(f) => f,
+            None if rights::active() => &[],
+            None => return Allowed::Check(None, without, None),
+        };
         let test = self.test(f);
         if let Some(mut slots) = self.narrow(f, FEW) {
             slots.retain(keep);
@@ -649,11 +681,13 @@ impl Inner {
                 let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
                 let mut scores: HashMap<u32, f32> = HashMap::new();
                 let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
-                let documents = p.corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
+                let visible = if s.idf { rights::corpus(self) } else { None };
+                let corpus = p.corpus.or(visible.as_deref());
+                let documents = corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
                 for (t, w) in terms.iter().zip(weights) {
                     let Some(list) = s.lists.get(t) else { continue };
                     let w = if s.idf {
-                        let having = match p.corpus {
+                        let having = match corpus {
                             None => s.counts[t],
                             Some(c) => list.iter().filter(|x| c.contains(&x.0)).count(),
                         };
@@ -678,7 +712,8 @@ impl Inner {
                 let d = &self.dense[name];
                 let metric = d.params.distance;
                 let quick = d.params.bits > 0 && !p.exact;
-                let rescore = quick && !p.raw_codes;
+                // The scale of the codes comes from all vectors, hidden ones too.
+                let rescore = quick && (!p.raw_codes || rights::active());
                 let pool = if rescore {
                     // The coarser the codes, the more candidates are compared again.
                     let (more, least) = match d.params.bits {
