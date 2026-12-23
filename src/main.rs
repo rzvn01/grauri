@@ -5,7 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
 use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
 use grauri::accounts;
-use grauri::backup::Backup;
+use grauri::backup::{Backup, Plan};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
@@ -594,7 +594,14 @@ fn metrics(app: &App) -> String {
             ("backup_failures_total", "counter", b.failures.load(Ordering::Relaxed)),
             ("backup_size_bytes", "gauge", b.size.load(Ordering::Relaxed)),
             ("backup_uploaded_bytes", "gauge", b.uploaded.load(Ordering::Relaxed)),
+            ("backup_check_last_success_timestamp_seconds", "gauge", b.proven.load(Ordering::Relaxed) as u64),
+            ("backup_check_failures_total", "counter", b.check_failures.load(Ordering::Relaxed)),
+            ("backup_log_last_success_timestamp_seconds", "gauge", b.log_last.load(Ordering::Relaxed) as u64),
+            ("backup_log_failures_total", "counter", b.log_failures.load(Ordering::Relaxed)),
         ] {
+            if name.starts_with("backup_log") && !b.copies_logs() {
+                continue;
+            }
             out += &format!("# TYPE grauri_{name} {kind}\ngrauri_{name} {v}\n");
         }
     }
@@ -699,10 +706,21 @@ async fn main() {
             secret_key: need("GRAURI_BACKUP_SECRET_KEY"),
             ca: env("GRAURI_BACKUP_CA"),
         };
-        let every = std::time::Duration::from_secs(3600 * number("GRAURI_BACKUP_HOURS", 24, 744));
-        let keep = number("GRAURI_BACKUP_KEEP_DAYS", 14, 3650) as i64;
+        // 0 turns these off.
+        let optional = |n: &str, default: u64, least: u64, max: u64| match env(n).map(|v| v.parse::<u64>()) {
+            None => default,
+            Some(Ok(v)) if v == 0 || (least..=max).contains(&v) => v,
+            Some(_) => fail(format!("{n} must be 0 or a number from {least} to {max}"), 2),
+        };
+        let seconds = std::time::Duration::from_secs;
+        let plan = Plan {
+            every: seconds(3600 * number("GRAURI_BACKUP_HOURS", 24, 744)),
+            keep_days: number("GRAURI_BACKUP_KEEP_DAYS", 14, 3650) as i64,
+            check: seconds(3600 * optional("GRAURI_BACKUP_CHECK_HOURS", 168, 1, 744)),
+            logs: seconds(optional("GRAURI_BACKUP_LOG_SECONDS", 0, 5, 3600)),
+        };
         let s3 = s3::S3::new(settings).unwrap_or_else(|e| fail(format!("GRAURI_BACKUP_URL: {e}"), 2));
-        Backup::new(s3, every, keep, tokio::runtime::Handle::current())
+        Backup::new(s3, plan, tokio::runtime::Handle::current())
     });
     if let Some(models) = env("GRAURI_MODELS") {
         match models::set_directory(models.clone().into()) {
@@ -751,6 +769,9 @@ async fn main() {
     if let Some(b) = backup {
         let b = Arc::new(b);
         let _ = db.backup.set(b.clone());
+        if let Err(e) = db.record() {
+            eprintln!("backup: {e}");
+        }
         b.schedule(Arc::downgrade(&db));
     }
     let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit });

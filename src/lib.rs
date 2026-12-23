@@ -28,6 +28,7 @@ pub mod snapshot;
 pub mod stored;
 mod text;
 pub mod token;
+mod trail;
 pub mod types;
 
 pub use engine::{Engine, Error, Op, Options, Result};

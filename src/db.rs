@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-const ALIASES: &[u8] = b"m/aliases";
-const META: &str = "m/collection/";
+pub(crate) const ALIASES: &[u8] = b"m/aliases";
+pub(crate) const META: &str = "m/collection/";
 /// Marks frames of a snapshot, version 1.
 const SNAPSHOT: u64 = 0x5653_4e41_5001;
 /// Starts a collection in a snapshot of several.
@@ -44,11 +44,16 @@ pub struct Collection {
 pub struct Moment {
     /// Oldest first.
     pub segments: Vec<String>,
-    pub collections: BTreeMap<String, u64>,
+    /// Where the log goes on after that; see `Frozen`.
+    pub log: (String, u64),
+    pub time: u64,
     _frozen: Frozen,
 }
 
 pub struct Scratch(PathBuf);
+
+/// What such directories are made for.
+const SCRATCH: [&str; 3] = ["restore", "check", "upload"];
 
 impl Scratch {
     pub fn path(&self) -> &Path {
@@ -167,11 +172,11 @@ fn check_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn damaged(k: &[u8]) -> Error {
+pub(crate) fn damaged(k: &[u8]) -> Error {
     Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)))
 }
 
-fn number_of(k: &[u8]) -> Result<u64, Error> {
+pub(crate) fn number_of(k: &[u8]) -> Result<u64, Error> {
     let raw = k.get(2..10).ok_or_else(|| damaged(k))?;
     Ok(u64::from_be_bytes(raw.try_into().unwrap()))
 }
@@ -497,9 +502,10 @@ impl Db {
         let cache = if own.is_empty() { cache } else { cache.join(own.replace(['/', ':', '.'], "-")) };
         // Left behind by the last run.
         for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            let restore = old.file_name().to_string_lossy().starts_with("restore-");
+            let name = old.file_name().to_string_lossy().into_owned();
+            let scratch = SCRATCH.iter().any(|s| name.strip_prefix(s).is_some_and(|n| n.starts_with('-')));
             let _ =
-                if restore { std::fs::remove_dir_all(old.path()) } else { std::fs::remove_file(old.path()) };
+                if scratch { std::fs::remove_dir_all(old.path()) } else { std::fs::remove_file(old.path()) };
         }
         Arc::new(Db {
             engine: RwLock::new(None),
@@ -561,18 +567,30 @@ impl Db {
         self.engine.read().clone().is_some_and(|e| !e.status().failed() && e.is_owner())
     }
 
+    pub(crate) fn status(&self) -> Option<Arc<crate::engine::Status>> {
+        self.engine.read().as_ref().map(|e| e.status())
+    }
+
+    /// Holds the logs back from now on if they go to the backup storage.
+    pub fn record(&self) -> Result<(), Error> {
+        let engine = self.engine.read().clone();
+        match (engine, self.backup.get()) {
+            (Some(e), Some(b)) if b.copies_logs() => e.record(),
+            _ => Ok(()),
+        }
+    }
+
     /// Everything up to this moment, for a backup.
     pub fn freeze(&self) -> ApiResult<Moment> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         let frozen = engine.freeze()?;
-        // A long search in one collection must not hold up the others here.
-        let all: Vec<_> = self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect();
-        let collections = all.into_iter().map(|(n, c)| (n, c.inner.read().len() as u64)).collect();
-        Ok(Moment { segments: frozen.segments.clone(), collections, _frozen: frozen })
+        let (segments, log, time) = (frozen.segments.clone(), frozen.log.clone(), frozen.time);
+        Ok(Moment { segments, log, time, _frozen: frozen })
     }
 
     /// An empty directory that is removed after use.
     pub fn scratch(&self, what: &str) -> ApiResult<Scratch> {
+        debug_assert!(SCRATCH.contains(&what), "it would stay after a crash");
         let dir = self.cache.join(format!("{what}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).map_err(Error::from)?;
         Ok(Scratch(dir))
@@ -704,6 +722,9 @@ impl Db {
     }
 
     pub(crate) fn start_leading(&self, engine: Arc<Engine>) -> Result<(), Error> {
+        if self.backup.get().is_some_and(|b| b.copies_logs()) {
+            engine.record()?;
+        }
         // Nobody continues the restores of an earlier leader.
         let orphans: Vec<Op> = std::mem::take(&mut *self.early.lock())
             .into_values()

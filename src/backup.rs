@@ -5,8 +5,12 @@
 //!
 //! * `files/<sha256>` segments, shared by all backups
 //! * `backups/<time>.json` what one backup consists of, written last
-use crate::db::Db;
+//! * `checks/<time>.json` what the last check of that backup found
+//! * `logs/` see `trail.rs`
+use crate::db::{damaged, number_of, Db, Scratch, ALIASES, META};
+use crate::engine::{self, merged, remember, write_segment, Delta, Op};
 use crate::s3::{hex, S3};
+use crate::trail::{self, time_text, Place};
 use crate::types::{ApiError, ApiResult};
 use parking_lot::Mutex;
 use ring::digest::{Context, SHA256};
@@ -15,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -31,7 +35,7 @@ struct File {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Index {
+pub(crate) struct Index {
     format: u32,
     created: String,
     grauri: String,
@@ -39,20 +43,272 @@ struct Index {
     files: Vec<File>,
     /// Points per collection.
     collections: BTreeMap<String, u64>,
+    // Backups of older versions do not have the following.
+    /// Unix time in ms of the contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<u64>,
+    /// Number of the log that continues from here, and how long it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contents: Option<Contents>,
+}
+
+impl Index {
+    pub fn place(&self) -> Option<Place> {
+        let (log, at) = self.log.as_ref()?;
+        Some((u64::from_str_radix(log, 16).ok()?, *at))
+    }
+}
+
+/// What a restore has to give, computed from the segments.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+struct Contents {
+    collections: BTreeMap<String, Sum>,
+    /// Aliases, accounts and everything else.
+    other: Sum,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+struct Sum {
+    points: u64,
+    sha256: String,
+}
+
+/// The last check of a backup.
+#[derive(Serialize, Deserialize, Clone)]
+struct Outcome {
+    time: i64,
+    /// `proven`, `not comparable` or `damaged`
+    result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
+}
+
+/// Why something from the backup storage cannot be used.
+#[derive(Debug)]
+pub(crate) enum Bad {
+    Damaged(String),
+    Refused(String),
+    /// This says nothing about the backup.
+    Other(String),
+}
+
+impl From<String> for Bad {
+    fn from(e: String) -> Bad {
+        Bad::Other(e)
+    }
+}
+
+impl From<engine::Error> for Bad {
+    fn from(e: engine::Error) -> Bad {
+        match e {
+            engine::Error::Corrupt(_) => Bad::Damaged(e.to_string()),
+            e => Bad::Other(e.to_string()),
+        }
+    }
+}
+
+impl From<Bad> for ApiError {
+    fn from(b: Bad) -> ApiError {
+        match b {
+            Bad::Refused(e) => ApiError::BadRequest(e),
+            Bad::Damaged(e) | Bad::Other(e) => ApiError::Outside(e),
+        }
+    }
+}
+
+impl Bad {
+    pub fn reading(key: &str, e: String) -> Bad {
+        if gone(&e) {
+            Bad::Damaged(format!("{key} is missing in the backup storage"))
+        } else {
+            Bad::Other(e)
+        }
+    }
+}
+
+/// Whether the backup storage said that an object does not exist.
+pub(crate) fn gone(e: &str) -> bool {
+    e.contains(": 404 ")
+}
+
+pub struct Plan {
+    pub every: Duration,
+    pub keep_days: i64,
+    /// Longest time between two checks. Zero turns them off.
+    pub check: Duration,
+    /// How often the logs are copied. Zero turns it off.
+    pub logs: Duration,
 }
 
 pub struct Backup {
-    s3: S3,
-    pub every: Duration,
-    keep_days: i64,
+    pub(crate) s3: S3,
+    pub plan: Plan,
     running: Mutex<HashMap<String, File>>,
-    runtime: tokio::runtime::Handle,
+    /// The segments that were looked at last, and what they hold.
+    known: Mutex<(Vec<String>, Contents)>,
+    /// Stored files that a check found damaged. The next backup stores them again.
+    doubt: Mutex<HashSet<String>>,
+    checking: Mutex<()>,
+    /// Backups that are being read.
+    in_use: Mutex<Vec<String>>,
+    /// A backup is needed before its time.
+    pub(crate) wanted: AtomicBool,
+    pub(crate) runtime: tokio::runtime::Handle,
     /// Unix time of the newest good backup, 0 if unknown.
     pub last: AtomicI64,
     pub failures: AtomicU64,
     /// Bytes of the newest backup, and what it had to upload.
     pub size: AtomicU64,
     pub uploaded: AtomicU64,
+    /// Unix time of the last check, and of the last one that proved a backup.
+    checked: AtomicI64,
+    pub proven: AtomicI64,
+    pub check_failures: AtomicU64,
+    /// Unix time up to which the logs are copied.
+    pub log_last: AtomicI64,
+    pub log_failures: AtomicU64,
+}
+
+/// Keeps a backup from being removed.
+struct InUse<'a>(&'a Backup, String);
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.in_use.lock();
+        if let Some(at) = all.iter().position(|n| *n == self.1) {
+            all.swap_remove(at);
+        }
+    }
+}
+
+/// Called with the number of bytes that were read or written.
+type Step<'a> = &'a mut dyn FnMut(usize) -> std::result::Result<(), Bad>;
+
+/// Goes through all entries, one at a time. The memory does not depend on their number.
+fn contents_of(dir: &Path, files: &[String], step: Step) -> std::result::Result<Contents, Bad> {
+    struct Open(Context, u64);
+    impl Open {
+        fn add(&mut self, k: &[u8], v: &[u8]) {
+            for part in [k, v] {
+                self.0.update(&(part.len() as u64).to_le_bytes());
+                self.0.update(part);
+            }
+        }
+        fn sum(self) -> Sum {
+            Sum { points: self.1, sha256: hex(self.0.finish().as_ref()) }
+        }
+    }
+    let new = || Open(Context::new(&SHA256), 0);
+    let (mut found, mut other) = (BTreeMap::new(), new());
+    let mut stopped = None;
+    let read = merged(dir, files, &Delta::new(), &mut |k, v| {
+        let Some(v) = v else { return Ok(()) };
+        if let Err(e) = step(k.len() + v.len()) {
+            stopped = Some(e);
+            return Err(engine::Error::Stopped(String::new()));
+        }
+        let name = k.strip_prefix(META.as_bytes()).filter(|_| k != ALIASES);
+        if let Some(name) = name {
+            let meta: Value = serde_json::from_slice(&v).map_err(|_| damaged(&k))?;
+            let number = meta["number"].as_u64().ok_or_else(|| damaged(&k))?;
+            let mut open = new();
+            open.add(&k, &v);
+            found.insert(number, (String::from_utf8_lossy(name).into_owned(), open));
+        } else if k.starts_with(b"p/") {
+            // Points without a collection belong to a restore that was going on.
+            let open = found.get_mut(&number_of(&k)?).map_or(&mut other, |f| &mut f.1);
+            open.add(&k, &v);
+            open.1 += 1;
+        } else {
+            other.add(&k, &v);
+        }
+        Ok(())
+    });
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    read?;
+    let collections = found.into_values().map(|(name, open)| (name, open.sum())).collect();
+    Ok(Contents { collections, other: other.sum() })
+}
+
+/// Lets a check stop before it takes the room or the time that the running data needs.
+struct Care<'a> {
+    db: &'a Db,
+    dir: &'a Path,
+    bytes: usize,
+    asked: Instant,
+}
+
+impl Care<'_> {
+    fn room(&self, need: u64) -> std::result::Result<(), Bad> {
+        let (free, total) = crate::fsio::room(self.dir).map_err(|e| e.to_string())?;
+        if free < need.saturating_add(crate::fsio::reserve(total)) {
+            let (need, reserve) = (need >> 20, crate::fsio::reserve(total) >> 20);
+            return Err(Bad::Other(format!(
+                "not enough free space for the check: it needs {need} MB, {reserve} MB are the reserve, and {} MB are free",
+                free >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, bytes: usize) -> std::result::Result<(), Bad> {
+        self.bytes += bytes;
+        if self.bytes > 8 << 20 {
+            self.bytes = 0;
+            self.room(0)?;
+            if self.asked.elapsed() > Duration::from_secs(5) {
+                self.asked = Instant::now();
+                if !self.db.still_leads() {
+                    return Err(Bad::Other("another instance leads now".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Changes after a backup, collected into segments that follow those of the backup.
+struct Later<'a> {
+    dir: &'a Path,
+    files: Vec<String>,
+    delta: Delta,
+    size: usize,
+    count: usize,
+}
+
+impl Later<'_> {
+    fn add(&mut self, ops: Vec<Op>) -> std::result::Result<(), Bad> {
+        for op in &ops {
+            self.size += match op {
+                Op::Put(k, v) => k.len() + v.len() + 64,
+                Op::Delete(k) => k.len() + 64,
+            };
+            remember(&mut self.delta, op);
+        }
+        if self.size > 64 << 20 {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> std::result::Result<(), Bad> {
+        // Each file that is read later needs memory of its own.
+        let older = if self.files.len() < 16 { Vec::new() } else { std::mem::take(&mut self.files) };
+        let name = format!("later-{:010}", self.count);
+        self.count += 1;
+        write_segment(self.dir, &name, &older, &self.delta)?;
+        self.files.push(name);
+        for f in older {
+            let _ = std::fs::remove_file(self.dir.join(f));
+        }
+        self.delta.clear();
+        self.size = 0;
+        Ok(())
+    }
 }
 
 fn key(f: &File) -> String {
@@ -80,38 +336,55 @@ fn time_of(name: &str) -> Option<i64> {
 }
 
 impl Backup {
-    pub fn new(s3: S3, every: Duration, keep_days: i64, runtime: tokio::runtime::Handle) -> Backup {
+    pub fn new(s3: S3, plan: Plan, runtime: tokio::runtime::Handle) -> Backup {
         Backup {
             s3,
-            every,
-            keep_days,
+            plan,
             running: Mutex::default(),
+            known: Mutex::default(),
+            doubt: Mutex::default(),
+            checking: Mutex::default(),
+            in_use: Mutex::default(),
+            wanted: AtomicBool::new(false),
             runtime,
             last: AtomicI64::new(0),
             failures: AtomicU64::new(0),
             size: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            checked: AtomicI64::new(0),
+            proven: AtomicI64::new(0),
+            check_failures: AtomicU64::new(0),
+            log_last: AtomicI64::new(0),
+            log_failures: AtomicU64::new(0),
         }
     }
 
     /// Names of the backups, oldest first.
-    async fn names(&self) -> Result<Vec<String>> {
-        let all = self.s3.list("backups/").await?;
-        let name = |k: &str| Some(k.strip_prefix("backups/")?.strip_suffix(".json")?.to_string());
+    pub(crate) async fn names(&self) -> Result<Vec<String>> {
+        self.names_in("backups/").await
+    }
+
+    async fn names_in(&self, folder: &str) -> Result<Vec<String>> {
+        let all = self.s3.list(folder).await?;
+        let name = |k: &str| Some(k.strip_prefix(folder)?.strip_suffix(".json")?.to_string());
         let mut names: Vec<String> = all.iter().filter_map(|o| name(&o.key)).collect();
         names.retain(|n| time_of(n).is_some());
         names.sort();
         Ok(names)
     }
 
-    async fn index(&self, name: &str) -> Result<Index> {
+    pub(crate) async fn read(&self, key: &str) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
-        self.s3
-            .get(&format!("backups/{name}.json"), |b| {
-                raw.extend_from_slice(b);
-                Ok(())
-            })
-            .await?;
+        let add = |b: &[u8]| {
+            raw.extend_from_slice(b);
+            Ok(())
+        };
+        self.s3.get(key, add).await?;
+        Ok(raw)
+    }
+
+    pub(crate) async fn index(&self, name: &str) -> Result<Index> {
+        let raw = self.read(&format!("backups/{name}.json")).await?;
         let i: Index = serde_json::from_slice(&raw).map_err(|e| format!("backup {name}: {e}"))?;
         if i.format == 1 {
             Ok(i)
@@ -121,27 +394,59 @@ impl Backup {
     }
 
     /// Downloads a file, optionally to `to`, and compares its contents.
-    async fn fetch(&self, f: &File, to: Option<&Path>) -> Result<()> {
+    async fn fetch(&self, f: &File, to: Option<&Path>, step: Step<'_>) -> std::result::Result<(), Bad> {
         let mut out = to.map(std::fs::File::create).transpose().map_err(|e| e.to_string())?;
         let (mut hash, mut size) = (Context::new(&SHA256), 0);
-        self.s3
-            .get(&key(f), |b| {
-                hash.update(b);
-                size += b.len() as u64;
-                out.as_mut().map_or(Ok(()), |o| o.write_all(b)).map_err(|e| e.to_string())
-            })
-            .await?;
-        if size != f.size || hex(hash.finish().as_ref()) != f.sha256 {
-            return Err(format!("the file {} in the backup storage is damaged", f.sha256));
+        let mut stopped = None;
+        let name = key(f);
+        let got = self.s3.get(&name, |b| {
+            hash.update(b);
+            size += b.len() as u64;
+            if let Err(e) = step(b.len()) {
+                stopped = Some(e);
+                return Err(String::new());
+            }
+            out.as_mut().map_or(Ok(()), |o| o.write_all(b)).map_err(|e| e.to_string())
+        });
+        let got = got.await;
+        if let Some(e) = stopped {
+            return Err(e);
         }
-        Ok(())
+        let result = match got {
+            Err(e) => Err(Bad::reading(&format!("the file {}", f.sha256), e)),
+            Ok(()) if size != f.size || hex(hash.finish().as_ref()) != f.sha256 => {
+                Err(Bad::Damaged(format!("the file {} in the backup storage is damaged", f.sha256)))
+            }
+            Ok(()) => Ok(()),
+        };
+        if matches!(result, Err(Bad::Damaged(_))) {
+            self.doubt.lock().insert(f.sha256.clone());
+        }
+        result
+    }
+
+    /// Reads back what was stored.
+    async fn verify(&self, f: &File) -> Result<()> {
+        self.fetch(f, None, &mut |_| Ok(())).await.map_err(|b| match b {
+            Bad::Damaged(e) | Bad::Refused(e) | Bad::Other(e) => e,
+        })
+    }
+
+    fn hold(&self, name: &str) -> InUse<'_> {
+        self.in_use.lock().push(name.into());
+        InUse(self, name.into())
     }
 
     /// Makes a backup now.
     pub fn run(&self, db: &Db) -> ApiResult<Value> {
         let mut known =
             self.running.try_lock().ok_or_else(|| ApiError::Conflict("a backup is running".into()))?;
-        let frozen = db.freeze()?;
+        // Asked for later, it has to come after this moment.
+        let wanted = self.wanted.swap(false, Ordering::SeqCst);
+        let again = || {
+            self.wanted.fetch_or(wanted, Ordering::SeqCst);
+        };
+        let frozen = db.freeze().inspect_err(|_| again())?;
         let start = Instant::now();
         let work = async {
             let mut files = Vec::new();
@@ -154,14 +459,23 @@ impl Backup {
                 files.push(f);
             }
             known.retain(|name, _| frozen.segments.contains(name));
+            let contents = {
+                let mut last = self.known.lock();
+                if last.0 != frozen.segments || last.0.is_empty() {
+                    let new = contents_of(db.dir(), &frozen.segments, &mut |_| Ok(()));
+                    *last = (frozen.segments.clone(), new.map_err(|e| format!("{e:?}"))?);
+                }
+                last.1.clone()
+            };
+            let log = trail::seed_of(&db.dir().join(&frozen.log.0)).ok();
             let there: HashMap<String, u64> =
                 self.s3.list("files/").await?.into_iter().map(|o| (o.key, o.size)).collect();
             let mut uploaded = 0;
             for (name, f) in frozen.segments.iter().zip(&files) {
-                if there.get(&key(f)) != Some(&f.size) {
+                if there.get(&key(f)) != Some(&f.size) || self.doubt.lock().contains(&f.sha256) {
                     self.s3.put_file(&key(f), &db.dir().join(name)).await?;
-                    // Read back what was stored.
-                    self.fetch(f, None).await?;
+                    self.verify(f).await?;
+                    self.doubt.lock().remove(&f.sha256);
                     uploaded += f.size;
                 }
             }
@@ -170,12 +484,13 @@ impl Backup {
             if !old.is_empty() {
                 let pick = uuid::Uuid::new_v4().as_u128() % old.len() as u128;
                 let f = old[pick as usize];
-                if let Err(e) = self.fetch(f, None).await {
+                if let Err(e) = self.verify(f).await {
                     // The local file is good: replace the damaged one.
                     eprintln!("backup: {e}; storing it again");
                     let at = files.iter().position(|x| x.sha256 == f.sha256).unwrap_or(0);
                     self.s3.put_file(&key(f), &db.dir().join(&frozen.segments[at])).await?;
-                    self.fetch(f, None).await?;
+                    self.verify(f).await?;
+                    self.doubt.lock().remove(&f.sha256);
                 }
             }
             // A leader that was replaced meanwhile must not name a backup.
@@ -188,7 +503,10 @@ impl Backup {
                 created: created.clone(),
                 grauri: env!("CARGO_PKG_VERSION").into(),
                 files,
-                collections: frozen.collections.clone(),
+                collections: contents.collections.iter().map(|(n, s)| (n.clone(), s.points)).collect(),
+                moment: Some(frozen.time),
+                log: log.map(|n| (format!("{n:016x}"), frozen.log.1)),
+                contents: Some(contents),
             };
             let body = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
             self.s3.put(&format!("backups/{created}.json"), body).await?;
@@ -204,12 +522,13 @@ impl Backup {
             Ok(v) => {
                 let (size, new) = (&v["size"], &v["uploaded"]);
                 println!("backup {} done in {:.1?}: {size} bytes, {new} new", v["name"], start.elapsed());
-                if let Err(e) = self.runtime.block_on(self.clean()) {
+                if let Err(e) = self.runtime.block_on(self.clean(db)) {
                     eprintln!("backup: old backups were not removed: {e}");
                 }
                 Ok(v)
             }
             Err(e) => {
+                again();
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 eprintln!("backup failed: {e}");
                 Err(ApiError::Outside(format!("backup failed: {e}")))
@@ -217,50 +536,209 @@ impl Backup {
         }
     }
 
-    /// Removes backups that are too old, and files that no backup uses.
-    async fn clean(&self) -> Result<()> {
+    /// Removes backups that are too old, and what no backup uses.
+    async fn clean(&self, db: &Db) -> Result<()> {
         let now = chrono::Utc::now();
         let mut names = self.names().await?;
-        let limit = now.timestamp() - self.keep_days * 86_400;
+        let limit = now.timestamp() - self.plan.keep_days * 86_400;
         let old = names.len().saturating_sub(KEEP_LEAST);
-        let gone: Vec<String> =
-            names[..old].iter().filter(|n| time_of(n).is_some_and(|t| t < limit)).cloned().collect();
+        let in_use = self.in_use.lock().clone();
+        let too_old = |n: &&String| time_of(n).is_some_and(|t| t < limit) && !in_use.contains(n);
+        let gone: Vec<String> = names[..old].iter().filter(too_old).cloned().collect();
         for n in &gone {
             self.s3.delete(&format!("backups/{n}.json")).await?;
         }
         names.retain(|n| !gone.contains(n));
         // If any index cannot be read, nothing is deleted.
-        let mut used = HashSet::new();
+        let (mut used, mut places) = (HashSet::new(), Vec::new());
         for n in &names {
-            used.extend(self.index(n).await?.files.iter().map(key));
+            let i = self.index(n).await?;
+            used.extend(i.files.iter().map(key));
+            places.extend(i.place());
+        }
+        // One list for both questions: what was copied after it is not looked at.
+        let mut all = self.s3.list("logs/").await?;
+        let parts = trail::parts_of(&all);
+        for place in places {
+            let (steps, end) = trail::walk(&parts, place);
+            used.extend(steps.iter().map(|s| s.0.key()));
+            used.insert(format!("logs/{:016x}/until", end.0));
         }
         // A backup that is just being made has files without an index.
         let day = (now - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%S").to_string();
-        for o in self.s3.list("files/").await? {
+        all.extend(self.s3.list("files/").await?);
+        if !db.still_leads() {
+            return Err("another instance leads now".into());
+        }
+        for o in all {
             if !used.contains(&o.key) && !o.modified.is_empty() && o.modified < day {
                 self.s3.delete(&o.key).await?;
+            }
+        }
+        for n in self.names_in("checks/").await? {
+            if !names.contains(&n) {
+                self.s3.delete(&format!("checks/{n}.json")).await?;
             }
         }
         Ok(())
     }
 
+    async fn outcome(&self, name: &str) -> Result<Option<Outcome>> {
+        let raw = self.read(&format!("checks/{name}.json")).await?;
+        Ok(serde_json::from_slice(&raw).ok())
+    }
+
     pub fn list(&self) -> ApiResult<Value> {
         let work = async {
-            let mut out = Vec::new();
+            let (mut out, mut ends) = (Vec::new(), HashMap::new());
+            let checks = self.names_in("checks/").await?;
+            let parts = self.parts().await?;
             for n in self.names().await? {
                 let i = self.index(&n).await?;
                 let size: u64 = i.files.iter().map(|f| f.size).sum();
-                out.push(json!({"name": n, "size": size, "grauri": i.grauri, "collections": i.collections}));
+                let check = if checks.contains(&n) { self.outcome(&n).await? } else { None };
+                let mut one =
+                    json!({"name": n, "size": size, "grauri": i.grauri, "collections": i.collections});
+                one["check"] = match check {
+                    Some(c) => {
+                        json!({"time": time_text(c.time as u64 * 1000), "result": c.result, "problem": c.problem})
+                    }
+                    None => Value::Null,
+                };
+                if let (Some(moment), Some(place)) = (i.moment, i.place()) {
+                    let until = self.reach(&parts, place, &mut ends).await?;
+                    one["moment"] = json!(time_text(moment));
+                    // Every time between the two can be restored.
+                    one["until"] = json!(time_text(until.max(moment)));
+                }
+                out.push(one);
             }
             Ok(Value::Array(out))
         };
         self.runtime.block_on(work).map_err(ApiError::Outside)
     }
 
+    /// Restores a backup into a directory of its own and compares it with what was recorded.
+    /// The running data is neither changed nor locked.
+    pub fn check(&self, db: &Db, ask: &Value) -> ApiResult<Value> {
+        let _one = self.checking.try_lock().ok_or_else(|| ApiError::Conflict("a check is running".into()))?;
+        let name = ask["backup"].as_str().unwrap_or("latest");
+        let names = self.runtime.block_on(self.names()).map_err(ApiError::Outside)?;
+        let name = if name == "latest" { names.last() } else { names.iter().find(|n| *n == name) };
+        let name = name.ok_or_else(|| ApiError::NotFound("no such backup".into()))?;
+        let _hold = self.hold(name);
+        let start = Instant::now();
+        // In a thread of its own, because it takes a lower priority.
+        let found = std::thread::scope(|s| s.spawn(|| self.examine(db, name)).join());
+        let found = found.unwrap_or_else(|_| Err(Bad::Other("the check failed, see the server log".into())));
+        let (result, problem) = match found {
+            Ok(true) => ("proven", None),
+            Ok(false) => ("not comparable", None),
+            Err(Bad::Damaged(e)) => ("damaged", Some(e)),
+            Err(Bad::Refused(e) | Bad::Other(e)) => {
+                self.check_failures.fetch_add(1, Ordering::Relaxed);
+                eprintln!("check of backup {name} was not finished: {e}");
+                return Err(ApiError::Outside(format!("the check was not finished: {e}")));
+            }
+        };
+        let time = chrono::Utc::now().timestamp();
+        let outcome = Outcome { time, result: result.into(), problem };
+        if db.still_leads() {
+            let body = serde_json::to_vec(&outcome).map_err(|e| ApiError::Outside(e.to_string()))?;
+            let key = format!("checks/{name}.json");
+            let put = self.s3.put(&key, body);
+            self.runtime.block_on(put).map_err(ApiError::Outside)?;
+        }
+        self.checked.fetch_max(time, Ordering::Relaxed);
+        if let Some(e) = outcome.problem {
+            self.check_failures.fetch_add(1, Ordering::Relaxed);
+            // The data is still here, so a new backup is the remedy.
+            self.wanted.store(true, Ordering::SeqCst);
+            eprintln!("backup {name} CANNOT BE RESTORED COMPLETELY: {e}");
+            return Err(ApiError::Outside(format!("backup {name} is damaged: {e}")));
+        }
+        if result == "proven" {
+            self.proven.fetch_max(time, Ordering::Relaxed);
+            println!("backup {name} was restored for a check in {:.1?}: complete", start.elapsed());
+        } else {
+            println!("backup {name}: all files are intact, but it was made without the values to compare");
+        }
+        Ok(json!({"backup": name, "result": result}))
+    }
+
+    /// True if the contents are what was recorded, false if nothing was recorded.
+    fn examine(&self, db: &Db, name: &str) -> std::result::Result<bool, Bad> {
+        // SAFETY: changes only the priority of this thread.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        let dir = db.scratch("check").map_err(|e| format!("{e:?}"))?;
+        let mut care = Care { db, dir: dir.path(), bytes: 0, asked: Instant::now() };
+        let (index, files) = self.runtime.block_on(async {
+            let index = self.index(name).await?;
+            care.room(index.files.iter().map(|f| f.size).sum())?;
+            let files = self.download(&index, &dir, &mut |n| care.step(n)).await?;
+            Ok::<_, Bad>((index, files))
+        })?;
+        let found = contents_of(dir.path(), &files, &mut |n| care.step(n))?;
+        drop(dir);
+        if let Some(e) = index.contents.as_ref().and_then(|want| difference(want, &found)) {
+            return Err(Bad::Damaged(e));
+        }
+        if index.place().is_some() {
+            let mut ignore = |_| Ok(());
+            let logs = self.changes(&index, None, &mut ignore);
+            self.runtime.block_on(logs).map_err(|e| match e {
+                Bad::Damaged(e) => Bad::Damaged(format!("only the changes after it are affected: {e}")),
+                e => e,
+            })?;
+        }
+        Ok(index.contents.is_some())
+    }
+
+    /// The segments of a backup, oldest first.
+    async fn download(
+        &self,
+        index: &Index,
+        dir: &Scratch,
+        step: Step<'_>,
+    ) -> std::result::Result<Vec<String>, Bad> {
+        let mut files = Vec::new();
+        for (n, f) in index.files.iter().enumerate() {
+            let file = format!("seg-{n:010}");
+            self.fetch(f, Some(&dir.path().join(&file)), step).await?;
+            files.push(file);
+        }
+        Ok(files)
+    }
+
+    /// The newest backup of a moment that is not later than `time`.
+    async fn before(&self, names: &[String], time: u64) -> std::result::Result<String, Bad> {
+        for n in names.iter().rev() {
+            // Backups without a moment have the time at which they were finished in the name.
+            let known = self.index(n).await?.moment;
+            if known.or(time_of(n).map(|t| t as u64 * 1000)).is_some_and(|m| m <= time) {
+                return Ok(n.clone());
+            }
+        }
+        Err(Bad::Refused(format!("there is no backup from before {}", time_text(time))))
+    }
+
     /// Restores one collection or everything into the running database.
     pub fn restore(&self, db: &Db, ask: &Value) -> ApiResult<Value> {
         let bad = |m: &str| ApiError::BadRequest(m.into());
-        let name = ask["backup"].as_str().ok_or_else(|| bad("`backup` must be a name or `latest`"))?;
+        let time = match &ask["time"] {
+            Value::Null => None,
+            t => {
+                let t = t.as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+                let t =
+                    t.ok_or_else(|| bad("`time` must be a time with its zone, like 2026-01-31T10:00:00Z"))?;
+                Some(u64::try_from(t.timestamp_millis()).map_err(|_| bad("`time` is too long ago"))?)
+            }
+        };
+        let name = match (ask["backup"].as_str(), time) {
+            (Some(n), _) => Some(n),
+            (None, Some(_)) if ask["backup"].is_null() => None,
+            _ => return Err(bad("`backup` must be a name or `latest`")),
+        };
         let only = ask["collection"].as_str();
         let to = ask["as"].as_str();
         if to.is_some() && only.is_none() {
@@ -268,32 +746,61 @@ impl Backup {
         }
         let replace = ask["replace"].as_bool().unwrap_or(false);
         let dir = db.scratch("restore")?;
+        let mut hold = None;
         let work = async {
             let names = self.names().await?;
-            let name = if name == "latest" { names.last() } else { names.iter().find(|n| *n == name) };
-            let Some(name) = name.cloned() else { return Ok(None) };
+            let name = match (name, time) {
+                (Some("latest"), _) => names.last().cloned(),
+                (Some(name), _) => names.iter().find(|n| *n == name).cloned(),
+                (None, time) => Some(self.before(&names, time.unwrap_or(0)).await?),
+            };
+            let Some(name) = name else { return Ok(None) };
+            hold = Some(self.hold(&name));
             let index = self.index(&name).await?;
-            if only.is_some_and(|c| !index.collections.contains_key(c)) {
+            if time.is_none() && only.is_some_and(|c| !index.collections.contains_key(c)) {
                 return Ok(None);
             }
-            let mut files = Vec::new();
-            for (n, f) in index.files.iter().enumerate() {
-                let file = format!("seg-{n:010}");
-                self.fetch(f, Some(&dir.path().join(&file))).await?;
-                files.push(file);
+            if time.is_some_and(|t| index.moment.is_some_and(|m| m > t)) {
+                return Err(Bad::Refused("this backup is newer than that time".into()));
             }
-            Ok(Some((name, files)))
+            // The logs come first: without them, the large files are not needed.
+            let mut later =
+                Later { dir: dir.path(), files: Vec::new(), delta: Delta::new(), size: 0, count: 0 };
+            if time.is_some() {
+                self.changes(&index, time, &mut |ops| later.add(ops)).await?;
+                if !later.delta.is_empty() {
+                    later.save()?;
+                }
+            }
+            let mut files = self.download(&index, &dir, &mut |_| Ok(())).await?;
+            files.append(&mut later.files);
+            Ok::<_, Bad>(Some((name, files)))
         };
-        let found = self.runtime.block_on(work).map_err(ApiError::Outside)?;
+        let found = self.runtime.block_on(work)?;
         let (name, files) =
             found.ok_or_else(|| ApiError::NotFound("no such backup, or it has no such collection".into()))?;
         let restored = db.restore(dir.path(), &files, only, to, replace)?;
-        println!("restored {restored:?} from backup {name}");
-        Ok(json!({"backup": name, "collections": restored}))
+        if let (Some(c), true) = (only, restored.is_empty()) {
+            return Err(ApiError::NotFound(format!("there was no collection {c} at that time")));
+        }
+        let mut done = json!({"backup": name, "collections": restored});
+        let mut at = String::new();
+        if let Some(t) = time {
+            done["time"] = json!(time_text(t));
+            at = format!(" and the logs up to {}", time_text(t));
+        }
+        println!("restored {restored:?} from backup {name}{at}");
+        Ok(done)
     }
 
     /// Makes backups on time while this instance leads.
     pub fn schedule(self: &Arc<Backup>, db: Weak<Db>) {
+        if self.copies_logs() {
+            self.follow(db.clone());
+        }
+        if !self.plan.check.is_zero() {
+            self.check_on_time(db.clone());
+        }
         let me = self.clone();
         let work = move || {
             let mut wait = Duration::from_secs(10);
@@ -320,11 +827,115 @@ impl Backup {
                     }
                 }
                 let age = chrono::Utc::now().timestamp() - me.last.load(Ordering::Relaxed);
-                if age >= me.every.as_secs() as i64 && me.run(&db).is_err() {
+                let due = age >= me.plan.every.as_secs() as i64 || me.wanted.load(Ordering::SeqCst);
+                if due && me.run(&db).is_err() {
                     wait = Duration::from_secs(300);
                 }
             }
         };
         std::thread::Builder::new().name("backup".into()).spawn(work).expect("thread starts");
+    }
+
+    /// Checks the newest backup right after it was made, if the last check is old enough,
+    /// and in any case on time.
+    fn check_on_time(self: &Arc<Backup>, db: Weak<Db>) {
+        let me = self.clone();
+        let every = me.plan.check.as_secs() as i64;
+        let work = move || {
+            let mut wait = Duration::from_secs(15);
+            loop {
+                std::thread::sleep(wait);
+                let Some(db) = db.upgrade() else { return };
+                wait = Duration::from_secs(20);
+                if !db.still_leads() {
+                    me.checked.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                let made = me.last.load(Ordering::Relaxed);
+                let now = chrono::Utc::now().timestamp();
+                // A new backup is made first, so that it is the one that is checked.
+                let soon = made <= 1 || now - made >= me.plan.every.as_secs() as i64;
+                if soon || me.wanted.load(Ordering::SeqCst) || me.running.is_locked() {
+                    continue;
+                }
+                if me.checked.load(Ordering::Relaxed) == 0 {
+                    if let Err(e) = me.runtime.block_on(me.last_checks()) {
+                        eprintln!("backup: {e}");
+                        wait = Duration::from_secs(300);
+                        continue;
+                    }
+                }
+                let last = me.checked.load(Ordering::Relaxed);
+                let new = made > last && now - last >= every / 10 * 9;
+                if (new || now - last >= every) && me.check(&db, &Value::Null).is_err() {
+                    wait = Duration::from_secs(3600.min(every as u64));
+                }
+            }
+        };
+        std::thread::Builder::new().name("backup-check".into()).spawn(work).expect("thread starts");
+    }
+
+    /// What earlier leaders and runs have checked.
+    async fn last_checks(&self) -> Result<()> {
+        let (mut checked, mut proven) = (1, 0);
+        for n in self.names_in("checks/").await?.iter().rev().take(10) {
+            if let Some(o) = self.outcome(n).await? {
+                checked = checked.max(o.time);
+                proven = if o.result == "proven" { proven.max(o.time) } else { proven };
+            }
+        }
+        self.checked.fetch_max(checked, Ordering::Relaxed);
+        self.proven.fetch_max(proven, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The first difference between what was recorded and what was restored.
+fn difference(want: &Contents, found: &Contents) -> Option<String> {
+    for (name, w) in &want.collections {
+        match found.collections.get(name) {
+            None => return Some(format!("the collection {name} is missing")),
+            Some(f) if f.points != w.points => {
+                return Some(format!("the collection {name} has {} points instead of {}", f.points, w.points))
+            }
+            Some(f) if f != w => return Some(format!("the contents of the collection {name} are different")),
+            _ => {}
+        }
+    }
+    if let Some(name) = found.collections.keys().find(|n| !want.collections.contains_key(*n)) {
+        return Some(format!("the collection {name} was not in the backup"));
+    }
+    (want.other != found.other).then(|| "aliases, accounts or settings are different".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contents_do_not_depend_on_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |k: &[u8], v: &str| Op::Put(k.to_vec(), v.into());
+        let point = |n: u64, id: u8| [b"p/".as_slice(), &n.to_be_bytes(), &[id]].concat();
+        let write = |name: &str, ops: &[Op]| {
+            let mut delta = Delta::new();
+            ops.iter().for_each(|o| remember(&mut delta, o));
+            write_segment(dir.path(), name, &[], &delta).unwrap();
+        };
+        let meta = [put(b"m/collection/a", "{\"number\":1}"), put(b"m/aliases", "{}")];
+        write("one", &[&meta[..], &[put(&point(1, 1), "x"), put(&point(1, 2), "old")]].concat());
+        write("two", &[put(&point(1, 2), "y"), put(&point(1, 3), "z"), Op::Delete(point(1, 1))]);
+        write("all", &[&meta[..], &[put(&point(1, 2), "y"), put(&point(1, 3), "z")]].concat());
+        write("bad", &[&meta[..], &[put(&point(1, 2), "y"), put(&point(1, 3), "?")]].concat());
+        let of = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            contents_of(dir.path(), &files, &mut |_| Ok(())).unwrap()
+        };
+        let whole = of(&["all"]);
+        assert_eq!(whole.collections["a"].points, 2);
+        assert_eq!(difference(&whole, &of(&["one", "two"])), None);
+        assert!(difference(&whole, &of(&["bad"])).unwrap().contains("different"));
+        assert!(difference(&whole, &of(&["one"])).is_some());
+        assert!(difference(&whole, &of(&["two"])).unwrap().contains("missing"));
     }
 }
