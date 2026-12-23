@@ -5,10 +5,12 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto proto
 COPY src src
 COPY web web
-RUN cargo build --release --locked --bin grauri
+# The caches stay between builds and are not part of the image.
+RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked --bin grauri && cp target/release/grauri /grauri
 
 FROM scratch
-COPY --from=build /src/target/release/grauri /grauri
+COPY --from=build /grauri /grauri
 COPY LICENSE NOTICE /
 # A new volume takes over this owner.
 COPY --from=build --chown=1000:1000 /empty /data
