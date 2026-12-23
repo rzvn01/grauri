@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub static FREED: AtomicBool = AtomicBool::new(false);
 /// Up to this many candidates are checked and compared one by one.
 const FEW: usize = 10_000;
-/// A scan in the order of the ids reads this many payloads from files one by one.
-const SINGLE: usize = 500;
+/// From this many on, payloads in files are read together for a complete comparison.
+const TOGETHER: usize = 1000;
 /// Vectors waiting for the index are compared one by one, so a few are fine.
 const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
@@ -697,17 +697,24 @@ impl Inner {
         let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
         let all = self.ids.range((start, std::ops::Bound::Unbounded)).map(|(_, s)| *s);
         let Some(filters) = f else { return Box::new(all) };
-        let (mut n, mut found) = (0, None);
-        let single = if self.payloads.any_in_files() { SINGLE } else { usize::MAX };
-        Box::new(all.filter(move |s| {
-            n += 1;
-            if n <= single {
-                return self.matches(*s, f);
+        if !self.payloads.any_in_files() {
+            return Box::new(all.filter(move |s| self.matches(*s, f)));
+        }
+        // Payloads in files are read together, more and more of them as nobody knows how many
+        // the caller needs.
+        let (mut all, total, test) = (all, self.slots.len(), self.test(filters));
+        let (mut size, mut ready) = (64, Vec::new().into_iter());
+        Box::new(std::iter::from_fn(move || loop {
+            if let Some(s) = ready.next() {
+                return Some(s);
             }
-            // Payloads in files are in another order, so from here on all are read at once.
-            let total = self.slots.len();
-            let every = || self.passing(0..total as u32, &self.test(filters), false);
-            found.get_or_insert_with(|| Mask::new(total, &[&every()])).has(*s)
+            let next: Vec<u32> = all.by_ref().take(if size > total / 8 { total } else { size }).collect();
+            if next.is_empty() {
+                return None;
+            }
+            size *= 8;
+            let found = Mask::new(total, &[&self.passing(next.iter().copied(), &test, false)]);
+            ready = next.into_iter().filter(|s| found.has(*s)).collect::<Vec<_>>().into_iter();
         }))
     }
 
@@ -772,7 +779,7 @@ impl Inner {
             Allowed::Check(Some(f), without, l)
                 if f.reads
                     && !f.only
-                    && self.slots.len() - from > 2 * SINGLE
+                    && self.slots.len() - from > TOGETHER
                     && self.payloads.any_in_files() =>
             {
                 let (all, exact) =
