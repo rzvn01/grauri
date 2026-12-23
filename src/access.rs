@@ -144,7 +144,7 @@ pub fn only_reads(method: &str, parts: &[&str]) -> bool {
         ("GET", _) => true,
         ("POST", ["collections", _, "points"] | ["collections", _, "facet"]) => true,
         ("POST", ["collections", _, "points", what, ..]) => {
-            ["scroll", "count", "search", "query", "recommend", "discover"].contains(what)
+            ["scroll", "count", "search", "query", "recommend", "discover", "explain"].contains(what)
         }
         _ => false,
     }

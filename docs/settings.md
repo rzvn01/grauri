@@ -1,6 +1,6 @@
 # Settings
 
-Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files, backup settings and the request size are checked at start; a wrong value stops the process with a message.
+Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files, backup settings, `GRAURI_RECALL_SECONDS` and the request size are checked at start; a wrong value stops the process with a message.
 
 | Variable | Helm value | Default | Meaning |
 | --- | --- | --- | --- |
@@ -22,6 +22,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | 1 to 3650. Older backups are removed, except the newest three |
 | `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |
 | `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Requests that only read may have 8 MiB. Uploaded snapshots are not limited |
+| `GRAURI_RECALL_SECONDS` | `recallSeconds` | `10` | Seconds between two searches whose result is compared with the exact answer in the background, 2 to 86400, see [Technical notes](technical.md#accuracy). `0` turns this off |
 | `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
 | `GRAURI_GRPC_ADDRESS` | fixed | `0.0.0.0:6334` | Address of the gRPC interface |
 

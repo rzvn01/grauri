@@ -9,7 +9,7 @@ use grauri::backup::Backup;
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{api, copy, db::Db, grpc, limits, models, s3, server, snapshot, Error};
+use grauri::{api, copy, db::Db, grpc, limits, models, recall, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -598,11 +598,20 @@ fn metrics(app: &App) -> String {
             out += &format!("# TYPE grauri_{name} {kind}\ngrauri_{name} {v}\n");
         }
     }
+    for (name, _) in recall::NAMES {
+        out += &format!("# TYPE grauri_{name} counter\n");
+    }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
             let inner = c.inner.read();
             let label = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
             out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", inner.len(), inner.indexed());
+            for (name, count) in recall::NAMES {
+                out += &format!(
+                    "grauri_{name}{{collection=\"{label}\"}} {}\n",
+                    count(&c.recall).load(Ordering::Relaxed)
+                );
+            }
         }
     }
     out
@@ -712,6 +721,12 @@ async fn main() {
             }
             Err(e) => fail(format!("GRAURI_MODELS: {models}: {e}"), 2),
         }
+    }
+    match env("GRAURI_RECALL_SECONDS").map(|v| v.parse::<u64>()) {
+        None => recall::start(10),
+        Some(Ok(0)) => {}
+        Some(Ok(n)) if (2..=86400).contains(&n) => recall::start(n),
+        Some(_) => fail("GRAURI_RECALL_SECONDS must be 0 or a number from 2 to 86400", 2),
     }
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());

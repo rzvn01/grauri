@@ -23,6 +23,14 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Access | API key, read-only key, and tokens (JWT) with the same claims |
 | Text to vector | `qdrant/bm25` and embedding models of the BERT family, computed by the server |
 
+## Added by Grauri
+
+These have no counterpart in Qdrant, and none of them changes an answer that Qdrant would give.
+
+| Request | Effect |
+| --- | --- |
+| `POST /collections/{name}/points/explain` | Tells why one point is or is not in the result of a query, see [Technical notes](technical.md#why-a-point-is-missing). Only over REST |
+
 ## Not supported
 
 These requests get an error that names the feature:

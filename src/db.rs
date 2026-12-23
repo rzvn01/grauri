@@ -38,6 +38,7 @@ pub struct Collection {
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
     operations: AtomicU64,
+    pub recall: crate::recall::Counts,
 }
 
 /// A consistent state of all collections on disk.
@@ -252,6 +253,7 @@ impl Collection {
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
+            recall: Default::default(),
         })
     }
 

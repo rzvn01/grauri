@@ -63,6 +63,8 @@ backup:
 tlsSecret: ""
 # Largest request in MiB.
 maxBodyMb: 64
+# Seconds between two searches that are compared with the exact answer in the background, 0 for never.
+recallSeconds: 10
 service:
   type: ClusterIP
   annotations: {}

@@ -115,6 +115,8 @@ pub struct SearchParams<'a> {
     /// Only these points count for the statistics.
     pub corpus: Option<&'a HashSet<u32>>,
     pub exact: bool,
+    /// Look at every point instead of using the index, but still on codes.
+    pub complete: bool,
     pub ef: Option<usize>,
     /// Skip re-scoring with the original vectors.
     pub raw_codes: bool,
@@ -719,6 +721,23 @@ impl Inner {
         }
     }
 
+    /// Whether a search for `k` points compares all of them.
+    fn scans(&self, d: &Column, k: usize, p: SearchParams) -> bool {
+        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
+        p.exact || small || k >= d.indexed / 4
+    }
+
+    /// Whether searches compare short codes first.
+    pub fn compressed(&self, name: &str) -> bool {
+        self.dense.get(name).is_some_and(|d| d.params.bits > 0)
+    }
+
+    /// Whether a search in these vectors may miss some of the nearest points.
+    pub fn approximate(&self, name: &str, k: usize, p: SearchParams) -> bool {
+        let Some(d) = self.dense.get(name) else { return false };
+        !p.exact && (d.params.bits > 0 || !self.scans(d, k, p))
+    }
+
     /// Collects the nearest points from the graph and from vectors outside it.
     fn walk(
         &self,
@@ -729,9 +748,8 @@ impl Inner {
         near: &impl Fn(u32) -> f32,
         top: &mut Top,
     ) {
-        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
         let few = matches!(allowed, Allowed::Few(_));
-        let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
+        let start = if few || p.complete || self.scans(d, k, p) { 0 } else { d.indexed };
         if start > 0 {
             let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
             let mask = match allowed {

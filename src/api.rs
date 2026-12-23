@@ -3,6 +3,7 @@ use crate::access::{only_reads, Access};
 use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{Collection, Db, Mode, Selector, Update};
+use crate::explain;
 use crate::filter::Filter;
 use crate::query::{self, Shape};
 use crate::snapshot;
@@ -291,6 +292,7 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("POST", ["collections", c, "points", "query"]) => {
             json!({"points": query::query(db, c, &body)?})
         }
+        ("POST", ["collections", c, "points", "explain"]) => explain::explain(db, c, &body)?,
         ("POST", ["collections", c, "points", "query", "batch"]) => query::batch(db, c, &body)?,
         ("POST", ["collections", c, "points", "query", "groups"]) => query::groups(db, c, &body)?,
         ("POST", ["collections", c, "points", "search", "matrix", kind @ ("pairs" | "offsets")]) => {

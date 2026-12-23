@@ -60,6 +60,7 @@
     },
     "tlsSecret": {"type": "string"},
     "maxBodyMb": {"type": "integer", "minimum": 1, "maximum": 4096},
+    "recallSeconds": {"type": "integer", "minimum": 0, "maximum": 86400, "not": {"const": 1}},
     "service": {
       "type": "object",
       "additionalProperties": false,
