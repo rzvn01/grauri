@@ -205,10 +205,15 @@ for what, body in {
     "very many prefetches": {"prefetch": [{"query": [1] * 8, "limit": 10000}] * 1000, "query": {"fusion": "rrf"}, "limit": 1},
     "the same example again and again": {"query": {"recommend": {"positive": [1] * 900000, "strategy": "best_score"}}, "limit": 1},
     "the same value in many spellings": {"filter": {"must": [{"has_id": [0]}]}, "limit": 1, "with_payload": ["t", "t[]"] + [f"t[{i}]" for i in range(300000)]},
+    "a very long list in one condition": {"filter": {"must": [{"key": "a", "match": {"any": list(range(10**6, 10**6 + 900000))}}]}, "limit": 1},
+    "a very long path": {"filter": {"must": [{"key": "a." * 3_000_000, "match": {"value": 1}}]}, "limit": 1},
     "the same vector again and again": {"query": [1] * 8, "limit": 10000, "with_vector": ["s"] * 900000},
 }.items():
     assert send("POST", B + "/points/query", body, key=READ)[0] in (200, 400), what
     alive(what)
+for path, body in (("/points/search/matrix/pairs", {"sample": 2000, "limit": 2000}), ("/facet", {"key": "a", "limit": 10**9}), ("/points/scroll", {"order_by": "a", "limit": 10**9, "with_vector": True})):
+    assert send("POST", B + path, body, key=READ)[0] in (200, 400), path
+    alive(path)
 assert send("POST", B + "/points/query/groups", {"query": [1] * 8, "group_by": "t", "limit": 10, "group_size": 10**6}, key=READ)[0] == 200
 begin = time.time()
 status, r = send("POST", B + "/points/count", {"filter": {"must": [{"is_empty": {"key": "zz"}}] * 250000}}, key=READ)

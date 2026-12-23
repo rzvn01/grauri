@@ -226,7 +226,9 @@ fn look_up<'a>(db: &Db, own: &str, body: &'a Value) -> ApiResult<Cow<'a, Value>>
         let inner = other.inner.read();
         body["lookup_from"] = Value::Null;
         each_example(&mut body["query"], &mut |v| {
-            *v = stored(&inner, PointId::parse(v)?, &using)?.json();
+            let found = stored(&inner, PointId::parse(v)?, &using)?;
+            spend(8 * found.weight());
+            *v = found.json();
             Ok(())
         })
     }
@@ -279,6 +281,7 @@ fn order_by(
                 let Some(x) = number(v) else { continue };
                 if from.is_none_or(|f| if desc { x <= f } else { x >= f }) {
                     let shown = if v.is_string() { json!((x * 1e6) as i64) } else { v.clone() };
+                    spend(56 + if shown.is_string() { weight(&shown) } else { 0 });
                     rows.push((x, slot, shown));
                 }
             }
@@ -739,6 +742,8 @@ pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Val
         let own = inner.vector(*s, using).expect("the sample has this vector");
         let params = SearchParams { exact: true, ..SearchParams::default() };
         let found = inner.search(using, &own, limit, &Allowed::Few(others), params)?;
+        // As JSON, with two ids and their names.
+        spend(found.len() * if offsets { 120 } else { 400 });
         rows.extend(found.into_iter().map(|(x, score)| (i, place[&x], score)));
     }
     let id = |i: usize| inner.id(points[i]).json();
@@ -838,6 +843,7 @@ fn grouped(inner: &Inner, body: &Value) -> ApiResult<Value> {
                         }
                         order.push(v.clone());
                     }
+                    crate::limits::tick(1);
                     let list = members.entry(id).or_default();
                     // A point with the same value twice comes right after itself.
                     if list.len() < size && list.last() != Some(h) {
@@ -902,7 +908,11 @@ pub fn facet(inner: &Inner, body: &Value) -> ApiResult<Value> {
             for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
                 if (v.is_string() || v.is_i64() || v.is_u64() || v.is_boolean()) && seen.insert(v.to_string())
                 {
-                    counts.entry(v.to_string()).or_insert_with(|| (v.clone(), 0)).1 += 1;
+                    let new = || {
+                        spend(150 + 2 * weight(v));
+                        (v.clone(), 0)
+                    };
+                    counts.entry(v.to_string()).or_insert_with(new).1 += 1;
                 }
             }
         }

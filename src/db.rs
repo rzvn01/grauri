@@ -387,6 +387,14 @@ fn set_at(root: &mut Map<String, Value>, path: &str, from: &Map<String, Value>) 
     merge(now, from);
 }
 
+/// These lists are gone through for every point while other changes wait.
+fn few(names: usize) -> ApiResult<()> {
+    if names > 10_000 {
+        return Err(bad("at most 10,000 names in one request"));
+    }
+    Ok(())
+}
+
 pub fn remove_at(root: &mut Map<String, Value>, path: &str) {
     if check_path(path).is_err() {
         return;
@@ -439,10 +447,12 @@ impl Update {
                 None => merge(&mut p.payload, &payload),
             }),
             Update::DeletePayload(keys, to) => {
+                few(keys.len())?;
                 edit(&to, &|p| keys.iter().for_each(|k| remove_at(&mut p.payload, k)))
             }
             Update::ClearPayload(to) => edit(&to, &|p| p.payload.clear()),
             Update::DeleteVectors(names, to) => {
+                few(names.len())?;
                 if let Some(n) = names.iter().find(|n| !inner.has_vector_name(n)) {
                     return Err(bad(format!("Wrong input: Not existing vector name error: {n}")));
                 }

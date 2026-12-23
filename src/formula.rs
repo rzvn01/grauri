@@ -163,7 +163,10 @@ impl Expr {
                 [v] => Some(v),
                 _ => None,
             };
-            let v = found.cloned().or_else(|| row.defaults.get(key).cloned());
+            let v = found.or_else(|| row.defaults.get(key));
+            // Copied for every point.
+            crate::limits::tick(v.map_or(0, |v| crate::limits::weight(v) / 64));
+            let v = v.cloned();
             v.ok_or_else(|| bad(format!("no value for `{key}` in a payload nor in `defaults`")))
         };
         Ok(match self {

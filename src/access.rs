@@ -223,7 +223,8 @@ impl Tls {
                     Ok(c) => {
                         *self.now.write().unwrap() = (c, seen);
                         println!("certificate reloaded");
-                        notice(self.fingerprint());
+                        // Without one, others would send keys and passwords without encryption.
+                        Some(self.fingerprint()).filter(|f| !f.is_empty()).map(&notice);
                     }
                     Err(e) => eprintln!("certificate not reloaded: {e}"),
                 }

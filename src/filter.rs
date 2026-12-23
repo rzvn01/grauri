@@ -1,6 +1,7 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
 use crate::index::{Field, FieldIndex, Found, Numbers};
+use crate::limits::tick;
 use crate::text::{Analyzer, Use};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
@@ -132,7 +133,7 @@ impl Filter {
     }
 
     pub fn matches(&self, p: &Payload, c: &Ctx) -> bool {
-        crate::limits::tick(1 + self.must.len() + self.must_not.len() + self.should.len());
+        tick(1 + self.must.len() + self.must_not.len() + self.should.len());
         self.must.iter().all(|x| x.matches(p, c))
             && !self.must_not.iter().any(|x| x.matches(p, c))
             && (self.should.is_empty() || self.should.iter().any(|x| x.matches(p, c)))
@@ -374,6 +375,13 @@ impl Test {
             };
             return if found.is_empty() { inside(b, 0.0) } else { found.iter().any(|v| inside(b, count(v))) };
         }
+        // Such conditions can be long themselves.
+        tick(match self {
+            Test::Any(list) | Test::Except(list) => list.len() / 8,
+            Test::Polygon(rings) => rings.iter().map(Vec::len).sum::<usize>() / 8,
+            Test::Text { text, .. } => text.len() / 4,
+            _ => 0,
+        });
         found.iter().flat_map(|v| flat(v)).any(|v| match self {
             Test::Any(list) => list.iter().any(|x| same(x, v)),
             Test::Except(list) => !v.is_null() && !list.iter().any(|x| same(x, v)),
@@ -448,6 +456,9 @@ fn flat(v: &Value) -> &[Value] {
 
 /// Values at a path such as `a.b`, `a[].b` or `a[0]`.
 pub fn values_at<'a>(p: &'a Payload, path: &str) -> Vec<&'a Value> {
+    if path.len() > 64 {
+        tick(path.len() / 16);
+    }
     if let Some(v) = p.get(path) {
         return vec![v];
     }
