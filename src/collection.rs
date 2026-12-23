@@ -1,10 +1,12 @@
 //! In-memory view of one collection. All durable state lives in the engine.
 use crate::column::Column;
 use crate::distance::Distance;
-use crate::filter::{Ctx, Filter, Indexes, Payload};
+use crate::filter::{Ctx, Doc, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
 use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
+use crate::packed::{pack, View};
+use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
@@ -17,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub static FREED: AtomicBool = AtomicBool::new(false);
 /// Up to this many candidates are checked and compared one by one.
 const FEW: usize = 10_000;
+/// A scan in the order of the ids reads this many payloads from files one by one.
+const SINGLE: usize = 500;
 /// Vectors waiting for the index are compared one by one, so a few are fine.
 const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
@@ -83,7 +87,7 @@ struct Multi {
 
 struct Slot {
     id: PointId,
-    payload: Payload,
+    payload: Place,
 }
 
 pub struct Inner {
@@ -91,12 +95,15 @@ pub struct Inner {
     pub generation: u64,
     ids: BTreeMap<PointId, u32>,
     slots: Vec<Option<Slot>>,
+    payloads: Payloads,
     dense: BTreeMap<String, Column>,
     sparse: BTreeMap<String, Sparse>,
     multi: BTreeMap<String, Multi>,
     indexes: Indexes,
     /// Slots whose payload was replaced. The indexes still have the old values too.
     replaced: Mask,
+    /// Payloads could not be read, so deleted points keep their room.
+    stuck: bool,
 }
 
 pub enum Change {
@@ -136,6 +143,8 @@ pub struct Test<'a> {
     numbers: Vec<Numbers<'a>>,
     /// There are no other conditions.
     only: bool,
+    /// Whether any condition looks at the payload.
+    reads: bool,
 }
 
 /// What the payload indexes say about a filter. Slots outside of the mask cannot pass.
@@ -153,6 +162,7 @@ impl Inner {
             generation: 0,
             ids: BTreeMap::new(),
             slots: Vec::new(),
+            payloads: Payloads::default(),
             dense: dense
                 .iter()
                 .filter(|(_, p)| !p.multi)
@@ -169,6 +179,7 @@ impl Inner {
                 .collect(),
             indexes: Indexes(HashMap::new(), HashMap::new()),
             replaced: Mask::default(),
+            stuck: false,
         }
     }
 
@@ -297,19 +308,29 @@ impl Inner {
     fn replace_payload(&mut self, slot: u32, p: Point) {
         self.unindex(slot);
         self.replaced.add(slot);
-        self.index(slot, &p.payload);
-        self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
+        let raw = pack(&p.payload);
+        self.index(slot, View::new(&raw));
+        let new = Slot { id: p.id, payload: self.payloads.put(&raw) };
+        if let Some(old) = self.slots[slot as usize].replace(new) {
+            self.payloads.free(old.payload);
+        }
     }
 
-    fn index(&mut self, slot: u32, payload: &Payload) {
+    fn index(&mut self, slot: u32, payload: View) {
         let Indexes(indexes, fields) = &mut self.indexes;
         indexes.iter_mut().for_each(|(path, i)| i.add(slot, payload, path, &fields[path]));
     }
 
     fn unindex(&mut self, slot: u32) {
         let Indexes(indexes, fields) = &mut self.indexes;
+        if !indexes.values().any(|i| i.scores.is_some()) {
+            return;
+        }
         if let Some(s) = &self.slots[slot as usize] {
-            indexes.iter_mut().for_each(|(path, i)| i.remove(slot, &s.payload, path, &fields[path]));
+            // The change is stored already, so it cannot fail any more.
+            let old = self.payloads.get(s.payload).map_err(|e| eprintln!("{e}")).ok();
+            let old = old.as_ref().map(Packed::view);
+            indexes.iter_mut().for_each(|(path, i)| i.remove(slot, old, path, &fields[path]));
         }
     }
 
@@ -317,18 +338,48 @@ impl Inner {
         &self.indexes.1
     }
 
-    /// Returns the settings that were replaced.
-    pub fn set_schema(&mut self, path: &str, field: Option<Field>) -> Option<Field> {
-        self.indexes.0.remove(path);
-        let Some(field) = field else { return self.indexes.1.remove(path) };
-        let mut index = FieldIndex::new(&field);
-        for (slot, s) in self.slots.iter().enumerate() {
-            if let Some(s) = s {
-                index.add(slot as u32, &s.payload, path, &field);
-            }
+    /// An index over all payloads, for `put_schema`. Nothing may change in between.
+    pub fn build_index(&self, path: &str, field: Field) -> Result<(Field, FieldIndex), String> {
+        let all = self.slots.iter().enumerate();
+        self.index_of(path, field, all.filter_map(|(slot, s)| Some((s.as_ref()?.payload, slot as u32))))
+    }
+
+    fn index_of(
+        &self,
+        path: &str,
+        field: Field,
+        all: impl Iterator<Item = (Place, u32)>,
+    ) -> Result<(Field, FieldIndex), String> {
+        let (mut index, mut failed) = (FieldIndex::new(&field), None);
+        self.payloads.each(all, &mut |slot, raw| match raw {
+            Ok(raw) => index.add(*slot, raw.view(), path, &field),
+            Err(e) => failed = Some(e),
+        });
+        failed.map_or(Ok((field, index)), Err)
+    }
+
+    /// Returns what was replaced.
+    pub fn put_schema(
+        &mut self,
+        path: &str,
+        new: Option<(Field, FieldIndex)>,
+    ) -> Option<(Field, FieldIndex)> {
+        let old = self.indexes.1.remove(path).zip(self.indexes.0.remove(path));
+        if let Some((field, index)) = new {
+            self.indexes.0.insert(path.to_string(), index);
+            self.indexes.1.insert(path.to_string(), field);
         }
-        self.indexes.0.insert(path.to_string(), index);
-        self.indexes.1.insert(path.to_string(), field)
+        old
+    }
+
+    pub fn set_schema(&mut self, path: &str, field: Option<Field>) {
+        let new = field.map(|f| self.build_index(path, f)).transpose();
+        // Without the index, filters read the payloads.
+        let new = new.unwrap_or_else(|e| {
+            eprintln!("no index for `{path}`: {e}");
+            None
+        });
+        self.put_schema(path, new);
     }
 
     /// Best `k` points by BM25 over a text field.
@@ -355,7 +406,9 @@ impl Inner {
 
     fn kill(&mut self, slot: u32) {
         self.unindex(slot);
-        self.slots[slot as usize] = None;
+        if let Some(old) = self.slots[slot as usize].take() {
+            self.payloads.free(old.payload);
+        }
         self.multi.values_mut().for_each(|x| x.vectors[slot as usize] = None);
         for s in self.sparse.values_mut() {
             if let Some((terms, _)) = s.vectors[slot as usize].take() {
@@ -368,8 +421,15 @@ impl Inner {
     }
 
     fn append(&mut self, p: Point) {
+        let raw = pack(&p.payload);
+        self.index(self.slots.len() as u32, View::new(&raw));
+        let payload = self.payloads.put(&raw);
+        self.append_slot(Slot { id: p.id, payload }, &p.vectors);
+    }
+
+    fn append_slot(&mut self, new: Slot, vectors: &[(String, Vector)]) {
         let slot = self.slots.len() as u32;
-        let find = |name: &str| p.vectors.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        let find = |name: &str| vectors.iter().find(|(n, _)| n == name).map(|(_, v)| v);
         for (name, d) in &mut self.dense {
             d.push(match find(name) {
                 Some(Vector::Dense(v)) => Some(v),
@@ -396,15 +456,14 @@ impl Inner {
                 _ => None,
             });
         }
-        self.index(slot, &p.payload);
-        self.ids.insert(p.id, slot);
-        self.slots.push(Some(Slot { id: p.id, payload: p.payload }));
+        self.ids.insert(new.id, slot);
+        self.slots.push(Some(new));
     }
 
     /// Drops the room taken by deleted points once they are the majority.
     pub fn compact(&mut self) {
         let dead = self.slots.len() - self.ids.len();
-        if dead < 5000 || dead < self.ids.len() {
+        if dead < 5000 || dead < self.ids.len() || self.stuck {
             return;
         }
         let multi = self.multi.iter().map(|(n, x)| (n.clone(), x.params.clone()));
@@ -412,12 +471,22 @@ impl Inner {
         let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
         let mut fresh = Inner::new(&dense, &sparse);
         fresh.generation = self.generation + 1;
-        for (path, field) in self.indexes.1.drain() {
-            fresh.set_schema(&path, Some(field));
+        for (path, field) in &self.indexes.1 {
+            let field = Field::new(&field.spec).expect("the settings were accepted before");
+            let all = self.ids.values().enumerate().map(|(new, old)| (self.place(*old), new as u32));
+            match self.index_of(path, field, all) {
+                Ok(index) => drop(fresh.put_schema(path, Some(index))),
+                Err(e) => {
+                    eprintln!("deleted points keep their room: {e}");
+                    self.stuck = true;
+                    return;
+                }
+            }
         }
-        for &slot in self.ids.values() {
-            fresh.append(self.point(slot));
+        for (&id, &slot) in &self.ids {
+            fresh.append_slot(Slot { id, payload: self.place(slot) }, &self.vectors(slot));
         }
+        fresh.payloads = std::mem::take(&mut self.payloads);
         *self = fresh;
         FREED.store(true, Ordering::Relaxed);
     }
@@ -430,8 +499,48 @@ impl Inner {
         self.slots[slot as usize].as_ref().expect("slot is live").id
     }
 
-    pub fn payload(&self, slot: u32) -> &Payload {
-        &self.slots[slot as usize].as_ref().expect("slot is live").payload
+    fn place(&self, slot: u32) -> Place {
+        self.slots[slot as usize].as_ref().expect("slot is live").payload
+    }
+
+    pub fn raw(&self, slot: u32) -> Packed<'_> {
+        readable(self.payloads.get(self.place(slot)))
+    }
+
+    pub fn payload(&self, slot: u32) -> Payload {
+        self.raw(slot).view().map()
+    }
+
+    /// Calls `f` with every payload, in any order.
+    pub fn each_payload(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, View)) {
+        let all = slots.map(|s| (self.place(s), s));
+        self.payloads.each(all, &mut |s, raw| f(*s, readable(raw).view()));
+    }
+
+    /// Payloads go to files in this directory, or stay in memory.
+    pub fn keep_payloads(&mut self, cache: Option<PathBuf>) {
+        self.payloads.keep_in(cache);
+    }
+
+    /// Payloads should be in files, but these cannot be written.
+    pub fn payloads_failed(&self) -> bool {
+        self.payloads.failed()
+    }
+
+    pub fn payload_job(&self) -> Option<Job> {
+        let all = self.slots.iter().enumerate();
+        self.payloads.job(all.filter_map(|(slot, s)| Some((slot as u32, s.as_ref()?.payload))))
+    }
+
+    /// Takes over the result of a job that began in the same generation.
+    pub fn payloads_moved(&mut self, moved: Option<Moved>) {
+        let slots = &mut self.slots;
+        self.payloads.finish(moved, |slot, change| {
+            if let Some(Some(s)) = slots.get_mut(slot as usize) {
+                change(&mut s.payload);
+            }
+        });
+        FREED.store(true, Ordering::Relaxed);
     }
 
     pub fn vector(&self, slot: u32, name: &str) -> Option<Vector> {
@@ -451,11 +560,24 @@ impl Inner {
     }
 
     pub fn point(&self, slot: u32) -> Point {
-        Point { id: self.id(slot), payload: self.payload(slot).clone(), vectors: self.vectors(slot) }
+        Point { id: self.id(slot), payload: self.payload(slot), vectors: self.vectors(slot) }
     }
 
     pub fn matches(&self, slot: u32, f: Option<&[&Filter]>) -> bool {
         let Some(s) = &self.slots[slot as usize] else { return false };
+        let Some(f) = f else { return true };
+        match self.payloads.in_memory(s.payload) {
+            Some(v) => self.fits(slot, &Doc::Here(v), f),
+            None => self.fits(slot, &Doc::Later(&|| self.raw(slot), Default::default()), f),
+        }
+    }
+
+    fn fits(&self, slot: u32, doc: &Doc, all: &[&Filter]) -> bool {
+        self.about(slot, |c| all.iter().all(|f| f.matches(doc, c)))
+    }
+
+    /// Calls `f` with what filters need besides the payload.
+    fn about(&self, slot: u32, f: impl Fn(&Ctx) -> bool) -> bool {
         let has = |name: &str| match self.dense.get(name) {
             Some(d) => d.present[slot as usize],
             None => {
@@ -463,8 +585,7 @@ impl Inner {
                     || self.multi.get(name).is_some_and(|x| x.vectors[slot as usize].is_some())
             }
         };
-        let ctx = Ctx { id: s.id, has_vector: &has, schema: &self.indexes.1 };
-        f.is_none_or(|all| all.iter().all(|f| f.matches(&s.payload, &ctx)))
+        f(&Ctx { id: self.id(slot), has_vector: &has, schema: &self.indexes.1 })
     }
 
     /// Lists that contain every slot that passes the filters, and maybe others.
@@ -481,8 +602,7 @@ impl Inner {
         slots.sort_unstable();
         slots.dedup();
         let (exact, test) = (self.exact(f).is_some(), self.test(f));
-        slots.retain(|s| self.passes(*s, &test, exact));
-        Some(slots)
+        Some(self.passing(slots.into_iter(), &test, exact))
     }
 
     fn exact(&self, f: &[&Filter]) -> Option<usize> {
@@ -504,23 +624,48 @@ impl Inner {
         for f in filters {
             only &= f.numbers(&self.indexes, &mut numbers);
         }
-        Test { filters, numbers, only }
+        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads()) }
+    }
+
+    /// Those of the slots that pass, ascending. Payloads in files are read together.
+    fn passing(&self, slots: impl Iterator<Item = u32>, f: &Test, exact: bool) -> Vec<u32> {
+        if !f.reads || !self.payloads.any_in_files() {
+            return slots.filter(|s| self.passes(*s, f, exact)).collect();
+        }
+        let (mut out, mut read) = (Vec::new(), Vec::new());
+        let unknown = slots.filter(|s| {
+            let known = if exact && !self.replaced.has(*s) {
+                Some(self.slots[*s as usize].is_some())
+            } else {
+                self.known(*s, f)
+            };
+            out.extend(known.filter(|yes| *yes).map(|_| *s));
+            let more = known.is_none();
+            more && !self.about(*s, |c| f.filters.iter().any(|f| f.rejects(c)))
+        });
+        self.each_payload(unknown, |s, v| read.extend(self.fits(s, &Doc::Here(v), f.filters).then_some(s)));
+        out.extend(read);
+        out.sort_unstable();
+        out
     }
 
     /// The same as `matches`, but reads the payload only if it has to.
     fn check(&self, s: u32, f: &Test) -> bool {
+        self.known(s, f).unwrap_or_else(|| self.matches(s, Some(f.filters)))
+    }
+
+    /// None if the payload has to be read.
+    fn known(&self, s: u32, f: &Test) -> Option<bool> {
         let mut only = f.only;
         for n in &f.numbers {
             match n.check(s) {
-                Some(false) => return false,
+                Some(false) => return Some(false),
                 Some(true) => {}
                 None => only = false,
             }
         }
-        if only {
-            return self.slots[s as usize].is_some();
-        }
-        self.matches(s, Some(f.filters))
+        let live = self.slots[s as usize].is_some();
+        (only || !live).then_some(live)
     }
 
     /// Share of points that pass, estimated from an even sample.
@@ -532,17 +677,9 @@ impl Inner {
             let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             ((x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 20) % total.max(1)
         });
-        let (mut n, mut hits) = (0.0, 0.0);
-        for s in sample.map(|s| s as u32).filter(|s| self.slots.get(*s as usize).is_some_and(Option::is_some))
-        {
-            n += 1.0;
-            hits += self.check(s, f) as u8 as f64;
-        }
-        if n > 0.0 {
-            hits / n
-        } else {
-            0.0
-        }
+        let live = |s: &u32| self.slots.get(*s as usize).is_some_and(Option::is_some);
+        let sample: Vec<u32> = sample.map(|s| s as u32).filter(live).collect();
+        self.passing(sample.iter().copied(), f, false).len() as f64 / sample.len().max(1) as f64
     }
 
     /// Matching points in id order.
@@ -559,7 +696,19 @@ impl Inner {
         }
         let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
         let all = self.ids.range((start, std::ops::Bound::Unbounded)).map(|(_, s)| *s);
-        Box::new(all.filter(move |s| self.matches(*s, f)))
+        let Some(filters) = f else { return Box::new(all) };
+        let (mut n, mut found) = (0, None);
+        let single = if self.payloads.any_in_files() { SINGLE } else { usize::MAX };
+        Box::new(all.filter(move |s| {
+            n += 1;
+            if n <= single {
+                return self.matches(*s, f);
+            }
+            // Payloads in files are in another order, so from here on all are read at once.
+            let total = self.slots.len();
+            let every = || self.passing(0..total as u32, &self.test(filters), false);
+            found.get_or_insert_with(|| Mask::new(total, &[&every()])).has(*s)
+        }))
     }
 
     pub fn allowed<'a>(
@@ -570,8 +719,11 @@ impl Inner {
     ) -> Allowed<'a> {
         let keep = |s: &u32| !without.contains(s);
         if let Some(set) = among {
-            let mut slots: Vec<u32> =
-                set.iter().copied().filter(|s| keep(s) && self.matches(*s, f)).collect();
+            let live = |s: &u32| keep(s) && self.slots[*s as usize].is_some();
+            let mut slots: Vec<u32> = set.iter().copied().filter(live).collect();
+            if let Some(f) = f {
+                slots = self.passing(slots.into_iter(), &self.test(f), false);
+            }
             slots.sort_unstable();
             return Allowed::Few(slots);
         }
@@ -592,7 +744,7 @@ impl Inner {
         // Walking the graph works well unless hardly any point passes.
         if share < 0.02 {
             let all = 0..total as u32;
-            return Allowed::Few(all.filter(|s| keep(s) && self.check(*s, &test)).collect());
+            return Allowed::Few(self.passing(all.filter(keep), &test, false));
         }
         // Reading the payload of every point on the way is slow, so the indexes reject
         // most of them first. If many pass, only exact lists save enough.
@@ -616,6 +768,18 @@ impl Inner {
     fn candidates<'a>(&'a self, allowed: &'a Allowed, from: usize) -> Box<dyn Iterator<Item = u32> + 'a> {
         match allowed {
             Allowed::Few(slots) => Box::new(slots.iter().copied()),
+            // Many payloads in files are read together.
+            Allowed::Check(Some(f), without, l)
+                if f.reads
+                    && !f.only
+                    && self.slots.len() - from > 2 * SINGLE
+                    && self.payloads.any_in_files() =>
+            {
+                let (all, exact) =
+                    (from as u32..self.slots.len() as u32, l.as_ref().is_some_and(|l| l.exact));
+                let may = all.filter(|s| l.as_ref().is_none_or(|l| l.mask.has(*s)) && !without.contains(s));
+                Box::new(self.passing(may, f, exact).into_iter())
+            }
             Allowed::Check(..) => {
                 Box::new((from as u32..self.slots.len() as u32).filter(|s| self.is_allowed(*s, allowed)))
             }
@@ -1007,6 +1171,11 @@ enum Raw<'a> {
     Sparse(&'a [u32], &'a [f32]),
 }
 
+fn readable<'a>(raw: Read<'a>) -> Packed<'a> {
+    // As for vectors: the request fails, and the log says why.
+    raw.unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn check(expected: usize, got: usize) -> ApiResult<()> {
     if expected == got {
         return Ok(());
@@ -1264,7 +1433,7 @@ mod tests {
                     let total = c.slots.len();
                     let allowed = match way {
                         "payload" => Allowed::Check(
-                            Some(Test { filters: &f, numbers: vec![], only: false }),
+                            Some(Test { filters: &f, numbers: vec![], only: false, reads: true }),
                             &none,
                             None,
                         ),
@@ -1298,7 +1467,14 @@ mod tests {
     /// What the indexes say has to be the same as reading every payload.
     #[test]
     fn indexes_agree_with_payloads() {
+        agree(None);
+        let dir = tempfile::tempdir().unwrap();
+        agree(Some(dir.path().to_path_buf()));
+    }
+
+    fn agree(cache: Option<PathBuf>) {
         let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+        c.keep_payloads(cache.clone());
         for (f, kind) in
             [("n", "integer"), ("x", "float"), ("k", "keyword"), ("b", "bool"), ("t", "datetime")]
         {
@@ -1326,6 +1502,21 @@ mod tests {
             c.apply(if step % 3 == 0 { Change::Payload(point) } else { Change::Put(point) });
         }
         assert!(c.slots.len() > c.ids.len());
+        assert_eq!(c.payloads.any_in_files(), cache.is_some());
+        let parse = |f: Value| Filter::parse(Some(&f)).unwrap().unwrap();
+        let ids = json!({"must": [{"has_id": [1, 2, 3, 700]}, {"key": "b", "match": {"value": true}}]});
+        for f in [
+            ids,
+            json!({"must": [{"key": "missing", "match": {"value": 1}}]}),
+            json!({"must_not": [{"is_empty": {"key": "x"}}]}),
+        ] {
+            let f = parse(f);
+            let right: HashSet<u32> =
+                c.ids.values().copied().filter(|s| c.matches(*s, Some(&[&f]))).collect();
+            assert_eq!(c.scan(None, Some(&[&f])).collect::<HashSet<_>>(), right);
+            let found = c.passing(0..c.slots.len() as u32, &c.test(&[&f]), false);
+            assert_eq!(found.into_iter().collect::<HashSet<_>>(), right);
+        }
         let (mut some, mut trusted) = (0, 0);
         for _ in 0..4000 {
             let mut one = || match pick(5) {
@@ -1366,6 +1557,35 @@ mod tests {
             trusted += c.exact(&all).is_some() as usize;
         }
         assert!(some > 2000 && trusted > 1000, "{some} {trusted}");
+    }
+
+    /// The numbers of the slots change, the payloads and what the indexes say do not.
+    #[test]
+    fn deleted_points_give_their_room_back() {
+        let dir = tempfile::tempdir().unwrap();
+        for cache in [None, Some(dir.path().to_path_buf())] {
+            let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+            c.keep_payloads(cache);
+            c.set_schema("k", Some(Field::new(&json!("integer")).unwrap()));
+            let put = |c: &mut Inner, i: u64| {
+                let payload = serde_json::from_value(json!({"k": i % 7, "i": i})).unwrap();
+                c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors: vec![] }));
+            };
+            (0..12_000).for_each(|i| put(&mut c, i));
+            (0..12_000).filter(|i| i % 5 > 0).for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
+            c.compact();
+            assert_eq!((c.slots.len(), c.generation), (2400, 1));
+            (12_000..12_100).for_each(|i| put(&mut c, i));
+            for (id, slot) in &c.ids {
+                let PointId::Num(i) = id else { panic!() };
+                assert_eq!(Value::Object(c.payload(*slot)), json!({"k": i % 7, "i": i}));
+            }
+            let f = Filter::parse(Some(&json!({"must": [{"key": "k", "match": {"value": 3}}]})))
+                .unwrap()
+                .unwrap();
+            let right: Vec<u32> = c.ids.values().copied().filter(|s| c.matches(*s, Some(&[&f]))).collect();
+            assert_eq!(c.narrow(&[&f], usize::MAX).unwrap(), right);
+        }
     }
 
     /// Everything around the query is rejected, and what may be found is far away.

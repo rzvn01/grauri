@@ -2,7 +2,7 @@
 use crate::access::{only_reads, Access};
 use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};
-use crate::db::{Collection, Db, Mode, Selector, Update};
+use crate::db::{payloads_on_disk, Collection, Db, Mode, Selector, Update};
 use crate::filter::Filter;
 use crate::query::{self, Shape};
 use crate::snapshot;
@@ -117,11 +117,18 @@ fn info(c: &Collection) -> Value {
         .collect();
     let mut params = json!({
         "vectors": or(&g["vectors"], json!({})), "shard_number": 1, "replication_factor": 1,
-        "write_consistency_factor": 1, "on_disk_payload": false});
+        "write_consistency_factor": 1, "on_disk_payload": payloads_on_disk(g)});
+    if g["payload"].is_object() {
+        params["payload"] = g["payload"].clone();
+    }
     if !g["sparse_vectors"].is_null() {
         params["sparse_vectors"] = g["sparse_vectors"].clone();
     }
-    let warnings: Vec<_> = ignored_settings(g).into_iter().map(|m| json!({"message": m})).collect();
+    let failed = inner.payloads_failed().then(|| {
+        "on_disk_payload: the cache directory cannot be written, so payloads are in memory".to_string()
+    });
+    let warnings: Vec<_> =
+        ignored_settings(g).into_iter().chain(failed).map(|m| json!({"message": m})).collect();
     json!({
         "status": "green", "optimizer_status": "ok", "warnings": warnings,
         "points_count": inner.len(), "indexed_vectors_count": inner.indexed(), "segments_count": 1,
@@ -227,7 +234,10 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
                 return Err(bad("changing the `modifier` of a sparse vector is not supported"));
             }
             let keep = ["hnsw_config", "quantization_config", "metadata", "vectors"];
-            let new = keep.iter().map(|k| (k.to_string(), body[*k].clone())).collect();
+            let mut new: Map<_, _> = keep.iter().map(|k| (k.to_string(), body[*k].clone())).collect();
+            for k in ["on_disk_payload", "payload"] {
+                new.insert(k.into(), body["params"][k].clone());
+            }
             db.change_settings(c, &Value::Object(new))?;
             json!(true)
         }

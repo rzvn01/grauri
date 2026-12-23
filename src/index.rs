@@ -1,6 +1,7 @@
 //! Payload indexes. They only suggest candidates: entries of changed or deleted
 //! points stay behind, so every candidate is checked against its real payload.
-use crate::filter::{inside, parse_date, values_at, Payload, Test};
+use crate::filter::{inside, parse_date, Test};
+use crate::packed::View;
 use crate::text::{Analyzer, Scores, Use};
 use crate::types::ApiResult;
 use serde_json::Value;
@@ -47,14 +48,9 @@ impl Field {
     }
 }
 
-pub fn field_terms(payload: &Payload, path: &str, a: &Analyzer) -> Vec<String> {
-    let mut out = Vec::new();
-    for v in values_at(payload, path) {
-        for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
-            out.extend(v.as_str().map(|s| a.terms(s, Use::Document)).unwrap_or_default());
-        }
-    }
-    out
+fn field_terms(payload: View, path: &str, a: &Analyzer) -> Vec<String> {
+    let all = payload.at(path).into_iter().flat_map(View::each);
+    all.filter_map(View::as_str).flat_map(|s| a.terms(s, Use::Document)).collect()
 }
 
 pub struct FieldIndex {
@@ -157,7 +153,7 @@ impl<'a> Found<'a> {
     }
 }
 
-fn whole(v: &Value) -> Option<i64> {
+fn whole(v: &serde_json::Number) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && x.abs() < 9e15).map(|x| x as i64))
 }
 
@@ -173,13 +169,14 @@ impl FieldIndex {
         }
     }
 
-    pub fn remove(&mut self, slot: u32, payload: &Payload, path: &str, field: &Field) {
+    /// Without the payload, some words count as more common than they are.
+    pub fn remove(&mut self, slot: u32, payload: Option<View>, path: &str, field: &Field) {
         if let (Some(s), Some(a)) = (&mut self.scores, &field.analyzer) {
-            s.remove(slot, &field_terms(payload, path, a));
+            s.remove(slot, &payload.map(|p| field_terms(p, path, a)).unwrap_or_default());
         }
     }
 
-    pub fn add(&mut self, slot: u32, payload: &Payload, path: &str, field: &Field) {
+    pub fn add(&mut self, slot: u32, payload: View, path: &str, field: &Field) {
         if let Some(a) = &field.analyzer {
             let terms = field_terms(payload, path, a);
             if let Some(s) = &mut self.scores {
@@ -197,14 +194,10 @@ impl FieldIndex {
             self.single.resize(self.single.len().max(slot as usize + 1), ASK);
             self.single[slot as usize] = NONE;
         }
-        for v in values_at(payload, path) {
-            for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
-                self.add_value(slot, v);
-            }
-        }
+        payload.at(path).into_iter().flat_map(View::each).for_each(|v| self.add_value(slot, v));
     }
 
-    fn add_value(&mut self, slot: u32, v: &Value) {
+    fn add_value(&mut self, slot: u32, v: View) {
         let push = |l: &mut Vec<u32>| {
             if l.last() != Some(&slot) {
                 l.push(slot);
@@ -213,7 +206,7 @@ impl FieldIndex {
         let number = match self.kind.as_str() {
             "integer" | "float" => v.as_f64(),
             "datetime" => v.as_str().and_then(parse_date),
-            "geo" => v.get("lat").and_then(Value::as_f64),
+            "geo" => v.get("lat").and_then(View::as_f64),
             _ => None,
         };
         if let Some(x) = number {
@@ -222,7 +215,7 @@ impl FieldIndex {
             }
             push(self.order.entry(Num(x)).or_default());
         }
-        if let Some(k) = self.key(v) {
+        if let Some(k) = self.key_of(v) {
             push(self.exact.entry(k).or_default());
         }
     }
@@ -245,7 +238,16 @@ impl FieldIndex {
         match (self.kind.as_str(), v) {
             ("keyword" | "uuid", Value::String(s)) => Some(Key::Text(s.as_str().into())),
             ("bool", Value::Bool(b)) => Some(Key::Bool(*b)),
-            ("integer", Value::Number(_)) => whole(v).map(Key::Int),
+            ("integer", Value::Number(n)) => whole(n).map(Key::Int),
+            _ => None,
+        }
+    }
+
+    fn key_of(&self, v: View) -> Option<Key> {
+        match self.kind.as_str() {
+            "keyword" | "uuid" => v.as_str().map(|s| Key::Text(s.into())),
+            "bool" => v.as_bool().map(Key::Bool),
+            "integer" => v.as_number().as_ref().and_then(whole).map(Key::Int),
             _ => None,
         }
     }

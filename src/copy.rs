@@ -112,6 +112,7 @@ fn settings(info: &Value) -> Value {
         ("vectors", &params["vectors"]),
         ("sparse_vectors", &params["sparse_vectors"]),
         ("on_disk_payload", &params["on_disk_payload"]),
+        ("payload", &params["payload"]),
         ("hnsw_config", &config["hnsw_config"]),
         ("quantization_config", &config["quantization_config"]),
         ("metadata", &config["metadata"]),

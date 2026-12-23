@@ -237,11 +237,24 @@ fn point_key(number: u64, id: PointId) -> Vec<u8> {
     k
 }
 
+/// Whether payloads are kept in files. The newer of the two settings comes first.
+pub fn payloads_on_disk(config: &Value) -> bool {
+    match config["payload"]["memory"].as_str() {
+        Some(place) => place == "cold",
+        None => config["on_disk_payload"] == json!(true),
+    }
+}
+
+fn payload_cache(config: &Value, cache: &Path) -> Option<PathBuf> {
+    payloads_on_disk(config).then(|| cache.to_path_buf())
+}
+
 impl Collection {
     fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
         let (mut dense, sparse) = parse_config(&meta["config"])?;
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
         let mut inner = Inner::new(&dense, &sparse);
+        inner.keep_payloads(payload_cache(&meta["config"], cache));
         for (k, v) in meta["schema"].as_object().into_iter().flatten() {
             inner.set_schema(k, Some(Field::new(v)?));
         }
@@ -296,6 +309,17 @@ impl Collection {
             None => name.into(),
         })
     }
+}
+
+fn check_payload_settings(v: &Value) -> ApiResult<()> {
+    if !v["on_disk_payload"].is_null() && !v["on_disk_payload"].is_boolean() {
+        return Err(bad("`on_disk_payload` must be true or false"));
+    }
+    let place = &v["payload"]["memory"];
+    if !place.is_null() && !["cold", "cached"].contains(&place.as_str().unwrap_or_default()) {
+        return Err(bad("`memory` of the payload must be `cold` or `cached`"));
+    }
+    Ok(())
 }
 
 /// Index settings are merged, others replaced.
@@ -753,6 +777,9 @@ impl Db {
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
             return Err(bad("the settings would be larger than 4 MB"));
         }
+        if ops.iter().any(|op| matches!(op, Op::Put(_, v) if v.len() > 1 << 30)) {
+            return Err(bad("a point may have at most 1 GB"));
+        }
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
             self.check_room(&engine)?;
         }
@@ -859,9 +886,10 @@ impl Db {
         let mut inner = c.inner.write();
         inner.change_names(&dense, &sparse);
         inner.change_index(&dense);
+        inner.keep_payloads(payload_cache(&meta["config"], &self.cache));
         let new = meta["schema"].as_object().cloned().unwrap_or_default();
         let gone: Vec<String> = inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
-        gone.iter().for_each(|field| drop(inner.set_schema(field, None)));
+        gone.iter().for_each(|field| inner.set_schema(field, None));
         for (field, spec) in &new {
             if inner.schema().get(field).is_none_or(|f| f.spec != *spec) {
                 inner.set_schema(field, Some(Field::new(spec).map_err(|_| damaged(k))?));
@@ -908,6 +936,7 @@ impl Db {
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
         check_name(name)?;
         check_depth(&[&config])?;
+        check_payload_settings(&config)?;
         let mut last = self.admin.lock();
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
@@ -922,6 +951,7 @@ impl Db {
     /// Stores new settings. Searches wait while vectors get other codes. The index is built again if they concern it.
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
+        check_payload_settings(new)?;
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let old = c.config.read().clone();
@@ -947,13 +977,17 @@ impl Db {
         }
         check_depth(&[&config])?;
         let (dense, _) = parse_config(&config)?;
+        let cache = payload_cache(&config, &self.cache);
         *c.config.write() = config;
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
             *c.config.write() = old;
             return Err(e);
         }
-        c.inner.write().change_index(&dense);
+        let mut inner = c.inner.write();
+        inner.change_index(&dense);
+        // The payloads that exist follow in the background.
+        inner.keep_payloads(cache);
         Ok(())
     }
 
@@ -1304,10 +1338,13 @@ impl Db {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
-        let old = c.inner.write().set_schema(field, new);
+        // Searches go on while the index is built. Changes wait for the lock above.
+        let new = new.map(|f| c.inner.read().build_index(field, f)).transpose();
+        let new = new.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?;
+        let old = c.inner.write().put_schema(field, new);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
-            c.inner.write().set_schema(field, old);
+            c.inner.write().put_schema(field, old);
             return Err(e);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
@@ -1351,6 +1388,27 @@ impl Db {
             inner.compact();
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Moves payloads between memory and files, and saves room. Searches and changes go on.
+fn payloads(c: &Collection) {
+    loop {
+        let (job, generation) = {
+            let inner = c.inner.read();
+            (inner.payload_job(), inner.generation)
+        };
+        let Some(job) = job else { return };
+        let moved = job.run();
+        loop {
+            if let Some(mut inner) = c.inner.try_write_for(Duration::from_millis(5)) {
+                if inner.generation == generation {
+                    inner.payloads_moved(moved);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -1403,6 +1461,7 @@ fn index_loop(db: Weak<Db>) {
                     }
                 }
             }
+            payloads(&c);
             // Waiting for the lock would hold up new searches behind a long one.
             if !c.inner.try_write().is_some_and(|mut inner| inner.index_reserve()) {
                 continue;

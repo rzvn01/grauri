@@ -2,9 +2,12 @@
 //! any data is read.
 use crate::index::{Field, FieldIndex, Found, Numbers};
 use crate::limits::tick;
+use crate::packed::View;
+use crate::payloads::Raw;
 use crate::text::{Analyzer, Use};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 pub type Payload = Map<String, Value>;
@@ -55,6 +58,22 @@ pub struct Ctx<'a> {
     pub id: PointId,
     pub has_vector: &'a dyn Fn(&str) -> bool,
     pub schema: &'a HashMap<String, Field>,
+}
+
+/// What a filter looks at.
+pub enum Doc<'a> {
+    Here(View<'a>),
+    /// Read only if a condition needs it.
+    Later(&'a dyn Fn() -> Raw<'a>, OnceCell<Raw<'a>>),
+}
+
+impl Doc<'_> {
+    fn view(&self) -> View<'_> {
+        match self {
+            Doc::Here(v) => *v,
+            Doc::Later(read, raw) => raw.get_or_init(read).view(),
+        }
+    }
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -132,7 +151,22 @@ impl Filter {
         })
     }
 
-    pub fn matches(&self, p: &Payload, c: &Ctx) -> bool {
+    /// Whether any condition looks at the payload.
+    pub fn reads(&self) -> bool {
+        let some = self.min_should.iter().flat_map(|m| &m.0);
+        self.must.iter().chain(&self.should).chain(&self.must_not).chain(some).any(Cond::reads)
+    }
+
+    /// If a condition that needs no payload already fails.
+    pub fn rejects(&self, c: &Ctx) -> bool {
+        tick(1);
+        self.must.iter().any(|x| match x {
+            Cond::Sub(f) => f.rejects(c),
+            x => !x.reads() && !x.matches(&Doc::Here(View::nothing()), c),
+        })
+    }
+
+    pub fn matches(&self, p: &Doc, c: &Ctx) -> bool {
         tick(1 + self.must.len() + self.must_not.len() + self.should.len());
         self.must.iter().all(|x| x.matches(p, c))
             && !self.must_not.iter().any(|x| x.matches(p, c))
@@ -190,6 +224,14 @@ impl Filter {
 }
 
 impl Cond {
+    fn reads(&self) -> bool {
+        match self {
+            Cond::Sub(f) => f.reads(),
+            Cond::HasId(_) | Cond::HasVector(_) | Cond::Slice { .. } => false,
+            _ => true,
+        }
+    }
+
     fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
         match self {
             Cond::Field(key, test) => indexes.0.get(key).map_or(Found::Unknown, |i| {
@@ -255,28 +297,23 @@ impl Cond {
         Ok(Cond::Field(key, Test::parse(kind, x)?))
     }
 
-    fn matches(&self, p: &Payload, c: &Ctx) -> bool {
+    fn matches(&self, p: &Doc, c: &Ctx) -> bool {
         match self {
             Cond::Field(key, test) => {
-                test.matches(&values_at(p, key), c.schema.get(key).and_then(|f| f.analyzer.as_ref()))
+                test.matches(&p.view().at(key), c.schema.get(key).and_then(|f| f.analyzer.as_ref()))
             }
-            Cond::IsEmpty(key) => values_at(p, key).iter().all(|v| match v {
-                Value::Null => true,
-                Value::Array(a) => a.is_empty(),
-                _ => false,
-            }),
-            Cond::IsNull(key) => values_at(p, key).iter().any(|v| match v {
-                Value::Null => true,
-                Value::Array(a) => a.iter().any(Value::is_null),
-                _ => false,
-            }),
+            Cond::IsEmpty(key) => {
+                let empty = |v: View| v.as_list().is_some_and(|mut list| list.next().is_none());
+                p.view().at(key).into_iter().all(|v| v.is_null() || empty(v))
+            }
+            Cond::IsNull(key) => p.view().at(key).into_iter().any(|v| v.each().any(View::is_null)),
             Cond::HasId(ids) => ids.contains(&c.id),
             Cond::HasVector(name) => (c.has_vector)(name),
             Cond::Slice { total, index } => hash(c.id) % total == *index,
-            Cond::Nested(key, f) => values_at(p, key).iter().flat_map(|v| flat(v)).any(|v| match v {
-                Value::Object(o) => f.matches(o, c),
-                _ => false,
-            }),
+            Cond::Nested(key, f) => {
+                let all = p.view().at(key).into_iter().flat_map(View::each);
+                all.into_iter().any(|v| v.is_object() && f.matches(&Doc::Here(v), c))
+            }
             Cond::Sub(f) => f.matches(p, c),
         }
     }
@@ -300,6 +337,10 @@ pub fn inside(b: &[Option<f64>; 4], x: f64) -> bool {
 }
 
 fn geo(v: &Value) -> Option<(f64, f64)> {
+    Some((v.get("lat")?.as_f64()?, v.get("lon")?.as_f64()?))
+}
+
+fn place(v: View) -> Option<(f64, f64)> {
     Some((v.get("lat")?.as_f64()?, v.get("lon")?.as_f64()?))
 }
 
@@ -366,13 +407,9 @@ impl Test {
         })
     }
 
-    fn matches(&self, found: &[&Value], analyzer: Option<&Analyzer>) -> bool {
+    fn matches(&self, found: &[View], analyzer: Option<&Analyzer>) -> bool {
         if let Test::Count(b) = self {
-            let count = |v: &&Value| match v {
-                Value::Null => 0.0,
-                Value::Array(a) => a.len() as f64,
-                _ => 1.0,
-            };
+            let count = |v: &View| if v.is_null() { 0.0 } else { v.each().count() as f64 };
             return if found.is_empty() { inside(b, 0.0) } else { found.iter().any(|v| inside(b, count(v))) };
         }
         // Such conditions can be long themselves.
@@ -382,9 +419,9 @@ impl Test {
             Test::Text { text, .. } => text.len() / 4,
             _ => 0,
         });
-        found.iter().flat_map(|v| flat(v)).any(|v| match self {
-            Test::Any(list) => list.iter().any(|x| same(x, v)),
-            Test::Except(list) => !v.is_null() && !list.iter().any(|x| same(x, v)),
+        found.iter().flat_map(|v| v.each()).any(|v| match self {
+            Test::Any(list) => list.iter().any(|x| v.is(x)),
+            Test::Except(list) => !v.is_null() && !list.iter().any(|x| v.is(x)),
             Test::Text { text, any, phrase } => v.as_str().is_some_and(|s| match analyzer {
                 Some(a) => {
                     let want = a.terms(text, Use::Filter);
@@ -405,17 +442,17 @@ impl Test {
             Test::Prefix(t) => v.as_str().is_some_and(|s| s.starts_with(t.as_str())),
             Test::Substring(t) => v.as_str().is_some_and(|s| s.contains(t.as_str())),
             Test::Polygon(rings) => {
-                geo(v).is_some_and(|p| within(&rings[0], p) && !rings[1..].iter().any(|r| within(r, p)))
+                place(v).is_some_and(|p| within(&rings[0], p) && !rings[1..].iter().any(|r| within(r, p)))
             }
             Test::Range(b) => v.as_f64().is_some_and(|x| inside(b, x)),
             Test::Dates(b) => v.as_str().and_then(parse_date).is_some_and(|x| inside(b, x)),
-            Test::Box { left, right, top, bottom } => geo(v).is_some_and(|(lat, lon)| {
+            Test::Box { left, right, top, bottom } => place(v).is_some_and(|(lat, lon)| {
                 let across =
                     if left <= right { lon > *left && lon < *right } else { lon > *left || lon < *right };
                 lat < *top && lat > *bottom && across
             }),
             Test::Radius { lat, lon, meters } => {
-                geo(v).is_some_and(|(a, b)| haversine(*lat, *lon, a, b) < *meters)
+                place(v).is_some_and(|(a, b)| haversine(*lat, *lon, a, b) < *meters)
             }
             Test::Count(_) => false,
         })
@@ -436,63 +473,4 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let half = |d: f64| (d / 2.0).sin().powi(2);
     let a = half(p2 - p1) + p1.cos() * p2.cos() * half((lon2 - lon1).to_radians());
     2.0 * 6_371_008.8 * a.sqrt().min(1.0).asin()
-}
-
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            x == y || (x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64()
-        }
-        _ => a == b,
-    }
-}
-
-fn flat(v: &Value) -> &[Value] {
-    match v {
-        Value::Array(a) => a,
-        one => std::slice::from_ref(one),
-    }
-}
-
-/// Values at a path such as `a.b`, `a[].b` or `a[0]`.
-pub fn values_at<'a>(p: &'a Payload, path: &str) -> Vec<&'a Value> {
-    if path.len() > 64 {
-        tick(path.len() / 16);
-    }
-    if let Some(v) = p.get(path) {
-        return vec![v];
-    }
-    let mut parts = path.split('.');
-    let mut now: Vec<&Value> = Vec::new();
-    let (name, index) = split_index(parts.next().unwrap_or(""));
-    if let Some(v) = p.get(name.trim_matches('"')) {
-        pick(v, index, &mut now);
-    }
-    for part in parts {
-        let (name, index) = split_index(part);
-        let mut next = Vec::new();
-        for v in now {
-            if let Some(v) = v.get(name.trim_matches('"')) {
-                pick(v, index, &mut next);
-            }
-        }
-        now = next;
-    }
-    now
-}
-
-fn split_index(part: &str) -> (&str, Option<&str>) {
-    match part.strip_suffix(']').and_then(|p| p.split_once('[')) {
-        Some((name, index)) => (name, Some(index)),
-        None => (part, None),
-    }
-}
-
-fn pick<'a>(v: &'a Value, index: Option<&str>, out: &mut Vec<&'a Value>) {
-    match (index, v) {
-        (None, v) => out.push(v),
-        (Some(""), Value::Array(a)) => out.extend(a),
-        (Some(i), Value::Array(a)) => out.extend(i.parse().ok().and_then(|i: usize| a.get(i))),
-        _ => {}
-    }
 }

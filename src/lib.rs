@@ -20,6 +20,8 @@ mod hnsw;
 mod index;
 pub mod limits;
 pub mod models;
+mod packed;
+mod payloads;
 mod query;
 pub mod relay;
 pub mod s3;

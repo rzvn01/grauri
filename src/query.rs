@@ -1,9 +1,10 @@
 //! Read requests: search, hybrid queries, scrolling, groups and facets.
 use crate::collection::{average, Allowed, Inner, SearchParams};
 use crate::db::Db;
-use crate::filter::{parse_date, values_at, Filter};
+use crate::filter::{parse_date, Filter};
 use crate::formula::{Expr, Row};
 use crate::limits::{spend, weight};
+use crate::packed::View;
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use serde_json::{json, Map, Value};
@@ -62,7 +63,7 @@ impl Shape {
     pub fn point(&self, inner: &Inner, slot: u32) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("id".into(), inner.id(slot).json());
-        let p = inner.payload(slot);
+        let raw = std::cell::LazyCell::new(|| inner.raw(slot));
         let keys = |v: &Value| -> Vec<String> {
             crate::limits::tick(v.as_array().map_or(0, Vec::len));
             v.as_array().into_iter().flatten().filter_map(|x| Some(x.as_str()?.to_string())).collect()
@@ -70,10 +71,10 @@ impl Shape {
         let include = |keys: Vec<String>| {
             let mut out = Map::new();
             for k in keys {
-                let found = values_at(p, &k);
+                let found: Vec<Value> = raw.view().at(&k).into_iter().map(View::value).collect();
                 if let Some(v) = found.first() {
                     // Many spellings can mean the same value.
-                    spend(found.iter().map(|v| weight(v)).sum());
+                    spend(found.iter().map(weight).sum());
                     let v = if k.contains("[]") { json!(found) } else { (*v).clone() };
                     let parts: Vec<&str> = k.split('.').map(|x| x.trim_end_matches("[]")).collect();
                     let mut now = &mut out;
@@ -95,11 +96,11 @@ impl Shape {
             Value::Array(_) => Some(include(keys(&self.payload))),
             Value::Object(o) if o.contains_key("include") => Some(include(keys(&o["include"]))),
             Value::Object(o) if o.contains_key("exclude") => {
-                let mut left = p.clone();
+                let mut left = raw.view().map();
                 keys(&o["exclude"]).iter().for_each(|k| crate::db::remove_at(&mut left, k));
                 Some(left)
             }
-            _ => Some(p.clone()),
+            _ => Some(raw.view().map()),
         };
         spend(300);
         if let Some(p) = payload {
@@ -268,25 +269,21 @@ fn order_by(
 ) -> ApiResult<Vec<(u32, Value)>> {
     let key = spec.as_str().or(spec["key"].as_str()).ok_or_else(|| bad("order_by needs a key"))?;
     let desc = spec["direction"].as_str() == Some("desc");
-    let number = |v: &Value| v.as_f64().or_else(|| parse_date(v.as_str()?));
     let from = match &spec["start_from"] {
         Value::Null => None,
-        v => Some(number(v).ok_or_else(|| bad("invalid `start_from`"))?),
+        v => Some(v.as_f64().or_else(|| parse_date(v.as_str()?)).ok_or_else(|| bad("invalid `start_from`"))?),
     };
     let mut rows: Vec<(f64, u32, Value)> = Vec::new();
-    for slot in inner.scan(None, filter) {
-        for v in values_at(inner.payload(slot), key) {
-            let list = v.as_array().map_or(std::slice::from_ref(v), |a| a);
-            for v in list {
-                let Some(x) = number(v) else { continue };
-                if from.is_none_or(|f| if desc { x <= f } else { x >= f }) {
-                    let shown = if v.is_string() { json!((x * 1e6) as i64) } else { v.clone() };
-                    spend(56 + if shown.is_string() { weight(&shown) } else { 0 });
-                    rows.push((x, slot, shown));
-                }
+    inner.each_payload(inner.scan(None, filter), |slot, p| {
+        for v in p.at(key).into_iter().flat_map(View::each) {
+            let Some(x) = v.as_f64().or_else(|| parse_date(v.as_str()?)) else { continue };
+            if from.is_none_or(|f| if desc { x <= f } else { x >= f }) {
+                let shown = if v.as_str().is_some() { json!((x * 1e6) as i64) } else { v.value() };
+                spend(56);
+                rows.push((x, slot, shown));
             }
         }
-    }
+    });
     rows.sort_by(|a, b| {
         let by = a.0.total_cmp(&b.0).then_with(|| inner.id(a.1).cmp(&inner.id(b.1)));
         if desc {
@@ -500,8 +497,9 @@ impl<'a> Request<'a> {
                     lists.iter().map(|l| l.iter().copied().collect()).collect();
                 let mut out = Vec::new();
                 for &s in among.iter().filter(|s| !without.contains(s) && inner.matches(**s, all)) {
+                    let raw = inner.raw(s);
                     let row = Row {
-                        payload: inner.payload(s),
+                        payload: raw.view(),
                         scores: &|i| by_slot.get(i)?.get(&s).copied(),
                         matches: &|f| inner.matches(s, Some(&[f])),
                         defaults: &defaults,
@@ -831,8 +829,8 @@ fn grouped(inner: &Inner, body: &Value) -> ApiResult<Value> {
         let mut order: Vec<Value> = Vec::new();
         let mut members: HashMap<String, Scored> = HashMap::new();
         for h in &found {
-            for v in values_at(inner.payload(h.0), key) {
-                for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
+            for v in inner.raw(h.0).view().at(key) {
+                for v in v.each().map(View::value) {
                     if !(v.is_string() || v.is_i64() || v.is_u64()) {
                         continue;
                     }
@@ -902,21 +900,22 @@ pub fn facet(inner: &Inner, body: &Value) -> ApiResult<Value> {
     let f = Filter::parse(body.get("filter"))?;
     let f = f.as_ref().map(|f| vec![f]);
     let mut counts: BTreeMap<String, (Value, usize)> = BTreeMap::new();
-    for s in inner.scan(None, f.as_deref()) {
+    inner.each_payload(inner.scan(None, f.as_deref()), |_, p| {
         let mut seen = HashSet::new();
-        for v in values_at(inner.payload(s), key) {
-            for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
-                if (v.is_string() || v.is_i64() || v.is_u64() || v.is_boolean()) && seen.insert(v.to_string())
-                {
-                    let new = || {
-                        spend(150 + 2 * weight(v));
-                        (v.clone(), 0)
-                    };
-                    counts.entry(v.to_string()).or_insert_with(new).1 += 1;
-                }
+        for v in p.at(key).into_iter().flat_map(View::each) {
+            if v.is_object() || v.is_null() {
+                continue;
+            }
+            let v = v.value();
+            if (v.is_string() || v.is_i64() || v.is_u64() || v.is_boolean()) && seen.insert(v.to_string()) {
+                let new = || {
+                    spend(150 + 2 * weight(&v));
+                    (v.clone(), 0)
+                };
+                counts.entry(v.to_string()).or_insert_with(new).1 += 1;
             }
         }
-    }
+    });
     let mut rows: Vec<_> = counts.into_values().collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.1));
     rows.truncate(count_of(body, "limit", 10)?);

@@ -891,6 +891,14 @@ fn vector_params(p: VectorParams) -> Result<Json, Status> {
     Ok(out)
 }
 
+/// Names of the values of `Memory`.
+const MEMORY: [&str; 4] = ["unknown", "cold", "cached", "pinned"];
+
+fn payload_storage(p: Option<PayloadStorageParams>) -> Json {
+    let place = p.and_then(|p| p.memory).and_then(|m| MEMORY.get(m as usize));
+    place.map_or(Json::Null, |m| json!({"memory": m}))
+}
+
 fn create_body(c: CreateCollection) -> Result<Json, Status> {
     let mut out = json!({});
     out["vectors"] = match c.vectors_config.and_then(|v| v.config) {
@@ -913,6 +921,8 @@ fn create_body(c: CreateCollection) -> Result<Json, Status> {
         ("hnsw_config", hnsw(c.hnsw_config)),
         ("quantization_config", quantization(c.quantization_config)),
         ("shard_number", json!(c.shard_number)),
+        ("on_disk_payload", json!(c.on_disk_payload)),
+        ("payload", payload_storage(c.payload)),
         ("replication_factor", json!(c.replication_factor)),
         ("write_consistency_factor", json!(c.write_consistency_factor)),
         ("metadata", if c.metadata.is_empty() { Json::Null } else { from_map(c.metadata) }),
@@ -1022,7 +1032,10 @@ fn collection_info(v: &Json) -> CollectionInfo {
             quantization_config: to_quantization(&v["config"]["quantization_config"]),
             params: Some(CollectionParams {
                 shard_number: 1,
-                on_disk_payload: false,
+                on_disk_payload: params["on_disk_payload"] == true,
+                payload: params["payload"].is_object().then(|| PayloadStorageParams {
+                    memory: MEMORY.iter().position(|m| params["payload"]["memory"] == *m).map(|i| i as i32),
+                }),
                 vectors_config: Some(VectorsConfig { config: Some(vectors) }),
                 replication_factor: Some(1),
                 write_consistency_factor: Some(1),
@@ -1123,7 +1136,8 @@ impl collections_server::Collections for Service {
             s.map.into_iter().map(|(k, v)| (k, one(v))).collect::<Map<_, _>>()
         });
         let mut body = json!({"hnsw_config": hnsw(r.hnsw_config), "vectors": vectors, "sparse_vectors": sparse,
-            "quantization_config": new_quantization(r.quantization_config)});
+            "quantization_config": new_quantization(r.quantization_config),
+            "params": r.params.map(|p| json!({"on_disk_payload": p.on_disk_payload, "payload": payload_storage(p.payload)}))});
         if !r.metadata.is_empty() {
             body["metadata"] = from_map(r.metadata);
         }

@@ -105,6 +105,20 @@ pub fn spend(bytes: usize) {
     tick(1 + bytes / 1024);
 }
 
+/// Large memory that a reader needs only for a moment. It counts with all answers until the
+/// value is dropped.
+pub fn borrow(bytes: usize) -> Option<Held> {
+    if bytes < 1 << 20 || WORK.get().is_none() {
+        return None;
+    }
+    let held = Held(bytes);
+    if USED.fetch_add(bytes, Ordering::Relaxed) + bytes > ALL {
+        drop(held);
+        stop("too many large answers at the same time; try again in a moment".into());
+    }
+    Some(held)
+}
+
 /// Estimated memory of a value.
 pub fn weight(v: &serde_json::Value) -> usize {
     use serde_json::Value;
@@ -247,5 +261,17 @@ mod tests {
             Ok(())
         });
         assert!(r.is_ok(), "changes have no limit");
+        let (r, _held) = run(true, || {
+            let _kept = borrow(200 << 20);
+            drop(borrow(2 << 20));
+            drop(borrow(200 << 20));
+            Ok(())
+        });
+        assert!(matches!(r, Err(ApiError::BadRequest(m)) if m.contains("at the same time")));
+        let again = || {
+            drop(borrow(200 << 20));
+            Ok(())
+        };
+        assert!(run(true, again).0.is_ok(), "the share came back");
     }
 }

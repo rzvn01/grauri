@@ -1,5 +1,6 @@
 //! Scores computed from earlier scores and payload values.
-use crate::filter::{haversine, parse_date, values_at, Filter, Payload};
+use crate::filter::{haversine, parse_date, Filter};
+use crate::packed::View;
 use crate::types::{ApiError, ApiResult};
 use serde_json::{json, Value};
 
@@ -36,7 +37,7 @@ pub enum Shape {
 }
 
 pub struct Row<'a> {
-    pub payload: &'a Payload,
+    pub payload: View<'a>,
     pub scores: &'a dyn Fn(usize) -> Option<f32>,
     pub matches: &'a dyn Fn(&Filter) -> bool,
     pub defaults: &'a Value,
@@ -157,16 +158,16 @@ impl Expr {
             }
         };
         let field = |key: &str| -> ApiResult<Value> {
-            let found = values_at(row.payload, key);
-            let found = match found[..] {
-                [Value::Array(a)] if a.len() == 1 => Some(&a[0]),
-                [v] => Some(v),
+            let found = match row.payload.at(key)[..] {
+                [v] => match v.value() {
+                    Value::Array(mut a) if a.len() == 1 => a.pop(),
+                    v => Some(v),
+                },
                 _ => None,
             };
-            let v = found.or_else(|| row.defaults.get(key));
+            let v = found.or_else(|| row.defaults.get(key).cloned());
             // Copied for every point.
-            crate::limits::tick(v.map_or(0, |v| crate::limits::weight(v) / 64));
-            let v = v.cloned();
+            crate::limits::tick(v.as_ref().map_or(0, |v| crate::limits::weight(v) / 64));
             v.ok_or_else(|| bad(format!("no value for `{key}` in a payload nor in `defaults`")))
         };
         Ok(match self {
