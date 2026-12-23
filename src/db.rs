@@ -1029,6 +1029,7 @@ impl Db {
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         self.write(ops)?;
         *dropped = true;
+        collection::FREED.store(true, Ordering::Relaxed);
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
         Ok(true)

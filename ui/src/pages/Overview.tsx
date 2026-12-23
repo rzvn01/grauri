@@ -33,7 +33,9 @@ export function Overview() {
   const building = big.filter((c) => c.info!.indexed_vectors_count < c.info!.points_count * 0.9)
   const late = (info?.backup_hours ?? 24) * 1.5
   const old = info?.backups && (!info.last_backup || info.now - info.last_backup > late * 3600)
+  const disk = info?.disk
   const todo: [string, string, string][] = [
+    ...(disk && disk.free < disk.reserve * 3 ? [['!', disk.free < disk.reserve ? 'the disk is almost full, new data is refused' : `the disk is getting full: ${size(disk.free)} of ${size(disk.size)} left`, '#/collections'] as [string, string, string]] : []),
     ...(info && !info.backups && everything ? [['!', 'backups to S3 are not set up', '#/backups'] as [string, string, string]] : []),
     ...(old ? [['!', info.last_backup ? `the last backup is older than ${Math.round(late)} hours` : 'there is no backup yet', '#/backups'] as [string, string, string]] : []),
     ...(building.length ? [[count(building.length), building.length === 1 ? 'collection builds its search index' : 'collections build their search index', '#/collections'] as [string, string, string]] : []),

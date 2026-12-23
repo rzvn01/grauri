@@ -1,6 +1,6 @@
 //! Payload filters. Filters are parsed once, so mistakes are reported before
 //! any data is read.
-use crate::index::{Field, FieldIndex, Found};
+use crate::index::{Field, FieldIndex, Found, Numbers};
 use crate::text::{Analyzer, Use};
 use crate::types::{ApiError, ApiResult, PointId};
 use serde_json::{Map, Value};
@@ -156,6 +156,22 @@ impl Filter {
         must.both(any(&self.should)).both(some)
     }
 
+    /// Conditions that all have to hold and need no payload, and whether these are all.
+    pub fn numbers<'a>(&'a self, indexes: &'a Indexes, out: &mut Vec<Numbers<'a>>) -> bool {
+        let mut all = self.must_not.is_empty() && self.should.is_empty() && self.min_should.is_none();
+        for c in &self.must {
+            match c {
+                Cond::Sub(f) => all &= f.numbers(indexes, out),
+                Cond::Field(key, test) => match indexes.0.get(key).and_then(|i| i.numbers(test)) {
+                    Some(n) => out.push(n),
+                    None => all = false,
+                },
+                _ => all = false,
+            }
+        }
+        all
+    }
+
     /// If every slot from `find` matches, as long as its payload is the one that was
     /// indexed: how many lists there may be. `find` keeps one of several conditions, so
     /// there may only be one.
@@ -274,7 +290,7 @@ fn bounds(v: &Value, conv: impl Fn(&Value) -> Option<f64>) -> ApiResult<[Option<
     Ok(out)
 }
 
-fn inside(b: &[Option<f64>; 4], x: f64) -> bool {
+pub fn inside(b: &[Option<f64>; 4], x: f64) -> bool {
     b[0].is_none_or(|v| x > v)
         && b[1].is_none_or(|v| x >= v)
         && b[2].is_none_or(|v| x < v)

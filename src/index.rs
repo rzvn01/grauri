@@ -1,6 +1,6 @@
 //! Payload indexes. They only suggest candidates: entries of changed or deleted
 //! points stay behind, so every candidate is checked against its real payload.
-use crate::filter::{parse_date, values_at, Payload, Test};
+use crate::filter::{inside, parse_date, values_at, Payload, Test};
 use crate::text::{Analyzer, Scores, Use};
 use crate::types::ApiResult;
 use serde_json::Value;
@@ -62,6 +62,27 @@ pub struct FieldIndex {
     pub scores: Option<Scores>,
     exact: HashMap<Key, Vec<u32>>,
     order: BTreeMap<Num, Vec<u32>>,
+    /// The number or time of every slot, for checks without the payload. See `Numbers`.
+    single: Vec<f64>,
+}
+
+/// A slot without any number.
+const NONE: f64 = f64::from_bits(0x7ff8_0000_0000_0001);
+/// Several numbers, or not known: the payload has to be read.
+const ASK: f64 = f64::from_bits(0x7ff8_0000_0000_0002);
+
+/// Limits for the number of a slot.
+pub struct Numbers<'a>(&'a [f64], &'a [Option<f64>; 4]);
+
+impl Numbers<'_> {
+    /// None if the payload has to be read.
+    pub fn check(&self, slot: u32) -> Option<bool> {
+        let x = *self.0.get(slot as usize)?;
+        if x.is_nan() {
+            return (x.to_bits() == NONE.to_bits()).then_some(false);
+        }
+        Some(inside(self.1, x))
+    }
 }
 
 /// One bit per slot.
@@ -143,7 +164,13 @@ fn whole(v: &Value) -> Option<i64> {
 impl FieldIndex {
     pub fn new(field: &Field) -> FieldIndex {
         let scores = field.scored.then(Scores::default);
-        FieldIndex { kind: field.kind.clone(), scores, exact: HashMap::new(), order: BTreeMap::new() }
+        FieldIndex {
+            kind: field.kind.clone(),
+            scores,
+            exact: HashMap::new(),
+            order: BTreeMap::new(),
+            single: Vec::new(),
+        }
     }
 
     pub fn remove(&mut self, slot: u32, payload: &Payload, path: &str, field: &Field) {
@@ -166,6 +193,10 @@ impl FieldIndex {
             }
             return;
         }
+        if self.has_numbers() {
+            self.single.resize(self.single.len().max(slot as usize + 1), ASK);
+            self.single[slot as usize] = NONE;
+        }
         for v in values_at(payload, path) {
             for v in v.as_array().map_or(std::slice::from_ref(v), |a| a) {
                 self.add_value(slot, v);
@@ -186,10 +217,27 @@ impl FieldIndex {
             _ => None,
         };
         if let Some(x) = number {
+            if let Some(one) = self.single.get_mut(slot as usize) {
+                *one = if one.to_bits() == NONE.to_bits() { x } else { ASK };
+            }
             push(self.order.entry(Num(x)).or_default());
         }
         if let Some(k) = self.key(v) {
             push(self.exact.entry(k).or_default());
+        }
+    }
+
+    fn has_numbers(&self) -> bool {
+        matches!(self.kind.as_str(), "integer" | "float" | "datetime")
+    }
+
+    /// The test as limits for numbers, if it is one.
+    pub fn numbers<'a>(&'a self, test: &'a Test) -> Option<Numbers<'a>> {
+        match (test, self.kind.as_str()) {
+            (Test::Range(b), "integer" | "float") | (Test::Dates(b), "datetime") => {
+                Some(Numbers(&self.single, b))
+            }
+            _ => None,
         }
     }
 

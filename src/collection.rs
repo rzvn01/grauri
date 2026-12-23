@@ -3,14 +3,17 @@ use crate::column::Column;
 use crate::distance::Distance;
 use crate::filter::{Ctx, Filter, Indexes, Payload};
 use crate::hnsw::Hit;
-use crate::index::{Field, FieldIndex, Found, Mask};
+use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Much memory was given back, so the allocator should return it to the system.
+pub static FREED: AtomicBool = AtomicBool::new(false);
 /// Up to this many candidates are checked and compared one by one.
 const FEW: usize = 10_000;
 /// Vectors waiting for the index are compared one by one, so a few are fine.
@@ -117,7 +120,16 @@ pub enum Allowed<'a> {
     /// Exactly these slots, ascending.
     Few(Vec<u32>),
     /// Slots are checked when a search reaches them.
-    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>, Option<Listed>),
+    Check(Option<Test<'a>>, &'a HashSet<u32>, Option<Listed>),
+}
+
+/// Filters that all have to match.
+pub struct Test<'a> {
+    filters: &'a [&'a Filter],
+    /// Conditions that need no payload, checked first.
+    numbers: Vec<Numbers<'a>>,
+    /// There are no other conditions.
+    only: bool,
 }
 
 /// What the payload indexes say about a filter. Slots outside of the mask cannot pass.
@@ -402,6 +414,7 @@ impl Inner {
             fresh.append(self.point(slot));
         }
         *self = fresh;
+        FREED.store(true, Ordering::Relaxed);
     }
 
     pub fn slot(&self, id: PointId) -> Option<u32> {
@@ -462,8 +475,8 @@ impl Inner {
         let mut slots = self.lists(f, limit)?.concat();
         slots.sort_unstable();
         slots.dedup();
-        let exact = self.exact(f).is_some();
-        slots.retain(|s| self.passes(*s, f, exact));
+        let (exact, test) = (self.exact(f).is_some(), self.test(f));
+        slots.retain(|s| self.passes(*s, &test, exact));
         Some(slots)
     }
 
@@ -474,15 +487,39 @@ impl Inner {
 
     /// For slots from `lists`. Reading the payload is slow and not needed if the lists are
     /// exact.
-    fn passes(&self, s: u32, f: &[&Filter], exact: bool) -> bool {
+    fn passes(&self, s: u32, f: &Test, exact: bool) -> bool {
         if exact && !self.replaced.has(s) {
             return self.slots[s as usize].is_some();
         }
-        self.matches(s, Some(f))
+        self.check(s, f)
+    }
+
+    fn test<'a>(&'a self, filters: &'a [&'a Filter]) -> Test<'a> {
+        let (mut numbers, mut only) = (Vec::new(), true);
+        for f in filters {
+            only &= f.numbers(&self.indexes, &mut numbers);
+        }
+        Test { filters, numbers, only }
+    }
+
+    /// The same as `matches`, but reads the payload only if it has to.
+    fn check(&self, s: u32, f: &Test) -> bool {
+        let mut only = f.only;
+        for n in &f.numbers {
+            match n.check(s) {
+                Some(false) => return false,
+                Some(true) => {}
+                None => only = false,
+            }
+        }
+        if only {
+            return self.slots[s as usize].is_some();
+        }
+        self.matches(s, Some(f.filters))
     }
 
     /// Share of points that pass, estimated from an even sample.
-    fn share(&self, f: &[&Filter]) -> f64 {
+    fn share(&self, f: &Test) -> f64 {
         // Pseudo-random slots: a fixed step would hit the same group every time in
         // regular data.
         let total = self.slots.len() as u64;
@@ -494,7 +531,7 @@ impl Inner {
         for s in sample.map(|s| s as u32).filter(|s| self.slots.get(*s as usize).is_some_and(Option::is_some))
         {
             n += 1.0;
-            hits += self.matches(s, Some(f)) as u8 as f64;
+            hits += self.check(s, f) as u8 as f64;
         }
         if n > 0.0 {
             hits / n
@@ -521,7 +558,7 @@ impl Inner {
     }
 
     pub fn allowed<'a>(
-        &self,
+        &'a self,
         f: Option<&'a [&'a Filter]>,
         without: &'a HashSet<u32>,
         among: Option<&HashSet<u32>>,
@@ -534,6 +571,7 @@ impl Inner {
             return Allowed::Few(slots);
         }
         let Some(f) = f else { return Allowed::Check(None, without, None) };
+        let test = self.test(f);
         if let Some(mut slots) = self.narrow(f, FEW) {
             slots.retain(keep);
             return Allowed::Few(slots);
@@ -544,19 +582,19 @@ impl Inner {
         let lists = if exact.is_some_and(|n| n < total / 16) { self.lists(f, total) } else { None };
         let share = match &lists {
             Some(l) => l.iter().map(|l| l.len()).sum::<usize>() as f64 / total as f64,
-            None => self.share(f),
+            None => self.share(&test),
         };
         // Walking the graph works well unless hardly any point passes.
         if share < 0.02 {
             let all = 0..total as u32;
-            return Allowed::Few(all.filter(|s| keep(s) && self.matches(*s, Some(f))).collect());
+            return Allowed::Few(all.filter(|s| keep(s) && self.check(*s, &test)).collect());
         }
         // Reading the payload of every point on the way is slow, so the indexes reject
         // most of them first. If many pass, only exact lists save enough.
         let rare = share < 0.3;
         let lists = if rare && lists.is_none() { self.lists(f, total / 2) } else { lists };
         let listed = lists.map(|l| Listed { mask: Mask::new(total, &l), exact: exact.is_some(), rare });
-        Allowed::Check(Some(f), without, listed)
+        Allowed::Check(Some(test), without, listed)
     }
 
     fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
@@ -565,7 +603,8 @@ impl Inner {
             Allowed::Check(Some(f), without, Some(l)) => {
                 l.mask.has(s) && !without.contains(&s) && self.passes(s, f, l.exact)
             }
-            Allowed::Check(f, without, _) => !without.contains(&s) && self.matches(s, *f),
+            Allowed::Check(Some(f), without, None) => !without.contains(&s) && self.check(s, f),
+            Allowed::Check(None, without, _) => !without.contains(&s) && self.matches(s, None),
         }
     }
 
@@ -1206,7 +1245,11 @@ mod tests {
                     let q = Vector::Dense(vector(points + q * 7, size));
                     let total = c.slots.len();
                     let allowed = match way {
-                        "payload" => Allowed::Check(Some(&f), &none, None),
+                        "payload" => Allowed::Check(
+                            Some(Test { filters: &f, numbers: vec![], only: false }),
+                            &none,
+                            None,
+                        ),
                         "now" => c.allowed(Some(&f), &none, None),
                         _ => Allowed::Few(c.narrow(&f, total).unwrap()),
                     };
@@ -1295,6 +1338,9 @@ mod tests {
             let parsed = Filter::parse(Some(&f)).unwrap().unwrap();
             let all = [&parsed];
             let right: Vec<u32> = (0..c.slots.len() as u32).filter(|s| c.matches(*s, Some(&all))).collect();
+            let test = c.test(&all);
+            let checked: Vec<u32> = (0..c.slots.len() as u32).filter(|s| c.check(*s, &test)).collect();
+            assert_eq!(checked, right, "{f}");
             let found = c.narrow(&all, usize::MAX);
             assert!(found.is_some() || c.exact(&all).is_none(), "{f}");
             assert!(found.is_none_or(|x| x == right), "{f}");
@@ -1318,7 +1364,8 @@ mod tests {
         let (f, none) = ([&f], HashSet::new());
         for q in 6050..6450 {
             let mask = Mask::new(6000, &c.lists(&f, 6000).unwrap());
-            let allowed = Allowed::Check(Some(&f), &none, Some(Listed { mask, exact: true, rare: true }));
+            let allowed =
+                Allowed::Check(Some(c.test(&f)), &none, Some(Listed { mask, exact: true, rare: true }));
             let hits =
                 c.search("", &Vector::Dense(far(q, 32)), 10, &allowed, SearchParams::default()).unwrap();
             assert_eq!(hits.len(), 10, "query {q}");

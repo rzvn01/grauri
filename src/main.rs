@@ -20,6 +20,24 @@ use tokio::io::AsyncWriteExt;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Freed memory goes back to the system only when the allocator is busy again, which can
+/// take forever on a standby.
+fn return_memory() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if grauri::collection::FREED.swap(false, Ordering::Relaxed) {
+            // The call does nothing in a thread that never used the allocator.
+            drop(std::hint::black_box(Box::new(0u64)));
+            // SAFETY: may be called at any time from any thread.
+            unsafe { mi_collect(true) };
+        }
+    }
+}
+
 struct App {
     db: Arc<Db>,
     keys: Keys,
@@ -537,6 +555,7 @@ async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Optio
 
 #[tokio::main]
 async fn main() {
+    std::thread::spawn(return_memory);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {}

@@ -3,7 +3,7 @@ import { QueryClient, useQuery } from '@tanstack/react-query'
 export type Role = 'admin' | 'editor' | 'reader'
 export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean }
 export interface Session { user: Me | null; open: boolean; users: boolean }
-export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number }
+export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number; disk?: { free: number; size: number; reserve: number } | null }
 export interface DenseVector { size: number; distance: string; datatype?: string; multivector_config?: object | null; hnsw_config?: object; quantization_config?: object }
 export interface Collection {
   points_count: number
