@@ -11,7 +11,7 @@ People sign in to the dashboard with a user name, applications send an API key. 
 | Role | May |
 | --- | --- |
 | Reader | Search and read |
-| Editor | Also change points, collections, indexes and snapshots, and start backups |
+| Editor | Also change points, collections, indexes and snapshots, and start backups and their checks |
 | Administrator | Everything: also users, keys and restoring backups |
 
 Readers and editors can be limited to some collections. They then see nothing of the others and cannot create collections. Snapshots of a deleted collection stay for a restore, but these keys do not get them when a new collection has the same name. A key can have an end date and works over REST and gRPC like the main key, but with fewer rights.

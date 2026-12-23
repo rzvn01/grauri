@@ -52,7 +52,7 @@ All instances depend on the one volume. High availability does not replace backu
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes` and `grauri_backup_uploaded_bytes`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total`, with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
 
 ## Memory
 
@@ -183,9 +183,11 @@ Segments never change, so only those that the bucket does not have are uploaded.
 | Request | Effect |
 | --- | --- |
 | `POST /backups` | Makes a backup now |
-| `GET /backups` | Lists the backups with their collections and number of points |
+| `GET /backups` | Lists the backups with their collections and number of points, the last check, and from when (`moment`) to when (`until`) a time can be restored |
+| `POST /backups/check` | Checks the newest backup now, or another one with `{"backup": "<name>"}` |
 | `POST /backups/restore` with `{"backup": "latest"}` | Restores everything, for example into a new, empty installation |
 | the same with `"collection": "docs"` | Restores one collection |
+| `{"time": "2026-01-31T10:00:00Z"}` instead of `backup` | Restores that time, see [below](#restoring-a-chosen-time) |
 | `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
 | `"replace": true` | Replaces collections that exist. Without it, the request is refused |
 
@@ -194,6 +196,39 @@ Instead of `latest`, use a name from the list. All files are downloaded and chec
 To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
 
 Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example with the alert `time() - max(grauri_backup_last_success_timestamp_seconds) > 2 * 86400`.
+
+### Checks
+
+A backup counts as proven only after it has been restored. When a backup is made, Grauri reads the segments and records the number of points and a SHA-256 over the contents of every collection, and one more for aliases and accounts. For a check, the leader downloads all files of the backup into the cache directory, joins them as a restore does and compares these values. It also reads the copied logs that follow the backup, and compares how far they go with the later backups and with what the leader has copied.
+
+The newest backup is checked right after it was made if the last check is at least `GRAURI_BACKUP_CHECK_HOURS` old, and otherwise when that time is over. The result is in the log, in the metrics and in `GET /backups` under `check`:
+
+| `result` | Meaning |
+| --- | --- |
+| `proven` | Everything is there, with the recorded contents |
+| `damaged` | A file is missing or damaged, or the contents are different; `problem` says what. A new backup is made at once and stores damaged files again, as long as the data still has them |
+| `not comparable` | The files are intact, but the backup was made by a version that recorded nothing to compare |
+
+A check that could not be finished, for example because the storage did not answer, counts as a failure in the metrics but says nothing about the backup, so the last result stays. `check` is empty for a backup that was never checked.
+
+The running data is not changed or locked. The check works through the files as a stream, with a few MB of memory for each segment, in a thread with low priority. It does not start without room for the backup in addition to the reserve of the disk, and stops if others use that room up. Its files are removed at the end, or at the next start after a crash.
+
+Alert on `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400`.
+
+### Restoring a chosen time
+
+With `GRAURI_BACKUP_LOG_SECONDS` set, the leader also copies the log to the bucket, every so many seconds and sooner when much is written. Then `POST /backups/restore` with `{"time": "2026-01-31T10:00:00Z"}` restores the newest backup from before that time and applies the changes from the logs up to it. `collection`, `as` and `replace` work as above; `backup` in addition starts from an older backup. The time needs its zone and may have milliseconds.
+
+- **What a time means.** The leader notes when each group of writes was acknowledged, in milliseconds of its own clock. A restore has every write that was acknowledged at that time or before, and none that was sent later. A write that was on its way at that time can be in it or not. Differences between the clocks of the leader and the client come on top.
+- **Largest loss.** If the data directory is lost, changes since the last copy are lost: the interval, plus the time of the upload. After a change of the leader, copying starts again 10 seconds later. If the storage cannot be reached, it is the time of the outage.
+- **After a crash.** The next leader copies the rest of the log, so nothing is missing, but it does not know when these writes were made. A time between the last copy and the change of the leader is refused, with the two nearest times that can be restored. After a planned stop there is no such gap.
+- **One history.** Each log is stored under its random number and names the one that follows, so a restore either finds an unbroken chain or refuses and says up to which time it can go. If the chain breaks, for example because the data directory was set back to an older copy, a new backup is made at once and starts a new one.
+- **Outages.** Logs that are not copied yet stay in the data directory, at most 16 finished ones of about 64 MB, and fewer when the disk is short of room. After that they are given up. At most 100,000 times of writes are kept meanwhile. When there are more, one per second stays, so a restore to a time in that part can lack writes of the last second before it. If even these are too many, after more than a day, the logs are given up as well. The time until the next backup, which is made as soon as the storage answers, cannot be restored then.
+- **Cost.** What is written is uploaded once more, and read back once. A quiet interval costs one small request.
+
+Logs are kept as long as a backup needs them, so any time since the oldest backup can be restored. Watch `time() - max(grauri_backup_log_last_success_timestamp_seconds)`.
+
+In the bucket, `files/` has the segments, `backups/` what belongs to each backup, `checks/` the results and `logs/` the logs. Nothing outside of the configured folder is touched.
 
 ### Snapshots of single collections
 
@@ -222,6 +257,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
 | `tests/compat/documents.py` | Keys, users and tokens that see only some points: every request must give the same as for a collection that has only these points, over REST and gRPC, on the leader and a standby |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
+| `tests/compat/restore.py` | Checks of backups, and restores to a time: damaged and missing files, changes of the leader, a data directory that is set back, outages, a full disk, crashes, removal of old backups, backups of an older version |
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
@@ -299,4 +335,5 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
 | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
 | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |
+| No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400` |
 | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |

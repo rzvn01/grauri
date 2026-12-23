@@ -114,6 +114,10 @@ pub type Delta = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 /// removed while this exists.
 pub struct Frozen {
     pub segments: Vec<String>,
+    /// Everything later is in this log from this length on, and in the logs after it.
+    pub log: (String, u64),
+    /// Unix time in ms.
+    pub time: u64,
     status: Arc<Status>,
 }
 
@@ -123,7 +127,72 @@ impl Drop for Frozen {
     }
 }
 
+/// Logs that still have to be copied to the backup storage. They stay on disk until then.
+#[derive(Clone)]
+pub struct Trail {
+    /// When this began, Unix time in ms.
+    pub since: u64,
+    /// Oldest first. The last one is being written.
+    pub logs: Vec<Logged>,
+}
+
+#[derive(Clone)]
+pub struct Logged {
+    pub name: String,
+    /// Length that has been acknowledged.
+    pub end: u64,
+    /// Nothing more is added.
+    pub done: bool,
+    /// It is not known when the part before this was written, only that it was before `since`.
+    pub blind: u64,
+    /// (Unix time in ms, length): the log had grown to this length when writes were acknowledged.
+    pub marks: Vec<(u64, u64)>,
+}
+
+/// More times are not kept in memory.
+const TRAIL_MARKS: usize = 100_000;
+
+impl Trail {
+    pub fn marks(&self) -> usize {
+        self.logs.iter().map(|l| l.marks.len()).sum()
+    }
+
+    /// Notes that the current log was acknowledged up to `end`. False if there are too many
+    /// times to go on, which takes more than a day without a copy.
+    fn grow(&mut self, now: u64, end: u64) -> bool {
+        let Some(log) = self.logs.last_mut() else { return true };
+        log.end = end;
+        match log.marks.last_mut() {
+            Some(m) if m.0 == now => m.1 = end,
+            _ => log.marks.push((now, end)),
+        }
+        if self.marks() <= TRAIL_MARKS {
+            return true;
+        }
+        // The last one of each second also holds for the writes before it.
+        for log in &mut self.logs {
+            log.marks.dedup_by(|next, kept| {
+                let same = next.0 / 1000 == kept.0 / 1000;
+                if same {
+                    *kept = *next;
+                }
+                same
+            });
+        }
+        // With hardly any room gained, this would be done for every write.
+        self.marks() <= TRAIL_MARKS / 10 * 9
+    }
+}
+
+/// More finished logs are not held back for the backup storage.
+const TRAIL_LOGS: usize = 16;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
 enum Msg {
+    Record(Sender<Result<()>>),
     Freeze(Sender<Result<Frozen>>),
     Write(Vec<Op>, Sender<Result<()>>),
     Flush(Sender<Result<()>>),
@@ -138,6 +207,8 @@ pub struct Status {
     /// Readers of segments; see `Frozen`.
     pins: AtomicU64,
     at: Mutex<(String, u64)>,
+    /// None unless logs are copied. Also None after they could not be held back any longer.
+    trail: Mutex<Option<Trail>>,
 }
 
 impl Status {
@@ -152,6 +223,30 @@ impl Status {
     /// Log and length after the last write.
     pub fn at(&self) -> (String, u64) {
         self.at.lock().unwrap().clone()
+    }
+
+    /// The logs to copy, and a moment at which nothing else had been acknowledged by
+    /// this leader.
+    pub fn trail(&self) -> Option<(Trail, u64)> {
+        let trail = self.trail.lock().unwrap();
+        // Writes that are acknowledged within this millisecond come later.
+        Some((trail.clone()?, now_ms() - 1))
+    }
+
+    /// Number of logs in the trail, and of the times that are kept for them.
+    pub fn waiting(&self) -> Option<(usize, usize)> {
+        let trail = self.trail.lock().unwrap();
+        trail.as_ref().map(|t| (t.logs.len(), t.marks()))
+    }
+
+    /// The logs before `name` and this one up to `to` are no longer needed.
+    pub fn copied(&self, name: &str, to: u64) {
+        if let Some(t) = self.trail.lock().unwrap().as_mut() {
+            if let Some(at) = t.logs.iter().position(|l| l.name == name) {
+                t.logs.drain(..at);
+                t.logs[0].marks.retain(|m| m.1 > to);
+            }
+        }
     }
 }
 
@@ -229,6 +324,11 @@ impl Engine {
 
     pub fn freeze(&self) -> Result<Frozen> {
         self.ask(Msg::Freeze)
+    }
+
+    /// From now on, logs are held back until they are copied; see `Status::trail`.
+    pub fn record(&self) -> Result<()> {
+        self.send(Msg::Record)
     }
 
     /// Moves the log contents into a segment.
@@ -357,6 +457,7 @@ impl Writer {
             failed: AtomicBool::new(false),
             pins: AtomicU64::new(0),
             at: Mutex::new((first_log.clone(), 0)),
+            trail: Mutex::new(None),
         });
         let mut w = Writer {
             status,
@@ -383,14 +484,19 @@ impl Writer {
             let (first, done) = match msg {
                 Msg::Freeze(done) => {
                     self.status.pins.fetch_add(1, Ordering::SeqCst);
-                    let frozen = Frozen { segments: Vec::new(), status: self.status.clone() };
+                    let status = self.status.clone();
+                    let mut frozen =
+                        Frozen { segments: Vec::new(), log: Default::default(), time: 0, status };
                     let r = self.guarded(Self::flush);
-                    let segments = self.manifest.segments.clone();
-                    let _ = done.send(r.map(|()| {
-                        let mut frozen = frozen;
-                        frozen.segments = segments;
-                        frozen
-                    }));
+                    frozen.segments = self.manifest.segments.clone();
+                    frozen.log = (self.manifest.log.clone().unwrap_or_default(), self.log_len);
+                    frozen.time = now_ms();
+                    let _ = done.send(r.map(|()| frozen));
+                    continue;
+                }
+                Msg::Record(done) => {
+                    self.record();
+                    let _ = done.send(Ok(()));
                     continue;
                 }
                 Msg::Flush(done) => {
@@ -485,7 +591,46 @@ impl Writer {
         self.check_owner()?;
         self.log_len += buf.len() as u64;
         self.status.at.lock().unwrap().1 = self.log_len;
+        let mut trail = self.status.trail.lock().unwrap();
+        // The time is taken before anybody gets the answer.
+        if trail.as_mut().is_some_and(|t| !t.grow(now_ms(), self.log_len)) {
+            *trail = None;
+        }
         Ok(())
+    }
+
+    fn record(&mut self) {
+        let old = |(name, end): &(String, u64)| Logged {
+            name: name.clone(),
+            end: *end,
+            done: true,
+            blind: *end,
+            marks: Vec::new(),
+        };
+        let mut logs: Vec<Logged> = self.manifest.before.iter().map(old).collect();
+        // The start of a log is no change.
+        let blind = if self.log_len > frame::HEADER as u64 { self.log_len } else { 0 };
+        let name = self.manifest.log.clone().unwrap_or_default();
+        logs.push(Logged { name, end: self.log_len, done: false, blind, marks: Vec::new() });
+        *self.status.trail.lock().unwrap() = Some(Trail { since: now_ms(), logs });
+    }
+
+    /// Goes on with a new log in the trail. Gives the logs that must stay.
+    fn follow_trail(&self) -> Vec<String> {
+        let mut trail = self.status.trail.lock().unwrap();
+        let Some(t) = trail.as_mut() else { return Vec::new() };
+        // A backup storage that cannot be reached must not fill the disk.
+        let tight = fsio::room(&self.dir).is_ok_and(|(free, all)| free < 2 * fsio::reserve(all));
+        if t.logs.len() > TRAIL_LOGS || tight {
+            *trail = None;
+            return Vec::new();
+        }
+        if let Some(last) = t.logs.last_mut() {
+            last.done = true;
+        }
+        let name = self.manifest.log.clone().unwrap_or_default();
+        t.logs.push(Logged { name, end: self.log_len, done: false, blind: 0, marks: Vec::new() });
+        t.logs.iter().map(|l| l.name.clone()).collect()
     }
 
     fn check_owner(&self) -> Result<()> {
@@ -568,8 +713,12 @@ impl Writer {
         self.status.version.store(self.manifest.version, Ordering::SeqCst);
         crash_point("committed-before-cleanup");
         self.unused.append(&mut obsolete);
+        let held = self.follow_trail();
         if self.status.pins.load(Ordering::SeqCst) == 0 {
-            for name in self.unused.drain(..) {
+            let all = std::mem::take(&mut self.unused);
+            let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|n| held.contains(n));
+            self.unused = stay;
+            for name in gone {
                 let _ = fs::remove_file(self.dir.join(name));
             }
         }
@@ -788,6 +937,13 @@ impl SegmentWriter {
     }
 }
 
+/// Writes a segment from older ones and changes to them. Deletions are kept.
+pub(crate) fn write_segment(dir: &Path, name: &str, older: &[String], delta: &Delta) -> Result<()> {
+    let mut out = SegmentWriter::create(dir, name)?;
+    merged(dir, older, delta, &mut |k, v| out.add(k, v))?;
+    out.finish()
+}
+
 /// Reads a segment frame by frame.
 struct SegmentReader {
     name: String,
@@ -900,4 +1056,36 @@ fn ops_size(ops: &[Op]) -> usize {
             Op::Delete(k) => 9 + k.len(),
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_times_of_writes_are_limited() {
+        let log = |name: &str| Logged { name: name.into(), end: 0, done: false, blind: 0, marks: Vec::new() };
+        let mut t = Trail { since: 0, logs: vec![log("a")] };
+        // 500 writes per second, for more than an hour.
+        for n in 1..=2_000_000u64 {
+            if n == 1_000_000 {
+                t.logs.push(log("b"));
+            }
+            assert!(t.grow(n * 2, n * 100));
+            assert!(t.marks() <= TRAIL_MARKS);
+        }
+        for (log, last) in t.logs.iter().zip([999_999u64, 2_000_000]) {
+            assert_eq!((log.end, log.marks.last()), (last * 100, Some(&(last * 2, last * 100))));
+            assert!(log.marks.windows(2).all(|m| m[0].0 < m[1].0 && m[0].1 < m[1].1));
+            // No write gets a time that is too early, or more than a second too late.
+            for m in log.marks.windows(2) {
+                let first = (m[0].1 / 100 + 1) * 2;
+                assert!(m[1].0 == m[1].1 / 50 && m[1].0 - first < 1000);
+            }
+        }
+        // One write per second cannot be thinned out, so it ends at some point.
+        let mut t = Trail { since: 0, logs: vec![log("a")] };
+        let end = (1..200_000u64).find(|n| !t.grow(n * 1000, *n));
+        assert_eq!(end, Some(TRAIL_MARKS as u64 + 1));
+    }
 }

@@ -426,6 +426,7 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("POST", "collections/*/points/recommend", Filtered),
     ("GET", "backups", Never),
     ("POST", "backups", Never),
+    ("POST", "backups/check", Never),
     ("POST", "backups/restore", Never),
     ("GET", "snapshots", Never),
     ("POST", "snapshots", Never),
