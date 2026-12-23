@@ -6,7 +6,7 @@ use http_body_util::BodyExt;
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -14,7 +14,18 @@ const SECONDS: u64 = 30;
 /// Estimated memory of one answer and of what it needs on the way.
 const ONE: usize = 192 << 20;
 /// The same for all answers that are being made or sent.
-const ALL: usize = 320 << 20;
+const ALL: usize = 256 << 20;
+/// Without this, large requests at the same time could all refuse each other. One of them
+/// may always go on.
+static FIRST: AtomicBool = AtomicBool::new(false);
+
+fn is_full(more: usize, first: &mut bool) -> bool {
+    let full = USED.fetch_add(more, Ordering::Relaxed) + more > ALL;
+    if full && !*first {
+        *first = !FIRST.swap(true, Ordering::Relaxed);
+    }
+    full && !*first
+}
 const BUSY: &str = "too many large answers at the same time; try again in a moment";
 /// Small answers do not count together.
 const SMALL: usize = 4 << 20;
@@ -27,6 +38,7 @@ struct Work {
     bytes: usize,
     /// Part of `bytes` that is in `USED`.
     held: usize,
+    first: bool,
 }
 
 thread_local! {
@@ -40,6 +52,7 @@ struct Stop(String);
 pub struct Held {
     counted: usize,
     size: usize,
+    first: bool,
 }
 
 impl Held {
@@ -52,7 +65,7 @@ impl Held {
     pub fn whole(&mut self) -> Result<(), String> {
         let more = self.size.saturating_sub(self.counted);
         self.counted += more;
-        if more > 0 && USED.fetch_add(more, Ordering::Relaxed) + more > ALL {
+        if more > 0 && is_full(more, &mut self.first) {
             return Err(BUSY.into());
         }
         Ok(())
@@ -62,19 +75,22 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         USED.fetch_sub(self.counted, Ordering::Relaxed);
+        if self.first {
+            FIRST.store(false, Ordering::Relaxed);
+        }
     }
 }
 
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
 pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     if !reads {
-        return (f(), Held { counted: 0, size: 0 });
+        return (f(), Held { counted: 0, size: 0, first: false });
     }
     let until = Instant::now() + Duration::from_secs(SECONDS);
-    WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0 }));
+    WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
     let done = catch_unwind(AssertUnwindSafe(f));
-    let held = WORK.take().map_or((0, 0), |w| (w.held, w.bytes));
-    let held = Held { counted: held.0, size: held.1 };
+    let held = WORK.take().map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
+    let held = Held { counted: held.0, size: held.1, first: held.2 };
     match done {
         Ok(r) => (r, held),
         Err(e) => match e.downcast::<Stop>() {
@@ -117,7 +133,9 @@ pub fn spend(bytes: usize) {
             let more = w.bytes - w.held;
             w.held = w.bytes;
             cell.set(Some(w));
-            if USED.fetch_add(more, Ordering::Relaxed) + more > ALL {
+            let full = is_full(more, &mut w.first);
+            cell.set(Some(w));
+            if full {
                 stop(BUSY.into());
             }
         }
