@@ -187,3 +187,41 @@ fn every_damaged_segment_byte_is_reported() {
     fs::write(&seg, &good).unwrap();
     assert_eq!(open(&dir).unwrap().len(), 2);
 }
+
+#[test]
+fn logs_stay_until_they_are_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(&dir).unwrap();
+    let status = e.status();
+    e.write(vec![put("before", "1")]).unwrap();
+    e.record().unwrap();
+    let first = status.trail().unwrap().0;
+    let last = first.logs.last().unwrap();
+    // It is known that this write was made, but not when.
+    assert!(last.blind == last.end && last.marks.is_empty() && first.since > 0);
+    for n in 0..8 {
+        e.write(vec![put("k", &n.to_string())]).unwrap();
+        e.flush().unwrap();
+    }
+    let (trail, now) = status.trail().unwrap();
+    for log in &trail.logs {
+        let size = std::fs::metadata(dir.path().join(&log.name)).unwrap().len();
+        assert_eq!(size, log.end, "{} is held with all of its contents", log.name);
+        assert!(log.marks.iter().all(|m| m.0 <= now + 1 && m.1 <= log.end));
+        assert!(log.done == (log.name != trail.logs.last().unwrap().name));
+    }
+    assert_eq!(files(&dir, "log-").len(), trail.logs.len());
+    // Whatever was copied is removed with the next change of the log.
+    status.copied(&trail.logs.last().unwrap().name, 0);
+    e.write(vec![put("k", "9")]).unwrap();
+    e.flush().unwrap();
+    assert!(files(&dir, "log-").len() <= 4);
+    // Nobody copies: they are given up in the end.
+    for n in 0..20 {
+        e.write(vec![put("k", &n.to_string())]).unwrap();
+        e.flush().unwrap();
+    }
+    assert!(status.trail().is_none() && files(&dir, "log-").len() <= 4);
+    drop(e);
+    assert_eq!(open(&dir).unwrap().get(b"k"), Some(b"19".to_vec()));
+}

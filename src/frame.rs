@@ -49,6 +49,11 @@ pub fn log_start() -> Result<(Vec<u8>, u64)> {
     Ok((out, seed))
 }
 
+/// The number of a log, from its start.
+pub fn seed_of(start: &[u8]) -> Option<u64> {
+    decode(start, 0).filter(|(seed, payload, _)| *seed > 0 && payload.is_empty()).map(|f| f.0)
+}
+
 /// Whether a frame at `probe` proves that the log was synced beyond `at`.
 fn vouches(buf: &[u8], probe: usize, seed: u64, at: usize) -> bool {
     let Some(header) = buf.get(probe..probe + HEADER) else { return false };
