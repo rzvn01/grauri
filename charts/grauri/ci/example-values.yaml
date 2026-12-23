@@ -17,4 +17,6 @@ podAnnotations:
 backup:
   url: https://s3.example.com/backups/grauri
   existingSecret: s3
+  checkHours: 24
+  logSeconds: 60
   caConfigMap: ca

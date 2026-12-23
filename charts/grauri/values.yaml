@@ -53,6 +53,11 @@ backup:
   hours: 24
   # Older backups are removed, except the newest three.
   keepDays: 14
+  # The newest backup is restored for a check when the last check is this many hours old, up to 744.
+  # That downloads all of it and needs as much free space in the cache directory. 0: no checks.
+  checkHours: 168
+  # Seconds between two copies of the logs, 5 to 3600. With them, any time can be restored. 0: no copies.
+  logSeconds: 0
   # Secret with the access key, and the names of its two entries.
   existingSecret: ""
   accessKeyName: access-key

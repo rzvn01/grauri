@@ -97,6 +97,10 @@ spec:
               value: {{ .hours | quote }}
             - name: GRAURI_BACKUP_KEEP_DAYS
               value: {{ .keepDays | quote }}
+            - name: GRAURI_BACKUP_CHECK_HOURS
+              value: {{ .checkHours | quote }}
+            - name: GRAURI_BACKUP_LOG_SECONDS
+              value: {{ .logSeconds | quote }}
             - name: GRAURI_BACKUP_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
