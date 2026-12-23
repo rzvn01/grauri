@@ -3,7 +3,7 @@
 usage: speed.py qdrant|pgvector <address> <points> <dimensions> load|search
 
 `qdrant` also is grauri. The answers are checked against a complete comparison."""
-import json, os, sys, threading, time
+import json, multiprocessing, os, sys, threading, time
 import numpy as np
 
 kind, address, N, DIM, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
@@ -34,13 +34,16 @@ class Qdrant:
         self.c.upsert("speed", [m.PointStruct(id=i, vector=v, payload={"user": i % 1000, "tenth": i * 7919 % 10, "price": (i * 7919 % 100000) / 1000}) for i, v in zip(ids, rows.tolist())], wait=True)
 
     def finish(self):
-        def done():
+        # Small pieces may stay outside of the index, so what counts is that the server
+        # says it is done, and that nothing changes any more.
+        last, calm = None, 0
+        while calm < 8:
             i = self.c.get_collection("speed")
-            return i.status == "green" and (i.indexed_vectors_count or 0) >= N * 0.98
-        calm = 0
-        while calm < 3:
-            calm = calm + 1 if done() else 0
+            now = (i.status == "green" and str(i.optimizer_status).lower().endswith("ok"), i.indexed_vectors_count)
+            calm = calm + 1 if now[0] and now == last else 0
+            last = now
             time.sleep(1)
+        self.indexed = last[1]
 
     def search(self, q, f):
         m = self.m
@@ -78,54 +81,66 @@ class Postgres:
 
 
 make = Qdrant if kind == "qdrant" else Postgres
-out = {}
-if mode == "load":
-    s = make()
-    s.create()
-    t = time.time()
-    B = 1000
-
-    def load(k):
-        mine = make()
-        for i in range(k, N // B, 4):
-            mine.insert(range(i * B, (i + 1) * B), part(i, B))
-
-    ts = [threading.Thread(target=load, args=(k,)) for k in range(4)]
-    [x.start() for x in ts], [x.join() for x in ts]
-    out["loaded in s"] = round(time.time() - t)
-    s.finish()
-    out["indexed after s"] = round(time.time() - t)
-    print(json.dumps(out), flush=True)
-data = np.concatenate([part(i, 1000) for i in range(N // 1000)])
-ids = np.arange(N)
-price = (ids * 7919 % 100000) / 1000
-masks = {None: ids >= 0, "half": price < 50, "tenth": ids * 7919 % 10 == 3, "price": (price >= 50) & (price < 51), "user": ids % 1000 == 77}
 names = {None: "no filter", "half": "half", "tenth": "1 of 10", "price": "1 of 100", "user": "1 of 1000"}
-queries = part(10**6, 100)
-s = make()
-for q in queries[:30]:
-    s.search(q.tolist(), None)
-print(f"{'':10s} recall   p50 ms   p95 ms   searches/s with 8 clients", flush=True)
-for f, ok in masks.items():
-    rows = np.flatnonzero(ok)
-    hit, times = 0, []
-    for q in queries:
-        sims = data[rows] @ q
-        best = set(rows[np.argpartition(-sims, 10)[:10]].tolist())
-        q = q.tolist()
-        t = time.perf_counter()
-        found = s.search(q, f)
-        times.append((time.perf_counter() - t) * 1000)
-        hit += len(best & set(found))
-    times.sort()
-    end, counts = time.time() + 6, [0] * 8
 
-    def hammer(k):
-        mine, r = make(), queries.tolist()
-        while time.time() < end:
-            mine.search(r[(counts[k] * 8 + k) % 100], f)
-            counts[k] += 1
 
-    ts = [threading.Thread(target=hammer, args=(k,)) for k in range(8)]
-    [x.start() for x in ts], [x.join() for x in ts]
-    print(f"{names[f]:10s} {hit / 1000:.3f} {times[50]:8.1f} {times[95]:8.1f} {sum(counts) / 6:8.0f}", flush=True)
+def hammer(k, f):
+    mine, r, n = make(), part(10**6, 100).tolist(), 0
+    for q in r[:20]:
+        mine.search(q, f)
+    start = time.time()
+    while time.time() < start + 8:
+        mine.search(r[(n * 8 + k) % 100], f)
+        n += 1
+    return n / (time.time() - start)
+
+
+def main():
+    out = {}
+    if mode == "load":
+        s = make()
+        s.create()
+        t = time.time()
+        B = 1000
+
+        def load(k):
+            mine = make()
+            for i in range(k, N // B, 4):
+                mine.insert(range(i * B, (i + 1) * B), part(i, B))
+
+        ts = [threading.Thread(target=load, args=(k,)) for k in range(4)]
+        [x.start() for x in ts], [x.join() for x in ts]
+        out["loaded in s"] = round(time.time() - t)
+        s.finish()
+        out["in the index"] = getattr(s, "indexed", N)
+        out["indexed after s"] = round(time.time() - t)
+        print(json.dumps(out), flush=True)
+    data = np.concatenate([part(i, 1000) for i in range(N // 1000)])
+    ids = np.arange(N)
+    price = (ids * 7919 % 100000) / 1000
+    masks = {None: ids >= 0, "half": price < 50, "tenth": ids * 7919 % 10 == 3, "price": (price >= 50) & (price < 51), "user": ids % 1000 == 77}
+    queries = part(10**6, 100)
+    s = make()
+    for q in queries[:30]:
+        s.search(q.tolist(), None)
+    print(f"{'':10s} recall   p50 ms   p95 ms   searches/s with 8 clients", flush=True)
+    for f, ok in masks.items():
+        rows = np.flatnonzero(ok)
+        hit, times = 0, []
+        for q in queries:
+            sims = data[rows] @ q
+            best = set(rows[np.argpartition(-sims, 10)[:10]].tolist())
+            q = q.tolist()
+            t = time.perf_counter()
+            found = s.search(q, f)
+            times.append((time.perf_counter() - t) * 1000)
+            hit += len(best & set(found))
+        times.sort()
+        # Processes, so that the client is not what is measured.
+        with multiprocessing.get_context("spawn").Pool(8) as pool:
+            rate = sum(pool.starmap(hammer, [(k, f) for k in range(8)]))
+        print(f"{names[f]:10s} {hit / 1000:.3f} {times[50]:8.1f} {times[95]:8.1f} {rate:8.0f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
