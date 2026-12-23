@@ -155,6 +155,20 @@ impl Filter {
         let some = self.min_should.as_ref().filter(|m| m.1 > 0).map_or(Found::Unknown, |m| any(&m.0));
         must.both(any(&self.should)).both(some)
     }
+
+    /// If every slot from `find` matches, as long as its payload is the one that was
+    /// indexed: how many lists there may be. `find` keeps one of several conditions, so
+    /// there may only be one.
+    pub fn exact(&self, indexes: &Indexes) -> Option<usize> {
+        if !self.must_not.is_empty() || self.min_should.is_some() {
+            return None;
+        }
+        match (&self.must[..], &self.should[..]) {
+            ([c], []) => c.exact(indexes),
+            ([], some) if !some.is_empty() => some.iter().map(|c| c.exact(indexes)).sum(),
+            _ => None,
+        }
+    }
 }
 
 impl Cond {
@@ -165,6 +179,14 @@ impl Cond {
             }),
             Cond::Sub(f) => f.find(indexes, limit),
             _ => Found::Unknown,
+        }
+    }
+
+    fn exact(&self, indexes: &Indexes) -> Option<usize> {
+        match self {
+            Cond::Field(key, test) => indexes.0.get(key).and_then(|i| i.exact(test)),
+            Cond::Sub(f) => f.exact(indexes),
+            _ => None,
         }
     }
 

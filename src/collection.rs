@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Up to this many candidates are checked and compared one by one.
-const FEW: usize = 20_000;
+const FEW: usize = 10_000;
 /// Vectors waiting for the index are compared one by one, so a few are fine.
 const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
@@ -86,6 +86,8 @@ pub struct Inner {
     sparse: BTreeMap<String, Sparse>,
     multi: BTreeMap<String, Multi>,
     indexes: Indexes,
+    /// Slots whose payload was replaced. The indexes still have the old values too.
+    replaced: Mask,
 }
 
 pub enum Change {
@@ -114,9 +116,17 @@ pub struct SearchParams<'a> {
 pub enum Allowed<'a> {
     /// Exactly these slots, ascending.
     Few(Vec<u32>),
-    /// Slots are checked when a search reaches them. Those outside of the mask cannot
-    /// pass; the others still have to be checked.
-    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>, Option<Mask>),
+    /// Slots are checked when a search reaches them.
+    Check(Option<&'a [&'a Filter]>, &'a HashSet<u32>, Option<Listed>),
+}
+
+/// What the payload indexes say about a filter. Slots outside of the mask cannot pass.
+pub struct Listed {
+    mask: Mask,
+    /// The others pass, unless their payload was replaced.
+    exact: bool,
+    /// So few pass that a search should not compare the others on its way.
+    rare: bool,
 }
 
 impl Inner {
@@ -140,6 +150,7 @@ impl Inner {
                 .map(|(n, idf)| (n.clone(), Sparse { idf: *idf, ..Sparse::default() }))
                 .collect(),
             indexes: Indexes(HashMap::new(), HashMap::new()),
+            replaced: Mask::default(),
         }
     }
 
@@ -268,6 +279,7 @@ impl Inner {
 
     fn replace_payload(&mut self, slot: u32, p: Point) {
         self.unindex(slot);
+        self.replaced.add(slot);
         self.index(slot, &p.payload);
         self.slots[slot as usize] = Some(Slot { id: p.id, payload: p.payload });
     }
@@ -450,8 +462,23 @@ impl Inner {
         let mut slots = self.lists(f, limit)?.concat();
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|s| self.matches(*s, Some(f)));
+        let exact = self.exact(f).is_some();
+        slots.retain(|s| self.passes(*s, f, exact));
         Some(slots)
+    }
+
+    fn exact(&self, f: &[&Filter]) -> Option<usize> {
+        let [one] = f else { return None };
+        one.exact(&self.indexes)
+    }
+
+    /// For slots from `lists`. Reading the payload is slow and not needed if the lists are
+    /// exact.
+    fn passes(&self, s: u32, f: &[&Filter], exact: bool) -> bool {
+        if exact && !self.replaced.has(s) {
+            return self.slots[s as usize].is_some();
+        }
+        self.matches(s, Some(f))
     }
 
     /// Share of points that pass, estimated from an even sample.
@@ -511,25 +538,34 @@ impl Inner {
             slots.retain(keep);
             return Allowed::Few(slots);
         }
+        let (total, exact) = (self.slots.len(), self.exact(f));
+        // Collecting very many short lists, as with times, takes longer than it can save if
+        // many points pass.
+        let lists = if exact.is_some_and(|n| n < total / 16) { self.lists(f, total) } else { None };
+        let share = match &lists {
+            Some(l) => l.iter().map(|l| l.len()).sum::<usize>() as f64 / total as f64,
+            None => self.share(f),
+        };
         // Walking the graph works well unless hardly any point passes.
-        let share = self.share(f);
         if share < 0.02 {
-            let all = 0..self.slots.len() as u32;
+            let all = 0..total as u32;
             return Allowed::Few(all.filter(|s| keep(s) && self.matches(*s, Some(f))).collect());
         }
         // Reading the payload of every point on the way is slow, so the indexes reject
-        // most of them first. If many pass, that would not save enough.
-        let total = self.slots.len();
-        let mask = (share < 0.3).then(|| self.lists(f, total / 2)).flatten();
-        Allowed::Check(Some(f), without, mask.map(|l| Mask::new(total, &l)))
+        // most of them first. If many pass, only exact lists save enough.
+        let rare = share < 0.3;
+        let lists = if rare && lists.is_none() { self.lists(f, total / 2) } else { lists };
+        let listed = lists.map(|l| Listed { mask: Mask::new(total, &l), exact: exact.is_some(), rare });
+        Allowed::Check(Some(f), without, listed)
     }
 
     fn is_allowed(&self, s: u32, allowed: &Allowed) -> bool {
         match allowed {
             Allowed::Few(slots) => slots.binary_search(&s).is_ok(),
-            Allowed::Check(f, without, mask) => {
-                mask.as_ref().is_none_or(|m| m.has(s)) && !without.contains(&s) && self.matches(s, *f)
+            Allowed::Check(Some(f), without, Some(l)) => {
+                l.mask.has(s) && !without.contains(&s) && self.passes(s, f, l.exact)
             }
+            Allowed::Check(f, without, _) => !without.contains(&s) && self.matches(s, *f),
         }
     }
 
@@ -649,7 +685,10 @@ impl Inner {
         let start = if p.exact || few || small || k >= d.indexed / 4 { 0 } else { d.indexed };
         if start > 0 {
             let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
-            let mask = if let Allowed::Check(_, _, m) = allowed { m.as_ref() } else { None };
+            let mask = match allowed {
+                Allowed::Check(_, _, Some(l)) if l.rare => Some(&l.mask),
+                _ => None,
+            };
             // Nodes that are being inserted right now are compared one by one below.
             let ok =
                 |s: u32| (s as usize) < d.indexed && d.present[s as usize] && self.is_allowed(s, allowed);
@@ -1127,14 +1166,13 @@ mod tests {
             cache: PathBuf::new(),
         };
         let mut c = Inner::new(&[(String::new(), params)].into(), &BTreeMap::new());
-        for f in ["tenth", "area"] {
-            c.set_schema(f, Some(Field::new(&json!("integer")).unwrap()));
+        for (f, kind) in [("tenth", "integer"), ("area", "integer"), ("time", "float")] {
+            c.set_schema(f, Some(Field::new(&json!(kind)).unwrap()));
         }
         for i in 0..points {
             let mut v = vector(i, size);
             Distance::Cosine.prepare(&mut v);
-            let payload =
-                json!({ "tenth": i.wrapping_mul(7919) / 7 % 10, "area": i % 500 / 50, "text": "some words" });
+            let payload = json!({ "tenth": i.wrapping_mul(7919) / 7 % 10, "area": i % 500 / 50, "time": i.wrapping_mul(7919) % points, "text": "some words" });
             let vectors = vec![(String::new(), Vector::Dense(v))];
             let payload = serde_json::from_value(payload).unwrap();
             c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors }));
@@ -1151,11 +1189,16 @@ mod tests {
     fn compare(points: u64, size: usize, queries: u64) {
         let c = filled(points, size, vector);
         // The values of `area` belong to similar vectors, those of `tenth` to any.
-        for (key, tenths) in [("tenth", 1), ("tenth", 2), ("tenth", 5), ("area", 1), ("area", 2)] {
+        for (key, tenths) in
+            [("tenth", 1), ("tenth", 2), ("tenth", 5), ("area", 1), ("area", 2), ("time", 2), ("time", 5)]
+        {
             let any: Vec<u64> = (0..tenths).collect();
-            let f = Filter::parse(Some(&json!({"must": [{"key": key, "match": {"any": any}}]})))
-                .unwrap()
-                .unwrap();
+            let test = if key == "time" {
+                json!({"key": key, "range": {"lt": points * tenths / 10}})
+            } else {
+                json!({"key": key, "match": {"any": any}})
+            };
+            let f = Filter::parse(Some(&json!({ "must": [test] }))).unwrap().unwrap();
             let (f, none) = ([&f], HashSet::new());
             let run = |way: &str| {
                 let (mut found, start) = (Vec::new(), Instant::now());
@@ -1164,9 +1207,7 @@ mod tests {
                     let total = c.slots.len();
                     let allowed = match way {
                         "payload" => Allowed::Check(Some(&f), &none, None),
-                        "mask" => {
-                            Allowed::Check(Some(&f), &none, c.lists(&f, total).map(|l| Mask::new(total, &l)))
-                        }
+                        "now" => c.allowed(Some(&f), &none, None),
                         _ => Allowed::Few(c.narrow(&f, total).unwrap()),
                     };
                     let p = SearchParams::default();
@@ -1176,7 +1217,7 @@ mod tests {
                 (found, start.elapsed().as_secs_f64() * 1000.0 / queries as f64)
             };
             let (right, all) = run("all");
-            for way in ["payload", "mask"] {
+            for way in ["payload", "now"] {
                 let (found, ms) = run(way);
                 let same: usize = found.iter().zip(&right).map(|(a, b)| a.intersection(b).count()).sum();
                 let recall = same as f64 / (queries * 10) as f64;
@@ -1193,6 +1234,76 @@ mod tests {
         compare(6000, 32, 50);
     }
 
+    /// What the indexes say has to be the same as reading every payload.
+    #[test]
+    fn indexes_agree_with_payloads() {
+        let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+        for (f, kind) in
+            [("n", "integer"), ("x", "float"), ("k", "keyword"), ("b", "bool"), ("t", "datetime")]
+        {
+            c.set_schema(f, Some(Field::new(&json!(kind)).unwrap()));
+        }
+        let mut seed = 7u64;
+        let mut pick = |n: usize| ((random(&mut seed) + 0.5) * n as f32) as usize % n;
+        let numbers =
+            [json!(-2), json!(-1), json!(-0.0), json!(0), json!(0.0), json!(1), json!(1.5), json!(2)];
+        let others =
+            [json!(null), json!("1"), json!([]), json!([0, 2]), json!([-1, "a", 1.5]), json!({"a": 1})];
+        let words = [json!("a"), json!("b"), json!(["a", "b"]), json!(1), json!(null)];
+        let day = |d: usize| json!(format!("2026-01-0{}T00:00:00Z", d + 1));
+        for step in 0..6000 {
+            // Many of these replace the payload of a point or bring back a deleted one.
+            let id = PointId::Num(pick(1500) as u64);
+            if step % 7 == 0 {
+                c.apply(Change::Delete(id));
+                continue;
+            }
+            let mut number = || if pick(4) > 0 { numbers[pick(8)].clone() } else { others[pick(6)].clone() };
+            let (n, x) = (number(), number());
+            let payload = json!({"n": n, "x": x, "k": words[pick(5)], "b": pick(2) == 0, "t": day(pick(5))});
+            let point = Point { id, payload: serde_json::from_value(payload).unwrap(), vectors: vec![] };
+            c.apply(if step % 3 == 0 { Change::Payload(point) } else { Change::Put(point) });
+        }
+        assert!(c.slots.len() > c.ids.len());
+        let (mut some, mut trusted) = (0, 0);
+        for _ in 0..4000 {
+            let mut one = || match pick(5) {
+                0 => json!({"key": "k", "match": {"any": [words[pick(2)]]}}),
+                1 => json!({"key": "b", "match": {"value": pick(2) == 0}}),
+                2 => json!({"key": "n", "match": {"any": [pick(4) as i64 - 2, 0]}}),
+                time => {
+                    let mut range = serde_json::Map::new();
+                    for side in ["gt", "gte", "lt", "lte"] {
+                        if pick(3) == 0 {
+                            range.insert(
+                                side.into(),
+                                if time == 3 { day(pick(5)) } else { numbers[pick(8)].clone() },
+                            );
+                        }
+                    }
+                    json!({"key": if time == 3 { "t" } else { ["n", "x"][pick(2)] }, "range": range})
+                }
+            };
+            let (a, b, d) = (one(), one(), one());
+            let f = match pick(5) {
+                0 => json!({"must": [a, b]}),
+                1 => json!({"should": [a, b]}),
+                2 => json!({"must": [a], "must_not": [b]}),
+                3 => json!({"must": [{"should": [a, b]}], "should": [d]}),
+                _ => json!({"must": [a]}),
+            };
+            let parsed = Filter::parse(Some(&f)).unwrap().unwrap();
+            let all = [&parsed];
+            let right: Vec<u32> = (0..c.slots.len() as u32).filter(|s| c.matches(*s, Some(&all))).collect();
+            let found = c.narrow(&all, usize::MAX);
+            assert!(found.is_some() || c.exact(&all).is_none(), "{f}");
+            assert!(found.is_none_or(|x| x == right), "{f}");
+            some += !right.is_empty() as usize;
+            trusted += c.exact(&all).is_some() as usize;
+        }
+        assert!(some > 2000 && trusted > 1000, "{some} {trusted}");
+    }
+
     /// Everything around the query is rejected, and what may be found is far away.
     #[test]
     fn filtered_searches_reach_far_groups() {
@@ -1206,8 +1317,8 @@ mod tests {
             Filter::parse(Some(&json!({"must": [{"key": "area", "match": {"value": 0}}]}))).unwrap().unwrap();
         let (f, none) = ([&f], HashSet::new());
         for q in 6050..6450 {
-            let mask = c.lists(&f, 6000).map(|l| Mask::new(6000, &l));
-            let allowed = Allowed::Check(Some(&f), &none, mask);
+            let mask = Mask::new(6000, &c.lists(&f, 6000).unwrap());
+            let allowed = Allowed::Check(Some(&f), &none, Some(Listed { mask, exact: true, rare: true }));
             let hits =
                 c.search("", &Vector::Dense(far(q, 32)), 10, &allowed, SearchParams::default()).unwrap();
             assert_eq!(hits.len(), 10, "query {q}");

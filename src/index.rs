@@ -65,6 +65,7 @@ pub struct FieldIndex {
 }
 
 /// One bit per slot.
+#[derive(Default)]
 pub struct Mask(Vec<u64>);
 
 impl Mask {
@@ -74,8 +75,14 @@ impl Mask {
         Mask(bits)
     }
 
+    pub fn add(&mut self, slot: u32) {
+        let at = slot as usize / 64;
+        self.0.resize(self.0.len().max(at + 1), 0);
+        self.0[at] |= 1 << (slot % 64);
+    }
+
     pub fn has(&self, slot: u32) -> bool {
-        self.0[slot as usize / 64] >> (slot % 64) & 1 == 1
+        self.0.get(slot as usize / 64).is_some_and(|x| x >> (slot % 64) & 1 == 1)
     }
 }
 
@@ -196,21 +203,46 @@ impl FieldIndex {
     }
 
     fn between(&self, low: f64, high: f64, limit: usize) -> Found<'_> {
-        if low > high {
-            return Found::Lists(0, Vec::new());
+        self.range(&[None, Some(low), None, Some(high)], limit)
+    }
+
+    /// Exactly the values above, from, below and up to these limits.
+    fn range(&self, b: &[Option<f64>; 4], limit: usize) -> Found<'_> {
+        // Zero has two representations that count as the same value.
+        let zero = |x: f64, as_zero: f64| if x == 0.0 { as_zero } else { x };
+        let low = match (b[0], b[1]) {
+            (Some(above), from) if from.is_none_or(|f| above >= f) => Bound::Excluded(zero(above, 0.0)),
+            (_, Some(from)) => Bound::Included(zero(from, -0.0)),
+            _ => Bound::Unbounded,
+        };
+        let high = match (b[2], b[3]) {
+            (Some(below), to) if to.is_none_or(|t| below <= t) => Bound::Excluded(zero(below, -0.0)),
+            (_, Some(to)) => Bound::Included(zero(to, 0.0)),
+            _ => Bound::Unbounded,
+        };
+        if let (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h)) =
+            (low, high)
+        {
+            let open = matches!(low, Bound::Excluded(_)) || matches!(high, Bound::Excluded(_));
+            if l > h || l == h && open {
+                return Found::Lists(0, Vec::new());
+            }
         }
-        let range = (Bound::Included(Num(low)), Bound::Included(Num(high)));
-        Found::of(self.order.range(range).map(|(_, l)| l.as_slice()), limit)
+        Found::of(self.order.range((low.map(Num), high.map(Num))).map(|(_, l)| l.as_slice()), limit)
+    }
+
+    /// If `find` returns nothing that fails the test, as long as the payloads are the ones
+    /// that were indexed: how many lists it may have to collect.
+    pub fn exact(&self, test: &Test) -> Option<usize> {
+        match (test, self.kind.as_str()) {
+            (Test::Any(values), "keyword" | "uuid" | "bool" | "integer") => Some(values.len()),
+            (Test::Range(_), "integer" | "float") | (Test::Dates(_), "datetime") => Some(self.order.len()),
+            _ => None,
+        }
     }
 
     pub fn find(&self, test: &Test, limit: usize, analyzer: Option<&Analyzer>) -> Found<'_> {
         let list = |k: Key| self.exact.get(&k).map_or(&[][..], |l| l);
-        let bounds = |b: &[Option<f64>; 4]| {
-            // Zero has two representations; include both.
-            let low = b[0].into_iter().chain(b[1]).fold(f64::NEG_INFINITY, f64::max);
-            let high = b[2].into_iter().chain(b[3]).fold(f64::INFINITY, f64::min);
-            (if low == 0.0 { -0.0 } else { low }, if high == 0.0 { 0.0 } else { high })
-        };
         match (test, self.kind.as_str()) {
             (Test::Any(values), "keyword" | "uuid" | "bool" | "integer") => {
                 let keys: Option<Vec<Key>> = values.iter().map(|v| self.key(v)).collect();
@@ -229,10 +261,7 @@ impl FieldIndex {
                     None => Found::of(std::iter::empty(), limit),
                 }
             }
-            (Test::Range(b), "integer" | "float") | (Test::Dates(b), "datetime") => {
-                let (low, high) = bounds(b);
-                self.between(low, high, limit)
-            }
+            (Test::Range(b), "integer" | "float") | (Test::Dates(b), "datetime") => self.range(b, limit),
             (Test::Box { top, bottom, .. }, "geo") => self.between(*bottom, *top, limit),
             (Test::Radius { lat, meters, .. }, "geo") => {
                 let d = (meters / 6_371_008.8).to_degrees() + 1e-6;
