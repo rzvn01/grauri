@@ -446,11 +446,6 @@ impl<'a> Request<'a> {
             spend(300 + 60 * found.len());
             lists.push(found);
         }
-        let mut seen = HashSet::new();
-        let among: Option<Vec<Key>> = (!branches.is_empty())
-            .then(|| lists.iter().flatten().map(|x| x.0).filter(|k| seen.insert(*k)).collect());
-        let all = (!filters.is_empty()).then_some(filters.as_slice());
-        let scope = Scope { filters: all, without: &named.ids, among: among.as_deref() };
         let mut mmr = None;
         let query = match &self.body["query"] {
             Value::Object(o) if o.contains_key("nearest") => {
@@ -459,6 +454,13 @@ impl<'a> Request<'a> {
             }
             q => q,
         };
+        // Fusion takes the lists as they are.
+        let fuses = ["fusion", "rrf", "dbsf"].iter().any(|k| query.get(k).is_some());
+        let mut seen = HashSet::new();
+        let among: Option<Vec<Key>> = (!branches.is_empty() && !fuses)
+            .then(|| lists.iter().flatten().map(|x| x.0).filter(|k| seen.insert(*k)).collect());
+        let all = (!filters.is_empty()).then_some(filters.as_slice());
+        let scope = Scope { filters: all, without: &named.ids, among: among.as_deref() };
         let corpus = Filter::parse(self.body["params"]["idf"].get("corpus"))?;
         let corpus = corpus.as_ref();
         let mut params = search_params(self.body)?;
@@ -469,7 +471,7 @@ impl<'a> Request<'a> {
                 0 => parts.scan(None, all, take).into_iter().map(|k| (k, 0.0)).collect(),
                 _ => return Err(bad("a query is required to combine the results of `prefetch`")),
             },
-            Value::Object(o) if ["fusion", "rrf", "dbsf"].iter().any(|k| o.contains_key(*k)) => {
+            Value::Object(o) if fuses => {
                 if branches.is_empty() {
                     return Err(bad("fusion needs at least one prefetch"));
                 }
