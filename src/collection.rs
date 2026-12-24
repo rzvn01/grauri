@@ -1,10 +1,12 @@
 //! In-memory view of one collection. All durable state lives in the engine.
-use crate::column::Column;
+use crate::column::{Column, Tidied};
 use crate::distance::Distance;
 use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Prepared};
-use crate::hnsw::Hit;
+use crate::hnsw::{Hit, Hnsw};
+use crate::ids::{keep, Ids};
 use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
+use crate::memory;
 use crate::packed::{pack, View};
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::rights;
@@ -15,19 +17,21 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Much memory was given back, so the allocator should return it to the system.
-pub static FREED: AtomicBool = AtomicBool::new(false);
 /// Up to this many candidates are checked and compared one by one.
 const FEW: usize = 10_000;
 /// From this many on, payloads in files are read together for a complete comparison.
 const TOGETHER: usize = 1000;
+/// After a failure, deleted points are left out again after this time.
+const AGAIN: Duration = Duration::from_secs(60);
 /// Vectors waiting for the index are compared one by one, so a few are fine.
 const INDEX_FROM: usize = 2000;
 pub const FULL_SCAN_KB: u64 = 64 << 10;
 const SEARCH_EF: usize = 200;
+/// Candidates are left out if they would have to be this many times as far off as others.
+const UNSURE: f32 = 2.5;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Type {
@@ -67,6 +71,8 @@ pub struct Params {
     /// Search on codes with 8, 4, 2 or 1 bits per dimension, originals in a cache
     /// file. Zero searches the originals.
     pub bits: u8,
+    /// The codes were chosen for `on_disk`, not by the client.
+    pub small: bool,
     /// How numbers are rounded and kept in memory.
     pub kind: Type,
     pub cache: PathBuf,
@@ -85,19 +91,46 @@ struct Sparse {
 
 struct Multi {
     params: Params,
-    vectors: Vec<Option<Vec<f32>>>,
+    vectors: Vec<Option<Rows>>,
 }
 
-struct Slot {
-    id: PointId,
-    payload: Place,
+/// The vectors of one point, in the data type that was asked for.
+#[derive(Clone)]
+enum Rows {
+    Full(Box<[f32]>),
+    Half(Box<[half::f16]>),
+    Bytes(Box<[u8]>),
+}
+
+impl Rows {
+    /// The numbers were rounded to the type before.
+    fn new(v: &[f32], kind: Type) -> Rows {
+        match kind {
+            Type::Full => Rows::Full(v.into()),
+            Type::Half => Rows::Half(v.iter().map(|x| half::f16::from_f32(*x)).collect()),
+            Type::Bytes => Rows::Bytes(v.iter().map(|x| *x as u8).collect()),
+        }
+    }
+
+    fn floats(&self) -> Cow<'_, [f32]> {
+        match self {
+            Rows::Full(v) => Cow::Borrowed(v),
+            Rows::Half(v) => {
+                let mut out = vec![0.0; v.len()];
+                half::slice::HalfFloatSliceExt::convert_to_f32_slice(&v[..], &mut out);
+                Cow::Owned(out)
+            }
+            Rows::Bytes(v) => Cow::Owned(v.iter().map(|x| *x as f32).collect()),
+        }
+    }
 }
 
 pub struct Inner {
     /// Changes when slots get new numbers.
     pub generation: u64,
-    ids: BTreeMap<PointId, u32>,
-    slots: Vec<Option<Slot>>,
+    ids: Ids,
+    /// Where the payload of each slot is, or `Place::NONE` if the point is deleted.
+    slots: Vec<Place>,
     payloads: Payloads,
     dense: BTreeMap<String, Column>,
     sparse: BTreeMap<String, Sparse>,
@@ -105,8 +138,16 @@ pub struct Inner {
     indexes: Indexes,
     /// Slots whose payload was replaced. The indexes still have the old values too.
     replaced: Mask,
-    /// Payloads could not be read, so deleted points keep their room.
-    stuck: bool,
+    /// When something in the cache could not be read or written, so that deleted points keep
+    /// their room.
+    stuck: Option<Instant>,
+}
+
+/// How to leave out deleted points: the new number of every slot, and what depends on them.
+pub struct Plan {
+    moved: Vec<u32>,
+    vectors: Vec<Tidied>,
+    indexes: HashMap<String, FieldIndex>,
 }
 
 pub enum Change {
@@ -165,7 +206,7 @@ impl Inner {
     pub fn new(dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> Inner {
         Inner {
             generation: 0,
-            ids: BTreeMap::new(),
+            ids: Ids::default(),
             slots: Vec::new(),
             payloads: Payloads::default(),
             dense: dense
@@ -184,7 +225,7 @@ impl Inner {
                 .collect(),
             indexes: Indexes(HashMap::new(), HashMap::new()),
             replaced: Mask::default(),
-            stuck: false,
+            stuck: None,
         }
     }
 
@@ -291,21 +332,21 @@ impl Inner {
     pub fn apply(&mut self, change: Change) {
         match change {
             Change::Delete(id) => {
-                if let Some(slot) = self.ids.remove(&id) {
+                if let Some(slot) = self.ids.remove(id) {
                     self.kill(slot);
                 }
             }
             Change::Payload(p) => {
-                if let Some(&slot) = self.ids.get(&p.id) {
+                if let Some(slot) = self.ids.get(p.id) {
                     self.replace_payload(slot, p);
                 }
             }
-            Change::Follow(p) => match self.ids.get(&p.id) {
-                Some(&slot) if self.vectors(slot) == p.vectors => self.replace_payload(slot, p),
+            Change::Follow(p) => match self.ids.get(p.id) {
+                Some(slot) if self.has_vectors(slot, &p.vectors) => self.replace_payload(slot, p),
                 _ => self.apply(Change::Put(p)),
             },
             Change::Put(p) => {
-                if let Some(&slot) = self.ids.get(&p.id) {
+                if let Some(slot) = self.ids.get(p.id) {
                     let cheap = !self.dense.values().any(|d| d.params.bits > 0);
                     if cheap && self.vectors(slot) == p.vectors {
                         return self.replace_payload(slot, p);
@@ -322,10 +363,19 @@ impl Inner {
         self.replaced.add(slot);
         let raw = pack(&p.payload);
         self.index(slot, View::new(&raw));
-        let new = Slot { id: p.id, payload: self.payloads.put(&raw) };
-        if let Some(old) = self.slots[slot as usize].replace(new) {
-            self.payloads.free(old.payload);
-        }
+        let new = self.payloads.put(&raw);
+        self.payloads.free(std::mem::replace(&mut self.slots[slot as usize], new));
+    }
+
+    fn live(&self, slot: u32) -> bool {
+        self.slots.get(slot as usize).is_some_and(|p| *p != Place::NONE)
+    }
+
+    /// Whether these are the vectors of a point. A vector that cannot be read counts as
+    /// another one: whoever asks has the right one and stores it again.
+    fn has_vectors(&self, slot: u32, vectors: &[(String, Vector)]) -> bool {
+        self.dense.values().all(|d| !d.present[slot as usize] || d.try_at(slot).is_ok())
+            && self.vectors(slot) == vectors
     }
 
     fn index(&mut self, slot: u32, payload: View) {
@@ -338,9 +388,10 @@ impl Inner {
         if !indexes.values().any(|i| i.scores.is_some()) {
             return;
         }
-        if let Some(s) = &self.slots[slot as usize] {
+        let place = self.slots[slot as usize];
+        if place != Place::NONE {
             // The change is stored already, so it cannot fail any more.
-            let old = self.payloads.get(s.payload).map_err(|e| eprintln!("{e}")).ok();
+            let old = self.payloads.get(place).map_err(|e| eprintln!("{e}")).ok();
             let old = old.as_ref().map(Packed::view);
             indexes.iter_mut().for_each(|(path, i)| i.remove(slot, old, path, &fields[path]));
         }
@@ -352,8 +403,13 @@ impl Inner {
 
     /// An index over all payloads, for `put_schema`. Nothing may change in between.
     pub fn build_index(&self, path: &str, field: Field) -> Result<(Arc<Field>, FieldIndex), String> {
-        let all = self.slots.iter().enumerate();
-        self.index_of(path, field, all.filter_map(|(slot, s)| Some((s.as_ref()?.payload, slot as u32))))
+        self.index_of(path, field, self.places().map(|(slot, p)| (p, slot)))
+    }
+
+    /// The payloads of all points.
+    fn places(&self) -> impl Iterator<Item = (u32, Place)> + '_ {
+        let all = self.slots.iter().enumerate().filter(|(_, p)| **p != Place::NONE);
+        all.map(|(slot, p)| (slot as u32, *p))
     }
 
     fn index_of(
@@ -420,8 +476,9 @@ impl Inner {
 
     fn kill(&mut self, slot: u32) {
         self.unindex(slot);
-        if let Some(old) = self.slots[slot as usize].take() {
-            self.payloads.free(old.payload);
+        let old = std::mem::replace(&mut self.slots[slot as usize], Place::NONE);
+        if old != Place::NONE {
+            self.payloads.free(old);
         }
         self.multi.values_mut().for_each(|x| x.vectors[slot as usize] = None);
         for s in self.sparse.values_mut() {
@@ -438,10 +495,7 @@ impl Inner {
         let raw = pack(&p.payload);
         self.index(self.slots.len() as u32, View::new(&raw));
         let payload = self.payloads.put(&raw);
-        self.append_slot(Slot { id: p.id, payload }, &p.vectors);
-    }
-
-    fn append_slot(&mut self, new: Slot, vectors: &[(String, Vector)]) {
+        let vectors = &p.vectors;
         let slot = self.slots.len() as u32;
         let find = |name: &str| vectors.iter().find(|(n, _)| n == name).map(|(_, v)| v);
         for (name, d) in &mut self.dense {
@@ -466,56 +520,108 @@ impl Inner {
         }
         for (name, x) in &mut self.multi {
             x.vectors.push(match find(name) {
-                Some(Vector::Multi(_, v)) => Some(v.clone()),
+                Some(Vector::Multi(_, v)) => Some(Rows::new(v, x.params.kind)),
                 _ => None,
             });
         }
-        self.ids.insert(new.id, slot);
-        self.slots.push(Some(new));
+        self.ids.push(p.id);
+        self.slots.push(payload);
     }
 
-    /// Drops the room taken by deleted points once they are the majority.
-    pub fn compact(&mut self) {
-        let dead = self.slots.len() - self.ids.len();
-        if dead < 5000 || dead < self.ids.len() || self.stuck {
-            return;
+    /// Begins to drop the room of deleted points once they are the majority, or already if
+    /// they are some and memory is short. Nothing changes yet, so searches go on. No point may
+    /// change until `leave_out`.
+    pub fn plan(&self, short: bool) -> Option<Result<Plan, String>> {
+        let (dead, live) = (self.slots.len() - self.ids.len(), self.ids.len());
+        let few = if short { dead < 1000 || dead < live / 10 } else { dead < 5000 || dead < live };
+        if few || self.stuck.is_some_and(|at| at.elapsed() < AGAIN) {
+            return None;
         }
-        let multi = self.multi.iter().map(|(n, x)| (n.clone(), x.params.clone()));
-        let dense = self.dense.iter().map(|(n, d)| (n.clone(), d.params.clone())).chain(multi).collect();
-        let sparse = self.sparse.iter().map(|(n, s)| (n.clone(), s.idf)).collect();
-        let mut fresh = Inner::new(&dense, &sparse);
-        fresh.generation = self.generation + 1;
-        for (path, field) in &self.indexes.1 {
-            let field = Field::new(&field.spec).expect("the settings were accepted before");
-            let all = self.ids.values().enumerate().map(|(new, old)| (self.place(*old), new as u32));
-            match self.index_of(path, field, all) {
-                Ok(index) => drop(fresh.put_schema(path, Some(index))),
-                Err(e) => {
-                    eprintln!("deleted points keep their room: {e}");
-                    self.stuck = true;
-                    return;
-                }
+        let mut next = 0;
+        let number = |p: &Place| {
+            next += u32::from(*p != Place::NONE);
+            if *p == Place::NONE {
+                u32::MAX
+            } else {
+                next - 1
             }
+        };
+        Some(self.plan_for(self.slots.iter().map(number).collect()))
+    }
+
+    fn plan_for(&self, moved: Vec<u32>) -> Result<Plan, String> {
+        let vectors = self.dense.values().map(|d| d.tidy(&moved)).collect::<Result<_, _>>()?;
+        let mut indexes = HashMap::new();
+        for (path, field) in &self.indexes.1 {
+            let (mut index, mut failed) = (FieldIndex::new(field), None);
+            let all = self.places().map(|(old, p)| (p, moved[old as usize]));
+            self.payloads.each(all, &mut |slot, raw| match raw {
+                Ok(raw) => index.add(*slot, raw.view(), path, field),
+                Err(e) => failed = Some(e),
+            });
+            failed.map_or(Ok(()), Err)?;
+            indexes.insert(path.clone(), index);
         }
-        for (&id, &slot) in &self.ids {
-            fresh.append_slot(Slot { id, payload: self.place(slot) }, &self.vectors(slot));
+        Ok(Plan { moved, vectors, indexes })
+    }
+
+    /// Takes the deleted points out. What is left moves together, and the search index stays.
+    pub fn leave_out(&mut self, plan: Result<Plan, String>) {
+        let Plan { moved, vectors, indexes } = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("deleted points keep their room: {e}");
+                self.stuck = Some(Instant::now());
+                return;
+            }
+        };
+        self.stuck = None;
+        self.indexes.0 = indexes;
+        self.replaced = Mask::default();
+        for (d, v) in self.dense.values_mut().zip(vectors) {
+            d.renumber(&moved, v);
         }
-        fresh.payloads = std::mem::take(&mut self.payloads);
-        *self = fresh;
-        FREED.store(true, Ordering::Relaxed);
+        for x in self.multi.values_mut() {
+            keep(&mut x.vectors, &moved);
+        }
+        for x in self.sparse.values_mut() {
+            keep(&mut x.vectors, &moved);
+            x.lists.retain(|_, list| {
+                list.retain_mut(|(slot, _)| {
+                    *slot = moved[*slot as usize];
+                    *slot != u32::MAX
+                });
+                list.shrink_to_fit();
+                !list.is_empty()
+            });
+            x.counts.retain(|_, n| *n > 0);
+        }
+        self.ids.renumber(&moved);
+        keep(&mut self.slots, &moved);
+        self.generation += 1;
+        memory::freed();
+    }
+
+    /// Bytes that the search indexes will need for points that are not in them.
+    pub fn expected(&self) -> usize {
+        if self.slots.len() < INDEX_FROM {
+            return 0;
+        }
+        self.dense.values().map(Column::expected).sum()
     }
 
     /// None for a hidden point, as for one that does not exist.
     pub fn slot(&self, id: PointId) -> Option<u32> {
-        self.ids.get(&id).copied().filter(|s| rights::shows(self, *s))
+        self.ids.get(id).filter(|s| rights::shows(self, *s))
     }
 
     pub fn id(&self, slot: u32) -> PointId {
-        self.slots[slot as usize].as_ref().expect("slot is live").id
+        self.ids.of(slot)
     }
 
     fn place(&self, slot: u32) -> Place {
-        self.slots[slot as usize].as_ref().expect("slot is live").payload
+        debug_assert!(self.live(slot));
+        self.slots[slot as usize]
     }
 
     pub fn raw(&self, slot: u32) -> Packed<'_> {
@@ -548,19 +654,18 @@ impl Inner {
     }
 
     pub fn payload_job(&self) -> Option<Job> {
-        let all = self.slots.iter().enumerate();
-        self.payloads.job(all.filter_map(|(slot, s)| Some((slot as u32, s.as_ref()?.payload))))
+        self.payloads.job(self.places())
     }
 
     /// Takes over the result of a job that began in the same generation.
     pub fn payloads_moved(&mut self, moved: Option<Moved>) {
         let slots = &mut self.slots;
         self.payloads.finish(moved, |slot, change| {
-            if let Some(Some(s)) = slots.get_mut(slot as usize) {
-                change(&mut s.payload);
+            if let Some(p) = slots.get_mut(slot as usize).filter(|p| **p != Place::NONE) {
+                change(p);
             }
         });
-        FREED.store(true, Ordering::Relaxed);
+        memory::freed();
     }
 
     pub fn vector(&self, slot: u32, name: &str) -> Option<Vector> {
@@ -568,7 +673,10 @@ impl Inner {
             return d.present[slot as usize].then(|| Vector::Dense(d.at(slot).to_vec()));
         }
         if let Some(x) = self.multi.get(name) {
-            return Some(Vector::Multi(x.params.size, x.vectors[slot as usize].clone()?));
+            return Some(Vector::Multi(
+                x.params.size,
+                x.vectors[slot as usize].as_ref()?.floats().into_owned(),
+            ));
         }
         let (i, v) = self.sparse.get(name)?.vectors[slot as usize].clone()?;
         Some(Vector::Sparse(i, v))
@@ -591,11 +699,13 @@ impl Inner {
 
     /// The same without the rule for the key.
     pub fn fits(&self, slot: u32, all: &[&Filter]) -> bool {
-        let Some(s) = &self.slots[slot as usize] else { return false };
+        if !self.live(slot) {
+            return false;
+        }
         if let Some(yes) = self.answered(slot, all) {
             return yes;
         }
-        match self.payloads.in_memory(s.payload) {
+        match self.payloads.in_memory(self.place(slot)) {
             Some(v) => self.holds(slot, &Doc::Here(v), all),
             None => self.holds(slot, &Doc::Later(&|| self.raw(slot), Default::default()), all),
         }
@@ -664,7 +774,7 @@ impl Inner {
 
     /// What such a mask says about a slot. None if its payload has to be read.
     pub fn listed(&self, slot: u32, mask: &Mask) -> Option<bool> {
-        if self.slots[slot as usize].is_none() || !mask.has(slot) {
+        if !self.live(slot) || !mask.has(slot) {
             return Some(false);
         }
         (!self.replaced.has(slot)).then_some(true)
@@ -672,7 +782,7 @@ impl Inner {
 
     /// The points that a key with a rule may see, for statistics.
     pub fn visible(&self) -> impl Iterator<Item = u32> + '_ {
-        let live = (0..self.slots.len() as u32).filter(|s| self.slots[*s as usize].is_some());
+        let live = (0..self.slots.len() as u32).filter(|s| self.live(*s));
         live.inspect(|_| tick(1)).filter(|s| rights::may_show(self, *s))
     }
 
@@ -692,7 +802,7 @@ impl Inner {
     /// exact.
     fn passes(&self, s: u32, f: &Test, exact: bool) -> bool {
         if exact && !self.replaced.has(s) {
-            return self.slots[s as usize].is_some();
+            return self.live(s);
         }
         self.check(s, f)
     }
@@ -714,11 +824,7 @@ impl Inner {
         let (mut out, mut read) = (Vec::new(), Vec::new());
         // The rule for the key comes first. For hidden points, nothing is read for the filter.
         let unknown = slots.filter(|s| rights::may_show(self, *s)).filter(|s| {
-            let known = if exact && !self.replaced.has(*s) {
-                Some(self.slots[*s as usize].is_some())
-            } else {
-                self.known(*s, f)
-            };
+            let known = if exact && !self.replaced.has(*s) { Some(self.live(*s)) } else { self.known(*s, f) };
             out.extend(known.filter(|yes| *yes).map(|_| *s));
             let more = known.is_none();
             more && !self.about(*s, |c| f.filters.iter().any(|f| f.rejects(c)))
@@ -744,7 +850,7 @@ impl Inner {
                 None => only = false,
             }
         }
-        let live = self.slots[s as usize].is_some();
+        let live = self.live(s);
         if only || !live {
             return Some(live);
         }
@@ -760,8 +866,7 @@ impl Inner {
             let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             ((x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 20) % total.max(1)
         });
-        let live = |s: &u32| self.slots.get(*s as usize).is_some_and(Option::is_some);
-        sample.map(|s| s as u32).filter(live).collect()
+        sample.map(|s| s as u32).filter(|s| self.live(*s)).collect()
     }
 
     /// Share of points that pass, estimated from a sample.
@@ -786,8 +891,7 @@ impl Inner {
             ids.sort_unstable();
             return Box::new(ids.into_iter().map(|(_, s)| s));
         }
-        let start = from.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
-        let all = self.ids.range((start, std::ops::Bound::Unbounded)).map(|(_, s)| *s);
+        let all = self.ids.from(from);
         let filters = match f {
             Some(f) => f,
             None if rights::active() => &[],
@@ -847,7 +951,7 @@ impl Inner {
         rights::prepare(self);
         let keep = |s: &u32| !without.contains(s);
         if let Some(set) = among {
-            let live = |s: &u32| keep(s) && self.slots[*s as usize].is_some() && rights::shows(self, *s);
+            let live = |s: &u32| keep(s) && self.live(*s) && rights::shows(self, *s);
             let mut slots: Vec<u32> = set.iter().copied().filter(live).collect();
             if let Some(f) = f {
                 slots = self.passing(slots.into_iter(), &self.test(f), false);
@@ -981,6 +1085,7 @@ impl Inner {
                 let pool = if rescore {
                     // The coarser the codes, the more candidates are compared again.
                     let (more, least) = match d.params.bits {
+                        2 if d.params.small => (5.0, 300),
                         8 => (2.0, 20),
                         4 => (2.0, 20),
                         2 => (3.0, 40),
@@ -1002,19 +1107,41 @@ impl Inner {
                 }
                 let mut hits = top.finish();
                 if rescore {
-                    let slots: Vec<u32> = hits.iter().map(|h| h.1).collect();
                     let mut best = Top::new(k);
-                    // In parts: these vectors may not fit in memory together.
-                    for part in slots.chunks(1024) {
-                        tick(part.len());
-                        for (s, row) in part.iter().zip(d.few(part)) {
-                            best.add(Hit(metric.sim(&q, &row), *s));
-                        }
-                    }
+                    // The first ones show how far the codes are off, so that only those of the
+                    // others are read that can still be among the best.
+                    let first =
+                        if d.params.small && p.oversampling.is_none() { (2 * k).max(k + 30) } else { pool };
+                    let (first, others) = hits.split_at(first.min(hits.len()));
+                    let mut off = 0.0;
+                    self.compare_again(d, &q, first, &mut best, &mut off);
+                    let off = (off / first.len().max(1) as f64).sqrt() as f32;
+                    let least = best.heap.peek().map_or(f32::NEG_INFINITY, |h| h.0 .0);
+                    let near = others.partition_point(|h| h.0 + UNSURE * off >= least);
+                    self.compare_again(d, &q, &others[..near], &mut best, &mut 0.0);
                     hits = best.finish();
                 }
                 Ok(self.shown(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect()))
             }
+        }
+    }
+
+    /// Compares candidates by their original vectors. Adds up the squares of what the codes
+    /// were off.
+    fn compare_again(&self, d: &Column, q: &[f32], all: &[Hit], best: &mut Top, off: &mut f64) {
+        // In parts: these vectors may not fit in memory together.
+        for part in all.chunks(1024) {
+            tick(part.len());
+            let mut part = part.to_vec();
+            part.sort_unstable_by_key(|h| h.1);
+            let slots: Vec<u32> = part.iter().map(|h| h.1).collect();
+            d.few(&slots, |s, row| {
+                let sim = d.params.distance.sim(q, row);
+                if let Ok(at) = part.binary_search_by_key(&s, |h| h.1) {
+                    *off += f64::from(sim - part[at].0).powi(2);
+                }
+                best.add(Hit(sim, s));
+            });
         }
     }
 
@@ -1113,7 +1240,7 @@ impl Inner {
             return Ok(d.present[i].then(|| Raw::Rows(d.at(slot))));
         }
         if let Some(x) = self.multi.get(name) {
-            return Ok(x.vectors[i].as_deref().map(|v| Raw::Rows(Cow::Borrowed(v))));
+            return Ok(x.vectors[i].as_ref().map(|v| Raw::Rows(v.floats())));
         }
         let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
         Ok(s.vectors[i].as_ref().map(|(t, v)| Raw::Sparse(t, v)))
@@ -1141,17 +1268,22 @@ impl Inner {
     pub fn change_index(&mut self, new: &BTreeMap<String, Params>) {
         for (name, d) in &mut self.dense {
             let Some(p) = new.get(name) else { continue };
-            d.params.full_scan = p.full_scan;
+            (d.params.full_scan, d.params.small) = (p.full_scan, p.small);
             if p.bits != d.params.bits {
-                *d = d.rebuilt(Params { cache: d.params.cache.clone(), ..p.clone() });
+                d.change(Params { cache: d.params.cache.clone(), ..p.clone() });
             } else if (p.m, p.ef_construct) != (d.params.m, d.params.ef_construct) {
                 (d.params.m, d.params.ef_construct) = (p.m, p.ef_construct);
-                d.graph = crate::hnsw::Hnsw::new(p.m, p.ef_construct);
+                d.graph = Hnsw::new(p.m, p.ef_construct);
                 d.indexed = 0;
                 d.open.clear();
                 d.stored = 0;
             }
         }
+    }
+
+    pub fn graph_empty(&self, name: &str) -> Option<Hnsw> {
+        let p = &self.dense.get(name)?.params;
+        Some(Hnsw::new(p.m, p.ef_construct))
     }
 
     pub fn slots(&self) -> usize {
@@ -1192,8 +1324,10 @@ impl Inner {
     pub fn graph_nodes(&self, name: &str, slots: std::ops::Range<usize>) -> Vec<crate::stored::Node> {
         let Some(d) = self.dense.get(name) else { return Vec::new() };
         let mut out = Vec::with_capacity(slots.len());
-        let live = slots.filter(|s| d.present[*s] && self.slots[*s].is_some());
-        d.each(live.map(|s| s as u32), |slot, v| {
+        let live = slots.filter(|s| d.present[*s] && self.live(*s as u32));
+        d.try_each(live.map(|s| s as u32), |slot, v| {
+            // Without its checksum, a node is of no use.
+            let Ok(v) = v else { return };
             let (level, links) = d.graph.node(slot as usize);
             out.push(crate::stored::Node {
                 slot,
@@ -1211,17 +1345,18 @@ impl Inner {
         let start = slots.start;
         out.resize(slots.end, None);
         let Some(d) = self.dense.get(name) else { return };
-        let live = slots.filter(|s| d.present[*s] && self.slots[*s].is_some());
-        d.each(live.map(|s| s as u32), |slot, v| out[slot as usize] = Some(crate::stored::checksum(v)));
+        let live = slots.filter(|s| d.present[*s] && self.live(*s as u32));
+        d.try_each(live.map(|s| s as u32), |slot, v| {
+            out[slot as usize] = v.ok().map(crate::stored::checksum)
+        });
         debug_assert!(out.len() >= start);
     }
 
     /// Takes over a graph from a file, unless something changed meanwhile.
-    pub fn graph_restore(&mut self, name: &str, g: crate::stored::Graph, generation: u64) -> bool {
+    pub(crate) fn graph_restore(&mut self, name: &str, g: crate::stored::Graph, generation: u64) -> bool {
         let same = self.generation == generation;
         let Some(d) = self.dense.get_mut(name).filter(|d| same && d.indexed == 0) else { return false };
-        let weak = g.open.iter().filter(|(_, missing)| !missing).map(|(s, _)| *s).collect();
-        d.graph = crate::hnsw::Hnsw::restored(d.params.m, d.params.ef_construct, g.nodes, &weak);
+        d.graph = g.graph;
         d.indexed = g.slots;
         d.stored = g.slots;
         d.open = g.open;
@@ -1248,13 +1383,11 @@ impl Inner {
         for (name, d) in &self.dense {
             if !d.open.is_empty() {
                 let part = &d.open[d.open.len().saturating_sub(64 * threads)..];
-                let sim = |a: u32, b: u32| d.sim(a, b);
                 std::thread::scope(|s| {
                     for slots in part.chunks(part.len().div_ceil(threads)) {
                         s.spawn(move || {
-                            for (i, _) in slots.iter().filter(|(i, _)| self.slots[*i as usize].is_some()) {
-                                let own = d.at(*i);
-                                d.graph.insert(*i, &d.compare(&own), &sim);
+                            for (i, _) in slots.iter().filter(|(i, _)| self.live(*i)) {
+                                d.insert(*i);
                             }
                         });
                     }
@@ -1267,15 +1400,13 @@ impl Inner {
                 continue;
             }
             let next = std::sync::atomic::AtomicUsize::new(d.indexed);
-            let sim = |a: u32, b: u32| d.sim(a, b);
             let work = || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= end {
                     break;
                 }
-                if d.present[i] && self.slots[i].is_some() {
-                    let own = d.at(i as u32);
-                    d.graph.insert(i as u32, &d.compare(&own), &sim);
+                if d.present[i] && self.live(i as u32) {
+                    d.insert(i as u32);
                 }
             };
             // The first nodes would not see each other when added in parallel.
@@ -1496,9 +1627,19 @@ pub fn average(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
     p.iter().zip(mean(negative)).map(|(p, n)| p + p - n).collect()
 }
 
+/// Vectors with fewer dimensions keep more bits for `on_disk`: a code needs a certain length
+/// to tell neighbours apart.
+fn bits_on_disk(size: u64) -> u8 {
+    match size {
+        128.. => 2,
+        64.. => 4,
+        _ => 8,
+    }
+}
+
 /// Bits per dimension for searches. All methods use the same kind of codes, in the
-/// size that was asked for.
-fn bits_of(v: &Value, whole: &Value) -> ApiResult<u8> {
+/// size that was asked for. `small` is about vectors with `on_disk`, see `parse_params`.
+fn bits_of(v: &Value, whole: &Value, small: bool) -> ApiResult<u8> {
     let bad = |m: String| ApiError::BadRequest(m);
     let own = [v, whole].into_iter().map(|v| &v["quantization_config"]).find(|q| q.is_object());
     let turbo = |t: &Value| match t.as_str() {
@@ -1507,7 +1648,8 @@ fn bits_of(v: &Value, whole: &Value) -> ApiResult<u8> {
         _ => 0,
     };
     let Some(q) = own else {
-        return Ok(if v["on_disk"] == json!(true) { 8 } else { turbo(&v["datatype"]) });
+        let on_disk = if small { bits_on_disk(v["size"].as_u64().unwrap_or(0)) } else { 8 };
+        return Ok(if v["on_disk"] == json!(true) { on_disk } else { turbo(&v["datatype"]) });
     };
     let (kind, given) = q
         .as_object()
@@ -1529,7 +1671,9 @@ fn bits_of(v: &Value, whole: &Value) -> ApiResult<u8> {
     }
 }
 
-pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
+/// With `small`, `on_disk` means codes of 2 bits instead of 8. Collections from the time
+/// before that keep the 8 bits, because their results could change.
+pub fn parse_params(v: &Value, whole: &Value, small: bool) -> ApiResult<Params> {
     let bad = |m: String| ApiError::BadRequest(m);
     let size = v["size"].as_u64().filter(|s| (1..=65536).contains(s));
     let name = v["distance"].as_str().unwrap_or_default();
@@ -1552,7 +1696,8 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
         ef_construct: own("ef_construct", 100).clamp(4, 4096),
         full_scan: own("full_scan_threshold", FULL_SCAN_KB).saturating_mul(1024),
         multi,
-        bits: match bits_of(v, whole)? {
+        small: small && !v["quantization_config"].is_object() && !whole["quantization_config"].is_object(),
+        bits: match bits_of(v, whole, small)? {
             _ if multi => 0,
             // These take one byte already.
             8 if v["datatype"] == json!("uint8") && v["on_disk"] != json!(true) => 0,
@@ -1571,7 +1716,7 @@ pub fn parse_params(v: &Value, whole: &Value) -> ApiResult<Params> {
 }
 
 /// Settings that change resource use but not results are accepted and reported.
-pub fn ignored_settings(config: &Value) -> Vec<String> {
+pub fn ignored_settings(config: &Value, small: bool) -> Vec<String> {
     let mut out = Vec::new();
     let named = config["vectors"].as_object().into_iter().flat_map(|o| o.values());
     if config["quantization_config"].is_object()
@@ -1593,7 +1738,15 @@ pub fn ignored_settings(config: &Value) -> Vec<String> {
             out.push(format!("{at}quantization_config: 2 bits are used instead of 1.5"));
         }
         if v["on_disk"] == json!(true) {
-            out.push(format!("{at}on_disk: originals are on disk, short codes stay in memory"));
+            let bits = parse_params(v, config, small).map_or(8, |p| p.bits);
+            let more = if small || bits != 8 || q.is_object() || config["quantization_config"].is_object() {
+                ""
+            } else {
+                "; set `on_disk` again for codes that need less memory"
+            };
+            out.push(format!(
+                "{at}on_disk: originals are on disk, codes of {bits} bits per dimension stay in memory{more}"
+            ));
         }
         if v["datatype"].as_str().is_some_and(|t| t.starts_with("turbo")) {
             out.push(format!("{at}datatype: originals are kept as float32, searches use codes of that size"));
@@ -1639,6 +1792,7 @@ mod tests {
             full_scan: 0,
             multi: false,
             bits: 0,
+            small: false,
             kind: Type::Full,
             cache: PathBuf::new(),
         };
@@ -1654,12 +1808,16 @@ mod tests {
             let payload = serde_json::from_value(payload).unwrap();
             c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors }));
         }
-        while c.dense[""].indexed < points as usize {
+        build(&mut c);
+        c
+    }
+
+    fn build(c: &mut Inner) {
+        while c.dense[""].indexed < c.slots.len() || !c.dense[""].open.is_empty() {
             c.index_reserve();
             let done = c.index_step(4);
             c.index_commit(done, 4);
         }
-        c
     }
 
     /// Prints time and accuracy for each way through a filtered search.
@@ -1762,8 +1920,7 @@ mod tests {
             json!({"must_not": [{"is_empty": {"key": "x"}}]}),
         ] {
             let f = parse(f);
-            let right: HashSet<u32> =
-                c.ids.values().copied().filter(|s| c.matches(*s, Some(&[&f]))).collect();
+            let right: HashSet<u32> = c.ids.from(None).filter(|s| c.matches(*s, Some(&[&f]))).collect();
             assert_eq!(c.scan(None, Some(&[&f])).collect::<HashSet<_>>(), right);
             let found = c.passing(0..c.slots.len() as u32, &c.test(&[&f]), false);
             assert_eq!(found.into_iter().collect::<HashSet<_>>(), right);
@@ -1861,18 +2018,61 @@ mod tests {
             };
             (0..12_000).for_each(|i| put(&mut c, i));
             (0..12_000).filter(|i| i % 5 > 0).for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
-            c.compact();
+            let plan = c.plan(false).unwrap();
+            c.leave_out(plan);
             assert_eq!((c.slots.len(), c.generation), (2400, 1));
             (12_000..12_100).for_each(|i| put(&mut c, i));
-            for (id, slot) in &c.ids {
-                let PointId::Num(i) = id else { panic!() };
-                assert_eq!(Value::Object(c.payload(*slot)), json!({"k": i % 7, "i": i}));
+            for slot in c.ids.from(None) {
+                let PointId::Num(i) = c.id(slot) else { panic!() };
+                assert_eq!(Value::Object(c.payload(slot)), json!({"k": i % 7, "i": i}));
             }
             let f = Filter::parse(Some(&json!({"must": [{"key": "k", "match": {"value": 3}}]})))
                 .unwrap()
                 .unwrap();
-            let right: Vec<u32> = c.ids.values().copied().filter(|s| c.matches(*s, Some(&[&f]))).collect();
+            let right: Vec<u32> = c.ids.from(None).filter(|s| c.matches(*s, Some(&[&f]))).collect();
             assert_eq!(c.narrow(&[&f], usize::MAX).unwrap(), right);
+        }
+    }
+
+    /// Searches find as much as before, without a new index.
+    #[test]
+    fn the_search_index_stays_when_deleted_points_are_left_out() {
+        for bits in [0, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = filled(12_000, 32, vector);
+            let p = c.dense[""].params.clone();
+            c.change_index(&[(String::new(), Params { bits, cache: dir.path().into(), ..p })].into());
+            build(&mut c);
+            let none = HashSet::new();
+            let recall = |c: &Inner| {
+                let mut found = 0;
+                for q in 0..100 {
+                    let q = Vector::Dense(vector(20_000 + q * 7, 32));
+                    let ids = |p: SearchParams| -> HashSet<PointId> {
+                        let hits = c.search("", &q, 10, &c.allowed(None, &none, None), p).unwrap();
+                        hits.into_iter().map(|h| c.id(h.0)).collect()
+                    };
+                    let exact = ids(SearchParams { exact: true, ..Default::default() });
+                    found += ids(SearchParams::default()).intersection(&exact).count();
+                }
+                found as f64 / 1000.0
+            };
+            assert!(recall(&c) > 0.97);
+            (0..12_000).filter(|i| i % 5 > 1).for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
+            assert!(c.plan(false).is_some() && c.plan(true).is_some());
+            let plan = c.plan(false).unwrap();
+            c.leave_out(plan);
+            assert!(c.plan(true).is_none());
+            assert_eq!((c.slots.len(), c.dense[""].indexed), (4800, 4800));
+            let at_once = recall(&c);
+            build(&mut c);
+            let later = recall(&c);
+            assert!(at_once > 0.9 && later > 0.97, "{bits} bits: {at_once} {later}");
+            for i in (0..12_000).filter(|i| i % 5 < 2) {
+                let mut v = vector(i, 32);
+                Distance::Cosine.prepare(&mut v);
+                assert_eq!(c.vector(c.slot(PointId::Num(i)).unwrap(), ""), Some(Vector::Dense(v)));
+            }
         }
     }
 

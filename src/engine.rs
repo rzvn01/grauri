@@ -9,6 +9,7 @@
 use crate::follow::Follower;
 use crate::frame;
 use crate::fsio::{self, crash_point};
+use crate::memory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -39,6 +40,8 @@ pub enum Error {
     TooLarge,
     /// So little room is left that new data is refused. The number is what is free.
     Full(u64),
+    /// The same for memory: what is used, and the limit.
+    Memory(usize, usize),
 }
 
 impl std::fmt::Display for Error {
@@ -54,6 +57,12 @@ impl std::fmt::Display for Error {
                 f,
                 "the disk is almost full ({} MB left), so new data is refused. Searches and deletions still work; enlarge the volume or delete data",
                 free >> 20
+            ),
+            Error::Memory(used, limit) => write!(
+                f,
+                "the memory is almost full ({} of {} MB used, or needed soon for the search index), so new data is refused. Searches and deletions still work; raise the memory limit or delete data",
+                used >> 20,
+                limit >> 20
             ),
         }
     }
@@ -380,6 +389,8 @@ impl Drop for Engine {
     }
 }
 
+/// Smallest log that is written as a segment when memory is short.
+const EARLY: u64 = 8 << 20;
 /// Finished logs that stay available for standbys.
 const KEEP_LOGS: usize = 3;
 
@@ -501,6 +512,7 @@ impl Writer {
                 }
                 Msg::Flush(done) => {
                     let r = self.guarded(Self::flush);
+                    memory::give_back();
                     let _ = done.send(r);
                     continue;
                 }
@@ -546,9 +558,12 @@ impl Writer {
             for done in waiting {
                 let _ = done.send(result.clone());
             }
-            if ok && self.log_len >= self.options.flush_bytes {
+            let full = self.log_len >= self.options.flush_bytes;
+            // Pending changes are in memory. If that is short, they are written earlier.
+            if ok && (full || self.log_len >= self.options.flush_bytes.min(EARLY) && memory::pressed()) {
                 // These writes are already durable; a failure stops later ones.
                 let _ = self.guarded(Self::flush);
+                memory::give_back();
             }
         }
         self
@@ -958,7 +973,9 @@ impl SegmentReader {
     fn open(dir: &Path, name: &str) -> Result<SegmentReader> {
         let file = File::open(dir.join(name))?;
         let left = file.metadata()?.len();
-        let file = io::BufReader::with_capacity(1 << 20, file);
+        // A merge reads all segments at the same time.
+        let ahead = if memory::pressed() { 128 << 10 } else { 1 << 20 };
+        let file = io::BufReader::with_capacity(ahead, file);
         Ok(SegmentReader {
             name: name.into(),
             file,

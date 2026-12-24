@@ -7,7 +7,8 @@ use crate::api;
 use crate::db::Db;
 use crate::engine::Error;
 use crate::limits;
-use crate::relay::Relay;
+use crate::memory;
+use crate::relay::{refused_grpc, Relay};
 use crate::types::ApiError;
 use serde_json::{json, Map, Value as Json};
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ fn unsupported<T>(what: &str) -> Result<T, Status> {
     Err(Status::invalid_argument(format!("{what} is not supported")))
 }
 
+tokio::task_local! {
+    /// Estimated memory of the upload in work.
+    static NEED: usize;
+}
+
 /// Points would end up in the wrong place if this was ignored.
 fn no_shard_key(key: &Option<ShardKeySelector>) -> Result<(), Status> {
     match key {
@@ -64,9 +70,13 @@ impl Service {
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
         let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
         let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
+        let need = NEED.try_with(|n| *n).unwrap_or(0);
         let work = move || {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            limits::run(only_reads(method, &path), || api::handle(&db, &who, method, &path, &args, body))
+            let done =
+                limits::run(only_reads(method, &path), || api::handle(&db, &who, method, &path, &args, body));
+            memory::done(need);
+            done
         };
         let (result, held) =
             tokio::task::spawn_blocking(work).await.map_err(|_| Status::internal("internal error"))?;
@@ -90,7 +100,9 @@ impl Service {
                 eprintln!("{}; stopping", Error::Fenced);
                 std::process::exit(4);
             }
-            Err(ApiError::Storage(e @ Error::Full(_))) => Err(Status::resource_exhausted(e.to_string())),
+            Err(ApiError::Storage(e @ (Error::Full(_) | Error::Memory(..)))) => {
+                Err(Status::resource_exhausted(e.to_string()))
+            }
             Err(ApiError::Storage(e)) => {
                 eprintln!("write failed: {e}");
                 Err(Status::resource_exhausted(e.to_string()))
@@ -1621,30 +1633,38 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
         let reads = only_reads_grpc(path);
         let (limit, most) = if reads { (limit.min(READ_LIMIT), 1_000_000) } else { (limit, 8_000_000) };
         async move {
+            let need;
             let answer = match refused {
                 Some(status) => return status.into_http(),
                 None => {
                     let (head, body) = r.into_parts();
                     let (raw, _held) = match limits::collect(body, limit, reads).await {
                         Ok(b) => b,
-                        Err(why) => return Status::resource_exhausted(why).into_http(),
+                        Err(why) => return refused_grpc(&why).into_http(),
                     };
                     // Every value takes much more memory than the two bytes it can have here.
-                    if limits::fields(&raw, most) >= most {
+                    let (values, floats) = limits::fields(&raw, most);
+                    if values >= most {
                         let why = "the request has too many values; send it in parts";
                         return Status::resource_exhausted(why).into_http();
                     }
+                    need = if reads { 0 } else { limits::estimate(raw.len() * 2, values * 2 + floats) };
+                    let _share = match memory::share(need).await {
+                        Ok(s) => s,
+                        Err(why) => return refused_grpc(&why).into_http(),
+                    };
                     let run = next.run(axum::extract::Request::from_parts(head, raw.into()));
                     let run = async {
                         let answer = run.await;
                         answer::message(answer, MADE.with(|m| m.take()))
                     };
-                    match MADE.scope(Default::default(), WHO.scope(who, run)).await {
+                    match NEED.scope(need, MADE.scope(Default::default(), WHO.scope(who, run))).await {
                         Ok(answer) => answer,
                         Err(why) => return Status::resource_exhausted(why).into_http(),
                     }
                 }
             };
+            memory::done(need);
             // Errors come as a header; a stream that starts well has none.
             count(answer.headers().get("grpc-status").is_some_and(|s| s != "0"));
             answer

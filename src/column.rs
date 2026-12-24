@@ -1,15 +1,24 @@
 //! Vectors of one name, stored by slot. Quantized columns keep short codes in
 //! memory and move the originals to a cache file. That file is
-//! rebuilt at every start, so it needs no syncing and no recovery.
+//! rebuilt at every start, so it needs no syncing and no recovery. Every vector in it
+//! has a checksum.
 use crate::codes::{Code, Coder, Query};
 use crate::collection::{Params, Type};
+use crate::distance::Distance;
 use crate::hnsw::Hnsw;
+use crate::ids::keep;
+use crate::limits::tick;
+use crate::memory::Pages;
 use std::borrow::Cow;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::time::Instant;
 
 const CHUNK: usize = 1024;
+/// Vectors in the file that are at most this far apart are read together.
+const GAP: usize = 16 << 10;
 
 enum Rows {
     Memory(Vec<f32>),
@@ -25,8 +34,9 @@ pub struct Column {
     rows: Vec<Rows>,
     /// None if the originals are searched.
     coder: Option<Coder>,
-    bytes: Vec<Vec<u8>>,
-    scales: Vec<(f32, f32, f32)>,
+    bytes: Vec<Pages>,
+    /// A row on its way there.
+    row: Vec<u8>,
     pub present: Vec<bool>,
     pub graph: Hnsw,
     pub indexed: usize,
@@ -35,21 +45,78 @@ pub struct Column {
     pub open: Vec<(u32, bool)>,
     /// `indexed` when the graph was stored last.
     pub stored: usize,
-    cache: Option<(File, PathBuf)>,
+    cache: Option<Cache>,
     /// The cache could not be written; originals stay in memory from then on.
     cache_failed: bool,
 }
 
-impl Drop for Column {
+struct Cache {
+    file: File,
+    path: PathBuf,
+}
+
+impl Drop for Cache {
     fn drop(&mut self) {
-        if let Some((_, path)) = &self.cache {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn floats(raw: &[u8]) -> Vec<f32> {
-    raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+/// Originals of a column in a new cache, after deleted ones were left out.
+pub struct Tidied(Vec<Rows>, Option<Cache>);
+
+impl Cache {
+    /// Writes a full chunk of vectors.
+    fn write(cache: &mut Option<Cache>, params: &Params, chunk: usize, rows: &[f32]) -> std::io::Result<()> {
+        if cache.is_none() {
+            std::fs::create_dir_all(&params.cache)?;
+            let path = params.cache.join(uuid::Uuid::new_v4().to_string());
+            let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+            *cache = Some(Cache { file, path });
+        }
+        let mut raw = Vec::with_capacity(CHUNK * (params.size + 1));
+        for row in rows.chunks_exact(params.size) {
+            raw.extend_from_slice(row);
+            raw.push(f32::from_bits(crc32fast::hash(bytes_of(row))));
+        }
+        let cache = cache.as_ref().expect("cache was just opened");
+        cache.file.write_all_at(bytes_of(&raw), (chunk * CHUNK * (params.size + 1) * 4) as u64)
+    }
+}
+
+/// The numbers as they are in memory. Only this process reads the file, so their order of
+/// bytes does not matter.
+fn bytes_of(v: &[f32]) -> &[u8] {
+    // SAFETY: every byte of a number is initialised, and bytes need no alignment.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 4) }
+}
+
+fn bytes_of_mut(v: &mut [f32]) -> &mut [u8] {
+    // SAFETY: as above, and all patterns of bits are valid numbers.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 4) }
+}
+
+/// The vector in a row of the file. Its checksum is at the end.
+fn checked(row: &[f32]) -> Result<&[f32], String> {
+    match row.split_last() {
+        Some((sum, v)) if crc32fast::hash(bytes_of(v)) == sum.to_bits() => Ok(v),
+        _ => Err("the vector cache is damaged; a restart fills it again".into()),
+    }
+}
+
+/// Leaves out rows that are gone. One chunk at a time is copied, so that this needs hardly
+/// any memory.
+fn squeeze<T: Copy + Default>(chunks: Vec<Vec<T>>, width: usize, moved: &[u32], none: &[T]) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = Vec::new();
+    for (chunk, moved) in chunks.into_iter().zip(moved.chunks(CHUNK)) {
+        for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
+            if (*new as usize).is_multiple_of(CHUNK) {
+                out.push(Vec::with_capacity(CHUNK * width));
+            }
+            let row = if chunk.is_empty() { none } else { &chunk[i * width..][..width] };
+            out.last_mut().expect("the first one opens a chunk").extend_from_slice(row);
+        }
+    }
+    out
 }
 
 impl Column {
@@ -57,12 +124,13 @@ impl Column {
         let graph = Hnsw::new(params.m, params.ef_construct);
         Column {
             coder: (params.bits > 0).then(|| {
-                Coder::new(params.size, params.bits, if params.kind == Type::Bytes { 127.5 } else { 0.0 })
+                let middle = if params.kind == Type::Bytes { 127.5 } else { 0.0 };
+                Coder::new(params.size, params.bits, middle, params.distance == Distance::Cosine)
             }),
             params,
             rows: Vec::new(),
             bytes: Vec::new(),
-            scales: Vec::new(),
+            row: Vec::new(),
             present: Vec::new(),
             graph,
             indexed: 0,
@@ -70,6 +138,14 @@ impl Column {
             stored: 0,
             cache: None,
             cache_failed: false,
+        }
+    }
+
+    /// Bytes that the search index will need for vectors that are not in it.
+    pub fn expected(&self) -> usize {
+        match self.params.m {
+            0 => 0,
+            m => Hnsw::estimate(m, self.present.len().saturating_sub(self.graph.len())),
         }
     }
 
@@ -83,7 +159,7 @@ impl Column {
                 _ => Rows::Memory(Vec::with_capacity(CHUNK * size)),
             });
             if let Some(c) = &self.coder {
-                self.bytes.push(Vec::with_capacity(CHUNK * c.width()));
+                self.bytes.push(Pages::new(CHUNK * c.row()));
             }
         }
         let zeros;
@@ -101,7 +177,9 @@ impl Column {
             _ => {}
         }
         if let (Some(c), Some(last)) = (&self.coder, self.bytes.last_mut()) {
-            self.scales.push(c.encode(row, last));
+            self.row.clear();
+            c.store(row, &mut self.row);
+            last.push(&self.row);
         }
         self.present.push(v.is_some());
     }
@@ -112,8 +190,7 @@ impl Column {
         for _ in 0..slots / CHUNK {
             c.rows.push(Rows::Absent);
             if c.coder.is_some() {
-                c.bytes.push(Vec::new());
-                c.scales.resize(c.scales.len() + CHUNK, (0.0, 0.0, 0.0));
+                c.bytes.push(Pages::new(0));
             }
         }
         c.present.resize(slots / CHUNK * CHUNK, false);
@@ -121,14 +198,22 @@ impl Column {
         c
     }
 
-    /// The same vectors under other settings.
-    pub fn rebuilt(&self, params: Params) -> Column {
+    /// Goes on with the same vectors under other settings.
+    pub fn change(&mut self, params: Params) {
         let mut c = Column::new(params);
+        self.graph = Hnsw::new(self.params.m, self.params.ef_construct);
+        self.indexed = 0;
+        self.open.clear();
         for slot in 0..self.present.len() {
             let row = self.present[slot].then(|| self.at(slot as u32));
             c.push(row.as_deref());
+            // Memory for both forms is not needed at any time. A file can be unreadable, so
+            // what is there stays until the end.
+            if (slot + 1).is_multiple_of(CHUNK) && self.coder.is_none() {
+                self.rows[slot / CHUNK] = Rows::Absent;
+            }
         }
-        c
+        *self = c;
     }
 
     /// Writes the newest full chunk to the cache file.
@@ -138,18 +223,7 @@ impl Column {
         }
         let at = self.rows.len().wrapping_sub(1);
         let Some(Rows::Memory(rows)) = self.rows.last() else { return };
-        let write = |cache: &mut Option<(File, PathBuf)>| -> std::io::Result<()> {
-            if cache.is_none() {
-                std::fs::create_dir_all(&self.params.cache)?;
-                let path = self.params.cache.join(uuid::Uuid::new_v4().to_string());
-                let file = File::options().read(true).write(true).create_new(true).open(&path)?;
-                *cache = Some((file, path));
-            }
-            let raw: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let (file, _) = cache.as_ref().expect("cache was just opened");
-            file.write_all_at(&raw, (at * CHUNK * self.params.size * 4) as u64)
-        };
-        match write(&mut self.cache) {
+        match Cache::write(&mut self.cache, &self.params, at, rows) {
             Ok(()) => self.rows[at] = Rows::Cached,
             Err(e) => {
                 eprintln!("vector cache: {e}; keeping original vectors in memory");
@@ -158,17 +232,29 @@ impl Column {
         }
     }
 
-    fn read(&self, slot: usize, rows: usize) -> Vec<f32> {
-        let width = self.params.size * 4;
-        let mut raw = vec![0; rows * width];
-        let (file, _) = self.cache.as_ref().expect("cached rows have a file");
-        file.read_exact_at(&mut raw, (slot * width) as u64).expect("vector cache is readable");
-        floats(&raw)
+    /// Bytes of a vector in the file.
+    fn width(&self) -> usize {
+        (self.params.size + 1) * 4
     }
 
-    pub fn at(&self, slot: u32) -> Cow<'_, [f32]> {
+    /// Reads rows with their checksums.
+    fn read(&self, slot: usize, rows: usize, out: &mut Vec<f32>) -> Result<(), String> {
+        let start = Instant::now();
+        out.resize(rows * (self.params.size + 1), 0.0);
+        let cache = self.cache.as_ref().ok_or("the vector cache has no file")?;
+        let done = cache.file.read_exact_at(bytes_of_mut(out), (slot * self.width()) as u64);
+        tick(1 + start.elapsed().as_nanos() as usize / 100);
+        done.map_err(|e| format!("the vector cache cannot be read: {e}"))
+    }
+
+    fn is_cached(&self, slot: u32) -> bool {
+        matches!(self.rows[slot as usize / CHUNK], Rows::Cached)
+    }
+
+    /// The original vector, or why it cannot be read.
+    pub fn try_at(&self, slot: u32) -> Result<Cow<'_, [f32]>, String> {
         let (slot, size) = (slot as usize, self.params.size);
-        match &self.rows[slot / CHUNK] {
+        Ok(match &self.rows[slot / CHUNK] {
             Rows::Memory(rows) => Cow::Borrowed(&rows[slot % CHUNK * size..][..size]),
             Rows::Half(rows) => {
                 Cow::Owned(rows[slot % CHUNK * size..][..size].iter().map(|x| x.to_f32()).collect())
@@ -176,54 +262,167 @@ impl Column {
             Rows::Bytes(rows) => {
                 Cow::Owned(rows[slot % CHUNK * size..][..size].iter().map(|x| *x as f32).collect())
             }
-            Rows::Cached => Cow::Owned(self.read(slot, 1)),
+            Rows::Cached => {
+                let mut row = Vec::with_capacity(size + 1);
+                self.read(slot, 1, &mut row)?;
+                checked(&row)?;
+                row.pop();
+                Cow::Owned(row)
+            }
             Rows::Absent => Cow::Owned(vec![0.0; size]),
-        }
+        })
     }
 
-    /// Original vectors of a few slots. If the first one shows that the storage is
-    /// slow, the others are read side by side.
-    pub fn few(&self, slots: &[u32]) -> Vec<Cow<'_, [f32]>> {
-        let start = std::time::Instant::now();
-        let mut out: Vec<_> = slots.iter().take(2).map(|s| self.at(*s)).collect();
-        let rest = &slots[out.len()..];
-        if rest.len() < 8 || start.elapsed() < std::time::Duration::from_micros(400) {
-            out.extend(rest.iter().map(|s| self.at(*s)));
-            return out;
+    pub fn at(&self, slot: u32) -> Cow<'_, [f32]> {
+        // The request fails, and the log says why.
+        self.try_at(slot).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Calls `f` with the original vectors of a few slots, in any order. All that are in the
+    /// file are asked for at once, so that slow storage is waited for only once.
+    pub fn few(&self, slots: &[u32], mut f: impl FnMut(u32, &[f32])) {
+        let (mut cached, here): (Vec<u32>, Vec<u32>) = slots.iter().partition(|s| self.is_cached(**s));
+        here.into_iter().for_each(|s| f(s, &self.at(s)));
+        cached.sort_unstable();
+        let width = self.width();
+        let near = |a: &u32, b: &u32| (b - a) as usize * width <= GAP;
+        let groups: Vec<&[u32]> = cached.chunk_by(near).collect();
+        let range = |g: &[u32]| (g[0] as usize, (g[g.len() - 1] - g[0]) as usize + 1);
+        if let Some(cache) = self.cache.as_ref().filter(|_| groups.len() > 1) {
+            for g in &groups {
+                let (from, rows) = range(g);
+                let (at, len) = ((from * width) as i64, (rows * width) as i64);
+                // SAFETY: this is only a hint, and the file is open.
+                unsafe { libc::posix_fadvise(cache.file.as_raw_fd(), at, len, libc::POSIX_FADV_WILLNEED) };
+            }
         }
-        std::thread::scope(|scope| {
-            let read = |part: &'_ [u32]| part.iter().map(|s| self.at(*s)).collect::<Vec<_>>();
-            let parts = rest.chunks(rest.len().div_ceil(16));
-            let all: Vec<_> = parts.map(|p| scope.spawn(move || read(p))).collect();
-            all.into_iter().for_each(|t| out.extend(t.join().expect("vector cache is readable")));
-        });
-        out
+        let (mut raw, one) = (Vec::new(), self.params.size + 1);
+        for g in groups {
+            let (from, rows) = range(g);
+            self.read(from, rows, &mut raw).unwrap_or_else(|e| panic!("{e}"));
+            for s in g {
+                let row = checked(&raw[(*s as usize - from) * one..][..one]);
+                f(*s, row.unwrap_or_else(|e| panic!("{e}")));
+            }
+        }
     }
 
     /// Calls `f` with the original vectors. `slots` must be ascending, so that
     /// neighbouring rows are read together.
     pub fn each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &[f32])) {
+        self.try_each(slots, |s, row| match row {
+            Ok(row) => f(s, row),
+            Err(e) => panic!("{e}"),
+        });
+    }
+
+    /// The same, but goes on after vectors that cannot be read.
+    pub fn try_each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, Result<&[f32], String>)) {
         let mut slots = slots.peekable();
-        let size = self.params.size;
+        let (mut raw, one) = (Vec::new(), self.params.size + 1);
         while let Some(first) = slots.next() {
             let chunk = first as usize / CHUNK;
             let mut group = vec![first];
             while let Some(s) = slots.next_if(|s| *s as usize / CHUNK == chunk) {
                 group.push(s);
             }
-            if !matches!(self.rows[chunk], Rows::Cached) || group.len() < 32 {
-                group.iter().for_each(|s| f(*s, &self.at(*s)));
-            } else {
-                let rows = self.read(chunk * CHUNK, CHUNK);
-                group.iter().for_each(|s| f(*s, &rows[*s as usize % CHUNK * size..][..size]));
+            if !self.is_cached(first) || group.len() < 32 {
+                for s in group {
+                    match self.try_at(s) {
+                        Ok(row) => f(s, Ok(&row)),
+                        Err(e) => f(s, Err(e)),
+                    }
+                }
+                continue;
+            }
+            let done = self.read(chunk * CHUNK, CHUNK, &mut raw);
+            for s in group {
+                let row = done.clone().and_then(|()| checked(&raw[s as usize % CHUNK * one..][..one]));
+                f(s, row);
             }
         }
     }
 
-    fn code(&self, slot: u32) -> Code<'_> {
-        let (slot, width) = (slot as usize, self.coder.as_ref().map_or(0, Coder::width));
-        let (scale, norm, sum) = self.scales[slot];
-        Code { bytes: &self.bytes[slot / CHUNK][slot % CHUNK * width..][..width], scale, norm, sum }
+    /// The first step to leave out slots: a new file without them. `moved` has the new number
+    /// of every slot. Nothing has changed yet, so this may fail.
+    pub fn tidy(&self, moved: &[u32]) -> Result<Tidied, String> {
+        let mut to = Tidied(Vec::new(), None);
+        if self.coder.is_none() {
+            return Ok(to);
+        }
+        let size = self.params.size;
+        let mut now: Vec<f32> = Vec::with_capacity(CHUNK * size);
+        let mut failed = None;
+        let live = moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX);
+        self.try_each(live.map(|(old, _)| old as u32), |_, row| {
+            if failed.is_some() {
+                return;
+            }
+            if now.len() == CHUNK * size {
+                match Cache::write(&mut to.1, &self.params, to.0.len(), &now) {
+                    Ok(()) => to.0.push(Rows::Cached),
+                    Err(e) => failed = Some(format!("the vector cache cannot be written: {e}")),
+                }
+                now.clear();
+            }
+            match row {
+                Ok(row) => now.extend_from_slice(row),
+                Err(e) => failed = Some(e),
+            }
+        });
+        if !now.is_empty() {
+            to.0.push(Rows::Memory(now));
+        }
+        failed.map_or(Ok(to), Err)
+    }
+
+    /// The second step, which cannot fail.
+    pub fn renumber(&mut self, moved: &[u32], tidied: Tidied) {
+        let size = self.params.size;
+        if let Some(c) = &self.coder {
+            let mut none = Vec::new();
+            c.store(&vec![0.0; size], &mut none);
+            let row = c.row();
+            for (chunk, moved) in std::mem::take(&mut self.bytes).into_iter().zip(moved.chunks(CHUNK)) {
+                for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
+                    if (*new as usize).is_multiple_of(CHUNK) {
+                        self.bytes.push(Pages::new(CHUNK * row));
+                    }
+                    let one = if chunk.is_empty() { &none } else { &chunk[i * row..][..row] };
+                    self.bytes.last_mut().expect("the first one opens a chunk").push(one);
+                }
+            }
+            let Tidied(rows, cache) = tidied;
+            (self.rows, self.cache, self.cache_failed) = (rows, cache, false);
+        } else {
+            macro_rules! squeezed {
+                ($kind:ident, $zero:expr) => {{
+                    let all = std::mem::take(&mut self.rows).into_iter();
+                    let all = all.map(|r| if let Rows::$kind(r) = r { r } else { Vec::new() }).collect();
+                    squeeze(all, size, moved, &vec![$zero; size]).into_iter().map(Rows::$kind).collect()
+                }};
+            }
+            self.rows = match self.params.kind {
+                Type::Full => squeezed!(Memory, 0.0),
+                Type::Half => squeezed!(Half, half::f16::ZERO),
+                Type::Bytes => squeezed!(Bytes, 0),
+            };
+        }
+        keep(&mut self.present, moved);
+        let new = |s: u32| Some(moved[s as usize]).filter(|n| *n != u32::MAX);
+        self.indexed = moved[..self.indexed].iter().filter(|n| **n != u32::MAX).count();
+        self.stored = self.stored.min(self.indexed);
+        let open = std::mem::take(&mut self.open);
+        self.open = open.into_iter().filter_map(|(s, missing)| Some((new(s)?, missing))).collect();
+        let known: std::collections::HashSet<u32> = self.open.iter().map(|o| o.0).collect();
+        let weak = self.graph.renumber(moved);
+        let weak = weak.into_iter().filter(|s| (*s as usize) < self.indexed && !known.contains(s));
+        self.open.extend(weak.map(|s| (s, false)));
+    }
+
+    fn code<'a>(&'a self, c: &Coder, slot: u32) -> Code<'a> {
+        let (slot, row) = (slot as usize, c.row());
+        c.read(&self.bytes[slot / CHUNK][slot % CHUNK * row..][..row])
     }
 
     /// Similarity of a vector with an original in memory, without a copy where
@@ -254,16 +453,142 @@ impl Column {
     pub fn compare<'a>(&'a self, q: &'a [f32]) -> impl Fn(u32) -> f32 + 'a {
         let code: Option<(&Coder, Query)> = self.coder.as_ref().map(|c| (c, c.query(q)));
         move |s| match &code {
-            Some((c, q)) => c.near(self.params.distance, q, self.code(s)),
+            Some((c, q)) => c.near(self.params.distance, q, self.code(c, s)),
             None => self.plain(q, s),
+        }
+    }
+
+    /// Puts a vector into the index.
+    pub fn insert(&self, slot: u32) {
+        let sim = |a: u32, b: u32| self.sim(a, b);
+        match self.try_at(slot) {
+            Ok(own) => self.graph.insert(slot, &self.compare(&own), &sim),
+            // Its code is less exact, but always there.
+            Err(_) => self.graph.insert(slot, &|other| self.sim(slot, other), &sim),
         }
     }
 
     /// Similarity of two stored vectors as the index sees it.
     pub fn sim(&self, a: u32, b: u32) -> f32 {
         match &self.coder {
-            Some(c) => c.sim(self.params.distance, self.code(a), self.code(b)),
+            Some(c) => c.sim(self.params.distance, self.code(c, a), self.code(c, b)),
             None => self.plain(&self.at(a), b),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(bits: u8, kind: Type, cache: PathBuf) -> Params {
+        let (size, distance) = (12, Distance::Dot);
+        Params {
+            size,
+            distance,
+            m: 4,
+            ef_construct: 20,
+            full_scan: 0,
+            multi: false,
+            bits,
+            small: false,
+            kind,
+            cache,
+        }
+    }
+
+    fn row(i: u32) -> Vec<f32> {
+        (0..12).map(|d| (i * 7 + d) as f32 % 251.0).collect()
+    }
+
+    fn check(c: &Column, right: &[Option<u32>]) {
+        assert_eq!(c.present.len(), right.len());
+        let right = |s: u32| right[s as usize].map_or(vec![0.0; 12], row);
+        for s in (0..c.present.len() as u32).step_by(7) {
+            assert_eq!(*c.at(s), right(s), "{s}");
+        }
+        let (mut seen, some) = (0, [5000, 3, 1025, 1024, 2, 1023, 900, 4]);
+        c.few(&some, |s, row| {
+            assert_eq!(row, right(s));
+            seen += 1;
+        });
+        assert_eq!(seen, some.len());
+        c.each((0..c.present.len() as u32).filter(|s| s % 5 > 0), |s, row| assert_eq!(row, right(s)));
+        if c.params.bits == 8 {
+            for s in (0..c.present.len() as u32).step_by(111).filter(|s| c.present[*s as usize]) {
+                let (near, real) = (c.compare(&row(9))(s), Distance::Dot.sim(&row(9), &right(s)));
+                assert!((near - real).abs() <= 0.02 * real.abs(), "{near} {real}");
+            }
+        }
+    }
+
+    #[test]
+    fn vectors_stay_the_same_through_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in [Type::Full, Type::Half, Type::Bytes] {
+            for bits in [0, 1, 8] {
+                let new = |bits| params(bits, kind, dir.path().to_path_buf());
+                // At first, no point had this vector.
+                let mut c = Column::absent(new(bits), 3000);
+                let mut right: Vec<Option<u32>> = vec![None; 3000];
+                for i in 0..6000 {
+                    let one = (i % 10 > 0).then_some(i);
+                    c.push(one.map(row).as_deref());
+                    right.push(one);
+                }
+                check(&c, &right);
+                c.graph.grow(9000);
+                (0..9000).filter(|s| c.present[*s as usize]).for_each(|s| c.insert(s));
+                (c.indexed, c.stored, c.open) = (9000, 9000, vec![(8, false), (3001, false), (4500, true)]);
+                let mut next = 0;
+                let moved: Vec<u32> = (0..9000)
+                    .map(|s| {
+                        if s % 3 == 0 {
+                            return u32::MAX;
+                        }
+                        next += 1;
+                        next - 1
+                    })
+                    .collect();
+                let tidied = c.tidy(&moved).unwrap();
+                c.renumber(&moved, tidied);
+                right = right.into_iter().enumerate().filter(|(s, _)| s % 3 > 0).map(|(_, r)| r).collect();
+                check(&c, &right);
+                assert_eq!((c.indexed, c.stored, c.graph.len()), (6000, 6000, 6000));
+                assert_eq!(c.open[..2], [(5, false), (2000, false)]);
+                for i in 0..2000 {
+                    c.push(Some(&row(i)));
+                    right.push(Some(i));
+                }
+                check(&c, &right);
+                for bits in [8, 4, 0, 2] {
+                    c.change(new(bits));
+                    check(&c, &right);
+                    assert_eq!((c.indexed, c.graph.len()), (0, 0));
+                }
+            }
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no file is left behind");
+    }
+
+    #[test]
+    fn a_damaged_file_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Column::new(params(8, Type::Full, dir.path().to_path_buf()));
+        (0..3000).for_each(|i| c.push(Some(&row(i))));
+        let path = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[52 * 77 + 5] ^= 1;
+        std::fs::write(&path, raw).unwrap();
+        assert!(c.try_at(76).is_ok() && c.try_at(77).is_err() && c.try_at(78).is_ok());
+        let mut bad = Vec::new();
+        c.try_each(0..3000, |s, row| bad.extend(row.is_err().then_some(s)));
+        assert_eq!(bad, [77]);
+        // Nothing is moved from there, and the index gets the vector from its code.
+        let moved: Vec<u32> = (0..3000).collect();
+        assert!(c.tidy(&moved).is_err());
+        c.graph.grow(3000);
+        (0..3000).for_each(|s| c.insert(s));
+        assert!(!c.graph.node(77).1[0].is_empty());
     }
 }

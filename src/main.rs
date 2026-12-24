@@ -7,9 +7,9 @@ use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
 use grauri::accounts;
 use grauri::backup::{Backup, Plan};
 use grauri::ha::{Ha, Settings};
-use grauri::relay::{parts_of, Relay, RETRY};
+use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{answer, api, copy, db::Db, grpc, limits, models, recall, s3, server, snapshot, Error};
+use grauri::{answer, api, copy, db::Db, grpc, limits, memory, models, recall, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,18 +24,12 @@ extern "C" {
     fn mi_collect(force: bool);
 }
 
-/// Freed memory goes back to the system only when the allocator is busy again, which can
-/// take forever on a standby.
+/// Returns free memory to the system.
 fn return_memory() {
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        if grauri::collection::FREED.swap(false, Ordering::Relaxed) {
-            // The call does nothing in a thread that never used the allocator.
-            drop(std::hint::black_box(Box::new(0u64)));
-            // SAFETY: may be called at any time from any thread.
-            unsafe { mi_collect(true) };
-        }
-    }
+    // The call does nothing in a thread that never used the allocator.
+    drop(std::hint::black_box(Box::new(0u64)));
+    // SAFETY: may be called at any time from any thread.
+    unsafe { mi_collect(true) };
 }
 
 struct App {
@@ -355,7 +349,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let reads = only_reads(&method, &parts);
     let (bytes, _held) = match limits::collect(req.into_body(), limit, reads).await {
         Ok(b) => b,
-        Err(why) => return too_large(why),
+        Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
     };
     // The rights may have changed while the body arrived.
     let who = app.keys.check(&app.db, &headers);
@@ -366,8 +360,13 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     }
     // Large requests wait for each other.
     let _room = match values {
-        0..100_000 => None,
-        n => ROOM.acquire_many(n as u32).await.ok(),
+        n if reads && n >= 100_000 => ROOM.acquire_many(n as u32).await.ok(),
+        _ => None,
+    };
+    let need = if reads { 0 } else { limits::estimate(bytes.len(), values) };
+    let _share = match memory::share(need).await {
+        Ok(s) => s,
+        Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
     };
     let work = app.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -376,9 +375,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             false => serde_json::from_slice(&bytes)
                 .map_err(|e| ApiError::BadRequest(format!("Format error in JSON body: {e}")))?,
         };
+        drop(bytes);
         let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let (v, held) = limits::run(reads, || api::handle(&work.db, &who, &method, &parts, &args, body));
+        memory::done(need);
         Ok((v?, held))
     });
     let (code, msg) = match result.await {
@@ -406,7 +407,9 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
             eprintln!("{}; stopping", Error::Fenced);
             std::process::exit(4);
         }
-        Ok(Err(ApiError::Storage(e @ Error::Full(_)))) => (StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
+        Ok(Err(ApiError::Storage(e @ (Error::Full(_) | Error::Memory(..))))) => {
+            (StatusCode::INSUFFICIENT_STORAGE, e.to_string())
+        }
         Ok(Err(ApiError::Storage(e))) => {
             eprintln!("write failed: {e}");
             (
@@ -583,6 +586,13 @@ fn metrics(app: &App) -> String {
             n * 4096
         );
     }
+    if let Some(limit) = memory::limit() {
+        out += &format!(
+            "# TYPE grauri_memory_used_bytes gauge\ngrauri_memory_used_bytes {}\n# TYPE grauri_memory_limit_bytes gauge\ngrauri_memory_limit_bytes {limit}\n# TYPE grauri_memory_reserve_bytes gauge\ngrauri_memory_reserve_bytes {}\n",
+            memory::used(),
+            memory::reserve(limit)
+        );
+    }
     if let Some((free, total, reserve)) = app.db.room() {
         out += &format!(
             "# TYPE grauri_disk_free_bytes gauge\ngrauri_disk_free_bytes {free}\n# TYPE grauri_disk_size_bytes gauge\ngrauri_disk_size_bytes {total}\n# TYPE grauri_disk_reserve_bytes gauge\ngrauri_disk_reserve_bytes {reserve}\n"
@@ -666,7 +676,13 @@ async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Optio
 
 #[tokio::main]
 async fn main() {
-    std::thread::spawn(return_memory);
+    let memory = match env("GRAURI_MEMORY_MB").map(|v| v.parse::<usize>()) {
+        None => None,
+        Some(Ok(n)) if n == 0 || (64..=1 << 30).contains(&n) => Some(n << 20),
+        Some(_) => fail("GRAURI_MEMORY_MB must be 0 or a number of at least 64", 2),
+    };
+    memory::start(memory, return_memory);
+    std::thread::spawn(memory::returns);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {}
@@ -793,6 +809,10 @@ async fn main() {
         b.schedule(Arc::downgrade(&db));
     }
     let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit });
+    memory::give_back();
+    if let Some(limit) = memory::limit() {
+        println!("{} of {} MB of memory are in use", memory::used() >> 20, limit >> 20);
+    }
     println!(
         "loaded {} collections in {:.1?}, listening on {address}",
         app.db.names().len(),

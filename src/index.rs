@@ -53,11 +53,36 @@ fn field_terms(payload: View, path: &str, a: &Analyzer) -> Vec<String> {
     all.filter_map(View::as_str).flat_map(|s| a.terms(s, Use::Document)).collect()
 }
 
+/// Slots with the same value. Many values belong to a single point.
+enum List {
+    One(u32),
+    #[allow(clippy::box_collection)] // With the vector itself, every list would be larger.
+    Many(Box<Vec<u32>>),
+}
+
+impl List {
+    fn slots(&self) -> &[u32] {
+        match self {
+            List::One(s) => std::slice::from_ref(s),
+            List::Many(l) => l,
+        }
+    }
+
+    fn add(&mut self, slot: u32) {
+        match self {
+            List::One(s) if *s == slot => {}
+            List::One(s) => *self = List::Many(Box::new(vec![*s, slot])),
+            List::Many(l) if l.last() == Some(&slot) => {}
+            List::Many(l) => l.push(slot),
+        }
+    }
+}
+
 pub struct FieldIndex {
     kind: String,
     pub scores: Option<Scores>,
-    exact: HashMap<Key, Vec<u32>>,
-    order: BTreeMap<Num, Vec<u32>>,
+    exact: HashMap<Key, List>,
+    order: BTreeMap<Num, List>,
     /// The number or time of every slot, for checks without the payload. See `Numbers`.
     single: Vec<f64>,
 }
@@ -183,10 +208,8 @@ impl FieldIndex {
                 s.add(slot, &terms);
             }
             for t in terms {
-                let list = self.exact.entry(Key::Text(t.into())).or_default();
-                if list.last() != Some(&slot) {
-                    list.push(slot);
-                }
+                let list = self.exact.entry(Key::Text(t.into()));
+                list.and_modify(|l| l.add(slot)).or_insert(List::One(slot));
             }
             return;
         }
@@ -198,11 +221,6 @@ impl FieldIndex {
     }
 
     fn add_value(&mut self, slot: u32, v: View) {
-        let push = |l: &mut Vec<u32>| {
-            if l.last() != Some(&slot) {
-                l.push(slot);
-            }
-        };
         let number = match self.kind.as_str() {
             "integer" | "float" => v.as_f64(),
             "datetime" => v.as_str().and_then(parse_date),
@@ -213,10 +231,10 @@ impl FieldIndex {
             if let Some(one) = self.single.get_mut(slot as usize) {
                 *one = if one.to_bits() == NONE.to_bits() { x } else { ASK };
             }
-            push(self.order.entry(Num(x)).or_default());
+            self.order.entry(Num(x)).and_modify(|l| l.add(slot)).or_insert(List::One(slot));
         }
         if let Some(k) = self.key_of(v) {
-            push(self.exact.entry(k).or_default());
+            self.exact.entry(k).and_modify(|l| l.add(slot)).or_insert(List::One(slot));
         }
     }
 
@@ -278,7 +296,7 @@ impl FieldIndex {
                 return Found::Lists(0, Vec::new());
             }
         }
-        Found::of(self.order.range((low.map(Num), high.map(Num))).map(|(_, l)| l.as_slice()), limit)
+        Found::of(self.order.range((low.map(Num), high.map(Num))).map(|(_, l)| l.slots()), limit)
     }
 
     /// If `find` returns nothing that fails the test, as long as the payloads are the ones
@@ -292,7 +310,7 @@ impl FieldIndex {
     }
 
     pub fn find(&self, test: &Test, limit: usize, analyzer: Option<&Analyzer>) -> Found<'_> {
-        let list = |k: Key| self.exact.get(&k).map_or(&[][..], |l| l);
+        let list = |k: Key| self.exact.get(&k).map_or(&[][..], List::slots);
         match (test, self.kind.as_str()) {
             (Test::Any(values), "keyword" | "uuid" | "bool" | "integer") => {
                 let keys: Option<Vec<Key>> = values.iter().map(|v| self.key(v)).collect();

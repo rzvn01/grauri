@@ -5,6 +5,7 @@
 //! as usual. A missing, old or damaged file costs time, never correct results.
 use crate::collection::Inner;
 use crate::frame;
+use crate::hnsw::Hnsw;
 use crate::types::PointId;
 use parking_lot::RwLock;
 use ring::digest;
@@ -31,10 +32,10 @@ pub struct Node {
 }
 
 /// What a file gives for the present slots.
-pub struct Graph {
+pub(crate) struct Graph {
     /// Slots below this number are covered.
     pub slots: usize,
-    pub nodes: Vec<Option<(usize, Vec<Vec<u32>>)>>,
+    pub graph: Hnsw,
     /// Have to be inserted: not in the graph at all (true), or with few links left.
     pub open: Vec<(u32, bool)>,
 }
@@ -172,17 +173,35 @@ pub fn save(
 }
 
 /// Reads the graph of one vector name and fits it to the present points.
-pub fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Option<(Graph, u64)> {
-    let mut f = BufReader::with_capacity(1 << 20, fs::File::open(file(dir, number, name)).ok()?);
-    let (head, generation, end) = {
+pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Option<(Graph, u64)> {
+    let (head, mut graph, generation, end) = {
         let inner = inner.read();
-        (inner.graph_settings(name)?, inner.generation, inner.slots())
+        (inner.graph_settings(name)?, inner.graph_empty(name)?, inner.generation, inner.slots())
     };
-    let (kind, first) = frame::read(&mut f).ok()??;
-    let found: Value = serde_json::from_slice(&first).ok()?;
-    if kind != HEAD || head.as_object()?.iter().any(|(k, v)| found[k] != *v) {
-        return None;
-    }
+    // Read twice, so that the memory for all nodes is not needed next to the graph.
+    let path = file(dir, number, name);
+    let read = |each: &mut dyn FnMut(Node)| -> Option<()> {
+        let mut f = BufReader::with_capacity(1 << 20, fs::File::open(&path).ok()?);
+        let (kind, first) = frame::read(&mut f).ok()??;
+        let found: Value = serde_json::from_slice(&first).ok()?;
+        if kind != HEAD || head.as_object()?.iter().any(|(k, v)| found[k] != *v) {
+            return None;
+        }
+        let mut count = 0u64;
+        loop {
+            match frame::read(&mut f).ok()?? {
+                (NODES, raw) => {
+                    let nodes = decode(&raw)?;
+                    count += nodes.len() as u64;
+                    nodes.into_iter().for_each(&mut *each);
+                }
+                (END, raw) => return (raw == count.to_le_bytes()).then_some(()),
+                _ => return None,
+            }
+        }
+    };
+    let mut old: Vec<(u32, PointId, u32)> = Vec::new();
+    read(&mut |n| old.push((n.slot, n.id, n.sum)))?;
     // Checksums of the present vectors, a part at a time.
     let mut sums = Vec::with_capacity(end);
     for from in (0..end).step_by(PART) {
@@ -192,36 +211,29 @@ pub fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Optio
         }
         inner.graph_sums(name, from..(from + PART).min(end), &mut sums);
     }
-    let mut old: Vec<Node> = Vec::new();
-    let complete = loop {
-        match frame::read(&mut f).ok()?? {
-            (NODES, raw) => old.extend(decode(&raw)?),
-            (END, raw) => break raw == (old.len() as u64).to_le_bytes(),
-            _ => return None,
-        }
-    };
-    if !complete {
-        return None;
-    }
-    let largest = old.iter().map(|n| n.slot).max()? as usize;
+    let largest = old.iter().map(|n| n.0).max()? as usize;
     // From the slots in the file to the present ones.
     let mut now = vec![u32::MAX; largest + 1];
+    let mut there = vec![false; end];
+    let mut usable = 0;
     {
         let inner = inner.read();
-        for n in &old {
-            let slot = inner.slot(n.id).filter(|s| sums.get(*s as usize) == Some(&Some(n.sum)));
-            now[n.slot as usize] = slot.unwrap_or(u32::MAX);
+        for (slot, id, sum) in old {
+            if let Some(new) = inner.slot(id).filter(|s| sums.get(*s as usize) == Some(&Some(sum))) {
+                now[slot as usize] = new;
+                there[new as usize] = true;
+                usable += 1;
+            }
         }
     }
-    let mut nodes: Vec<Option<(usize, Vec<Vec<u32>>)>> = vec![None; end];
+    let present = sums.iter().filter(|s| s.is_some()).count();
+    if (usable as f64) < present as f64 * ENOUGH {
+        return None;
+    }
+    graph.grow(end);
     let mut open = Vec::new();
-    let mut usable = 0;
-    for n in old {
-        let slot = now[n.slot as usize];
-        if slot == u32::MAX {
-            continue;
-        }
-        usable += 1;
+    read(&mut |n| {
+        let Some(slot) = now.get(n.slot as usize).copied().filter(|s| *s != u32::MAX) else { return };
         let had = n.links.first().map_or(0, Vec::len);
         let fit = |layer: Vec<u32>| {
             let links = layer.into_iter().filter_map(|l| now.get(l as usize).copied());
@@ -231,15 +243,12 @@ pub fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Optio
         if links.first().map_or(0, Vec::len) * 2 < had {
             open.push((slot, false));
         }
-        nodes[slot as usize] = Some((n.level, links));
-    }
-    let present = sums.iter().filter(|s| s.is_some()).count();
-    if (usable as f64) < present as f64 * ENOUGH {
-        return None;
-    }
-    let missing = sums.iter().enumerate().filter(|(i, s)| s.is_some() && nodes[*i].is_none());
+        graph.restore(slot, n.level, links);
+    })?;
+    graph.restored(&open.iter().map(|o| o.0).collect());
+    let missing = sums.iter().zip(&there).enumerate().filter(|(_, (sum, there))| sum.is_some() && !**there);
     open.extend(missing.map(|(i, _)| (i as u32, true)));
-    Some((Graph { slots: end, nodes, open }, generation))
+    Some((Graph { slots: end, graph, open }, generation))
 }
 
 /// Settings that decide whether a graph can be used.

@@ -25,6 +25,8 @@ pub struct Coder {
     /// 255 would all point in nearly the same direction.
     middle: f32,
     signs: Vec<Vec<f32>>,
+    /// All originals have the length 1, or 0.
+    unit: bool,
 }
 
 /// A query in the form that is fast to compare with codes.
@@ -69,7 +71,7 @@ fn words(b: &[u8]) -> impl Iterator<Item = u64> + '_ {
 }
 
 impl Coder {
-    pub fn new(size: usize, bits: u8, middle: f32) -> Coder {
+    pub fn new(size: usize, bits: u8, middle: f32, unit: bool) -> Coder {
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut sign = || {
             x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -87,7 +89,36 @@ impl Coder {
             bits,
             middle,
             signs: (0..rounds).map(|_| (0..size).map(|_| sign()).collect()).collect(),
+            unit,
         }
+    }
+
+    /// Bytes per vector with the other fields, which stand behind the code. Most vectors need
+    /// only one of them.
+    pub fn row(&self) -> usize {
+        self.width() + 4 * (1 + !self.unit as usize + (self.middle != 0.0) as usize)
+    }
+
+    /// Appends a row.
+    pub fn store(&self, v: &[f32], out: &mut Vec<u8>) {
+        let (scale, norm, sum) = self.encode(v, out);
+        out.extend(scale.to_le_bytes());
+        if !self.unit {
+            out.extend(norm.to_le_bytes());
+        }
+        if self.middle != 0.0 {
+            out.extend(sum.to_le_bytes());
+        }
+    }
+
+    pub fn read<'a>(&self, row: &'a [u8]) -> Code<'a> {
+        let (bytes, rest) = row.split_at(self.width());
+        let mut rest = rest.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
+        let mut next = || rest.next().unwrap_or_default();
+        let scale = next();
+        // A vector of zeros has no scale if it was rotated.
+        let norm = if !self.unit { next() } else { (scale != 0.0) as u8 as f32 };
+        Code { bytes, scale, norm, sum: if self.middle != 0.0 { next() } else { 0.0 } }
     }
 
     /// Bytes per vector.
@@ -447,7 +478,7 @@ mod tests {
             (1, 0.01, 0.02, 100.0),
         ] {
             for size in [384, 131, 64] {
-                let coder = Coder::new(size, bits, middle);
+                let coder = Coder::new(size, bits, middle, false);
                 for metric in [Distance::Cosine, Distance::Dot, Distance::Euclid, Distance::Manhattan] {
                     if metric == Distance::Manhattan && bits < 8 {
                         continue;
@@ -489,6 +520,32 @@ mod tests {
     }
 
     #[test]
+    fn rows_hold_what_is_needed() {
+        for (bits, middle, unit) in
+            [(8, 127.5, false), (8, 0.0, true), (4, 0.0, false), (2, 0.0, true), (1, 3.0, false)]
+        {
+            let coder = Coder::new(70, bits, middle, unit);
+            for seed in 0..5 {
+                let mut v = make(seed, 70);
+                if seed == 0 {
+                    v.fill(0.0);
+                }
+                if unit {
+                    Distance::Cosine.prepare(&mut v);
+                }
+                let (mut code, mut row) = (Vec::new(), Vec::new());
+                let (scale, norm, sum) = coder.encode(&v, &mut code);
+                coder.store(&v, &mut row);
+                assert_eq!(row.len(), coder.row());
+                let back = coder.read(&row);
+                assert_eq!((back.bytes, back.scale), (&code[..], scale));
+                assert!((back.norm - norm).abs() < 1e-5 || bits == 8 && unit);
+                assert!(middle == 0.0 || back.sum == sum);
+            }
+        }
+    }
+
+    #[test]
     fn fast_and_plain_code_agree() {
         for size in [1, 2, 31, 32, 33, 100, 385] {
             let q: Vec<u8> =
@@ -506,7 +563,10 @@ mod tests {
         for size in [1, 2, 3, 64, 100, 1536] {
             let v = make(9, size);
             let sum = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
-            assert!((sum(&Coder::new(size, 1, 0.0).rotate(&v)) - sum(&v)).abs() < 1e-3 * sum(&v), "{size}");
+            assert!(
+                (sum(&Coder::new(size, 1, 0.0, false).rotate(&v)) - sum(&v)).abs() < 1e-3 * sum(&v),
+                "{size}"
+            );
         }
     }
 }

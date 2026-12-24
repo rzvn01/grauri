@@ -4,7 +4,7 @@ use crate::index::Mask;
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 const ENTRIES: usize = 16;
 /// With a mask, this many nodes are compared for each one that is opened.
@@ -26,76 +26,226 @@ impl Ord for Hit {
     }
 }
 
-struct Node {
-    level: usize,
-    links: RwLock<Vec<Vec<u32>>>,
-}
+/// Bytes for the nodes that share a lock and an allocation.
+const BLOCK: usize = 1792;
+/// Up to this many nodes, a link takes three bytes instead of four.
+const NARROW: usize = if cfg!(test) { 3000 } else { 1 << 24 };
+
+/// Links above the lowest layer, which about one node of `m` has.
+type Upper = HashMap<u32, RwLock<Vec<Vec<u32>>>>;
 
 pub struct Hnsw {
     m: usize,
     ef_construct: usize,
-    nodes: Vec<Node>,
+    len: usize,
+    /// Bytes of a link, of a node in the lowest layer, and nodes in a block.
+    width: usize,
+    row: usize,
+    per: usize,
+    /// The lowest layer: for each node the number of links, and room for all it may have.
+    blocks: Vec<RwLock<Box<[u8]>>>,
+    upper: Upper,
     entry: RwLock<Option<(u32, usize)>>,
 }
 
 thread_local! {
-    static VISITED: RefCell<(Vec<u32>, u32)> = const { RefCell::new((Vec::new(), 0)) };
+    static VISITED: RefCell<(Vec<u8>, u8)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
+fn read(row: &[u8], width: usize, mut f: impl FnMut(u32)) {
+    let (count, links) = row.split_at(2);
+    let count = u16::from_le_bytes([count[0], count[1]]) as usize;
+    if width == 3 {
+        links.as_chunks::<3>().0[..count].iter().for_each(|b| f(u32::from_le_bytes([b[0], b[1], b[2], 0])));
+    } else {
+        links.as_chunks::<4>().0[..count].iter().for_each(|b| f(u32::from_le_bytes(*b)));
+    }
+}
+
+fn write(row: &mut [u8], width: usize, links: &[u32]) {
+    row[..2].copy_from_slice(&(links.len() as u16).to_le_bytes());
+    for (to, l) in row[2..].chunks_exact_mut(width).zip(links) {
+        to.copy_from_slice(&l.to_le_bytes()[..width]);
+    }
 }
 
 impl Hnsw {
     pub fn new(m: usize, ef_construct: usize) -> Self {
-        Hnsw { m: m.max(2), ef_construct: ef_construct.max(8), nodes: Vec::new(), entry: RwLock::new(None) }
+        let m = m.max(2);
+        let row = 2 + m * 2 * 3;
+        Hnsw {
+            m,
+            ef_construct: ef_construct.max(8),
+            len: 0,
+            width: 3,
+            row,
+            per: (BLOCK / row).max(1),
+            blocks: Vec::new(),
+            upper: Upper::new(),
+            entry: RwLock::new(None),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes that this many more nodes need, about.
+    pub fn estimate(m: usize, nodes: usize) -> usize {
+        // The rest is for upper layers and what the allocator adds.
+        nodes * (m.max(2) * 6 + 2) * 10 / 9
+    }
+
+    fn add_blocks(&mut self) {
+        let (row, per) = (self.row, self.per);
+        let block = || RwLock::new(vec![0; row * per].into_boxed_slice());
+        self.blocks.resize_with(self.len.div_ceil(per), block);
     }
 
     /// Makes room for nodes up to `len`. They are unreachable until inserted.
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
     pub fn grow(&mut self, len: usize) {
-        for id in self.nodes.len()..len {
-            let level = self.level(id);
-            self.nodes.push(Node { level, links: RwLock::new(Vec::new()) });
+        if len > NARROW && self.width == 3 {
+            let mut old = Hnsw::new(self.m, self.ef_construct);
+            std::mem::swap(&mut old, self);
+            (self.width, self.row, self.len) = (4, 2 + self.m * 2 * 4, old.len);
+            self.per = (BLOCK / self.row).max(1);
+            self.add_blocks();
+            (self.upper, self.entry) = (std::mem::take(&mut old.upper), RwLock::new(*old.entry.read()));
+            for id in 0..self.len as u32 {
+                let links = old.links(id, 0);
+                self.change(id, 0, |l| *l = links);
+            }
         }
+        for id in self.len..len {
+            let level = self.level(id);
+            if level > 0 {
+                self.upper.insert(id as u32, RwLock::new(vec![Vec::new(); level]));
+            }
+        }
+        self.len = self.len.max(len);
+        self.add_blocks();
     }
 
     fn level(&self, id: usize) -> usize {
-        {
-            // Deterministic level from a mixed id, distributed like -ln(u)/ln(m).
-            let mut x = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
-            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            x ^= x >> 31;
-            let u = ((x >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
-            ((-u.ln() / (self.m as f64).ln()) as usize).min(16)
+        // Deterministic level from a mixed id, distributed like -ln(u)/ln(m).
+        let mut x = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let u = ((x >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+        ((-u.ln() / (self.m as f64).ln()) as usize).min(16)
+    }
+
+    /// The highest layer that a node is in.
+    fn top(&self, id: u32) -> usize {
+        self.upper.get(&id).map_or(0, |u| u.read().len())
+    }
+
+    /// Calls `f` for the links of a node. It has none in layers above its own.
+    fn each(&self, id: u32, layer: usize, mut f: impl FnMut(u32)) {
+        if layer > 0 {
+            if let Some(u) = self.upper.get(&id) {
+                u.read().get(layer - 1).into_iter().flatten().for_each(|n| f(*n));
+            }
+            return;
         }
+        let id = id as usize;
+        let block = self.blocks[id / self.per].read();
+        read(&block[id % self.per * self.row..][..self.row], self.width, f);
+    }
+
+    fn links(&self, id: u32, layer: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.each(id, layer, |n| out.push(n));
+        out
+    }
+
+    /// Changes the links of a node. Nothing happens in layers above its own. Others that
+    /// need these links wait.
+    fn change(&self, id: u32, layer: usize, f: impl FnOnce(&mut Vec<u32>)) {
+        if layer > 0 {
+            let mut own = self.upper.get(&id).map(RwLock::write);
+            if let Some(l) = own.as_mut().and_then(|u| u.get_mut(layer - 1)) {
+                f(l);
+                l.shrink_to_fit();
+            }
+            return;
+        }
+        let id = id as usize;
+        let mut block = self.blocks[id / self.per].write();
+        let own = &mut block[id % self.per * self.row..][..self.row];
+        let mut links = Vec::with_capacity(self.cap(0) + 1);
+        read(own, self.width, |n| links.push(n));
+        f(&mut links);
+        links.truncate(self.cap(0));
+        write(own, self.width, &links);
     }
 
     /// Level and links of a node, for a file.
     pub fn node(&self, id: usize) -> (usize, Vec<Vec<u32>>) {
-        (self.nodes[id].level, self.nodes[id].links.read().clone())
+        let id = id as u32;
+        let level = self.top(id);
+        (level, (0..=level).map(|l| self.links(id, l)).collect())
     }
 
-    /// A graph from a file. Nodes without contents wait to be inserted; `weak` ones
-    /// are inserted again and are no place to start from.
-    pub fn restored(
-        m: usize,
-        ef_construct: usize,
-        nodes: Vec<Option<(usize, Vec<Vec<u32>>)>>,
-        weak: &std::collections::HashSet<u32>,
-    ) -> Hnsw {
-        let mut graph = Hnsw::new(m, ef_construct);
-        let mut entry: Option<(u32, usize)> = None;
-        for (id, n) in nodes.into_iter().enumerate() {
-            let (level, links) = n.unwrap_or_else(|| (graph.level(id), Vec::new()));
-            let linked = links.first().is_some_and(|l| !l.is_empty()) && !weak.contains(&(id as u32));
-            if linked && entry.is_none_or(|(_, top)| level > top) {
-                entry = Some((id as u32, level));
-            }
-            graph.nodes.push(Node { level, links: RwLock::new(links) });
+    /// Takes over a node from a file. It must have room, see `grow`.
+    pub fn restore(&mut self, id: u32, level: usize, mut layers: Vec<Vec<u32>>) {
+        layers.resize(level + 1, Vec::new());
+        let lowest = layers.remove(0);
+        self.change(id, 0, |l| *l = lowest);
+        for l in &mut layers {
+            l.truncate(self.m);
+            l.shrink_to_fit();
         }
-        graph.entry = RwLock::new(entry);
-        graph
+        match layers.is_empty() {
+            true => self.upper.remove(&id),
+            false => self.upper.insert(id, RwLock::new(layers)),
+        };
+    }
+
+    /// Chooses where searches begin, once all nodes are there. `weak` ones are inserted again
+    /// and are no place to start from.
+    pub fn restored(&mut self, weak: &HashSet<u32>) {
+        let mut all: Vec<(u32, usize)> = self.upper.keys().map(|id| (*id, self.top(*id))).collect();
+        all.sort_unstable_by_key(|(id, level)| (Reverse(*level), *id));
+        let mut all = all.into_iter().chain((0..self.len as u32).map(|id| (id, 0)));
+        let entry = all.find(|(id, _)| !weak.contains(id) && !self.links(*id, 0).is_empty());
+        self.entry = RwLock::new(entry);
+    }
+
+    /// Nodes move down to new numbers, `moved` gives them. The others are taken out. Returns
+    /// the nodes that lost most of their links; they have to be inserted again.
+    pub fn renumber(&mut self, moved: &[u32]) -> Vec<u32> {
+        let new = |id: u32| moved.get(id as usize).copied().filter(|n| *n != u32::MAX);
+        let (mut weak, mut len) = (Vec::new(), 0);
+        for old in 0..self.len as u32 {
+            let Some(id) = new(old) else { continue };
+            let links = self.links(old, 0);
+            let had = links.len();
+            let left: Vec<u32> = links.into_iter().filter_map(new).collect();
+            if left.len() * 2 < had {
+                weak.push(id);
+            }
+            // The one that was here has moved already.
+            self.change(id, 0, |l| *l = left);
+            len = id as usize + 1;
+        }
+        for (old, layers) in std::mem::take(&mut self.upper) {
+            let Some(id) = new(old) else { continue };
+            let fit = |l: Vec<u32>| l.into_iter().filter_map(new).collect::<Vec<u32>>();
+            let layers = layers.into_inner().into_iter().map(fit).collect();
+            self.upper.insert(id, RwLock::new(layers));
+        }
+        self.len = len;
+        let (row, per) = (self.row, self.per);
+        self.blocks.truncate(len.div_ceil(per));
+        self.blocks.shrink_to_fit();
+        // The room after the last node belongs to nobody.
+        if let Some(last) = self.blocks.last_mut().filter(|_| len % per > 0) {
+            last.get_mut()[len % per * row..].fill(0);
+        }
+        self.restored(&weak.iter().copied().collect());
+        weak
     }
 
     fn cap(&self, layer: usize) -> usize {
@@ -108,8 +258,8 @@ impl Hnsw {
 
     /// `near` compares the new node with others, `sim` any two nodes.
     pub fn insert(&self, id: u32, near: &impl Fn(u32) -> f32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
-        let level = self.nodes[id as usize].level;
-        *self.nodes[id as usize].links.write() = vec![Vec::new(); level + 1];
+        let level = self.top(id);
+        (0..=level).for_each(|l| self.change(id, l, Vec::clear));
         let (at, top) = {
             let mut entry = self.entry.write();
             match *entry {
@@ -118,6 +268,13 @@ impl Hnsw {
                     return;
                 }
                 Some(e) => e,
+            }
+        };
+        let fit = |own: u32, layer: usize, list: &mut Vec<u32>| {
+            if list.len() > self.cap(layer) {
+                let mut all: Vec<Hit> = list.iter().map(|&n| Hit(sim(own, n), n)).collect();
+                all.sort_unstable_by(|a, b| b.cmp(a));
+                *list = self.select(&all, self.cap(layer), sim);
             }
         };
         let mut starts = vec![at];
@@ -131,26 +288,19 @@ impl Hnsw {
             }
             starts = found.iter().map(|h| h.1).collect();
             let chosen = self.select(&found, self.m, sim);
-            {
-                let mut links = self.nodes[id as usize].links.write();
-                for c in &chosen {
-                    if !links[layer].contains(c) {
-                        links[layer].push(*c);
-                    }
-                }
-            }
+            self.change(id, layer, |links| {
+                // Others may have found this node already.
+                let new: Vec<u32> = chosen.iter().copied().filter(|c| !links.contains(c)).collect();
+                links.extend(new);
+                fit(id, layer, links);
+            });
             for other in chosen {
-                let mut links = self.nodes[other as usize].links.write();
-                let Some(list) = links.get_mut(layer) else { continue };
-                if list.contains(&id) {
-                    continue;
-                }
-                list.push(id);
-                if list.len() > self.cap(layer) {
-                    let mut all: Vec<Hit> = list.iter().map(|&n| Hit(sim(other, n), n)).collect();
-                    all.sort_unstable_by(|a, b| b.cmp(a));
-                    *list = self.select(&all, self.cap(layer), sim);
-                }
+                self.change(other, layer, |links| {
+                    if !links.contains(&id) {
+                        links.push(id);
+                        fit(other, layer, links);
+                    }
+                });
             }
         }
         if level > top {
@@ -197,7 +347,7 @@ impl Hnsw {
         mask: Option<&Mask>,
     ) -> Vec<Hit> {
         VISITED.with_borrow_mut(|(seen, stamp)| {
-            seen.resize(seen.len().max(self.nodes.len()), 0);
+            seen.resize(seen.len().max(self.len), 0);
             *stamp = stamp.wrapping_add(1);
             if *stamp == 0 {
                 seen.fill(0);
@@ -223,10 +373,11 @@ impl Hnsw {
                     break;
                 }
                 around.clear();
-                if let Some(l) = self.nodes[h.1 as usize].links.read().get(layer) {
-                    around.extend_from_slice(l);
-                }
-                around.retain(|n| std::mem::replace(&mut seen[*n as usize], *stamp) != *stamp);
+                self.each(h.1, layer, |n| {
+                    if std::mem::replace(&mut seen[n as usize], *stamp) != *stamp {
+                        around.push(n);
+                    }
+                });
                 if let Some(m) = mask {
                     // Comparing nodes that cannot be accepted would take most of the time.
                     // Their neighbours are looked at instead.
@@ -237,12 +388,11 @@ impl Hnsw {
                         if around.len() >= AROUND {
                             break;
                         }
-                        if let Some(l) = self.nodes[b as usize].links.read().get(layer) {
-                            let new = |n: &u32| {
-                                m.has(*n) && std::mem::replace(&mut seen[*n as usize], *stamp) != *stamp
-                            };
-                            around.extend(l.iter().copied().filter(new));
-                        }
+                        self.each(b, layer, |n| {
+                            if m.has(n) && std::mem::replace(&mut seen[n as usize], *stamp) != *stamp {
+                                around.push(n);
+                            }
+                        });
                     }
                 }
                 for &n in &around {
@@ -285,5 +435,82 @@ impl Hnsw {
             return self.search_layer(&starts, 0, ef, near, accept, None);
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(n: usize) -> Vec<[f32; 6]> {
+        let mut x = 9u64;
+        let mut next = || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 40) as f32 / (1 << 24) as f32
+        };
+        (0..n).map(|_| std::array::from_fn(|_| next())).collect()
+    }
+
+    fn sim(a: &[f32; 6], b: &[f32; 6]) -> f32 {
+        -a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>()
+    }
+
+    /// The share of the ten nearest that a search finds.
+    fn recall(g: &Hnsw, all: &[[f32; 6]]) -> f64 {
+        let mut found = 0;
+        for q in points(5100).split_off(5000) {
+            let mut right: Vec<Hit> = all.iter().zip(0..).map(|(p, i)| Hit(sim(p, &q), i)).collect();
+            right.sort_unstable_by(|a, b| b.cmp(a));
+            let hits = g.search(100, &|s| sim(&all[s as usize], &q), &|_| true, None);
+            found += hits[..10].iter().filter(|h| right[..10].contains(h)).count();
+        }
+        found as f64 / 1000.0
+    }
+
+    fn insert(g: &Hnsw, all: &[[f32; 6]], id: u32) {
+        let near = |a: u32, b: u32| sim(&all[a as usize], &all[b as usize]);
+        g.insert(id, &|s| near(id, s), &near);
+    }
+
+    #[test]
+    fn links_stay_when_there_are_many_nodes_and_when_some_go() {
+        let all = points(4000);
+        let mut g = Hnsw::new(8, 60);
+        for from in (0..4000).step_by(500) {
+            // On the way, links become wider.
+            g.grow(from + 500);
+            (from..from + 500).for_each(|i| insert(&g, &all, i as u32));
+        }
+        assert_eq!((g.width, g.len()), (4, 4000));
+        assert!(recall(&g, &all) > 0.97);
+        assert!((0..4000).all(|i| {
+            let (level, links) = g.node(i);
+            links.len() == level + 1 && links.iter().enumerate().all(|(l, x)| x.len() <= g.cap(l))
+        }));
+
+        // The same graph from what a file has.
+        let mut copy = Hnsw::new(8, 60);
+        copy.grow(4000);
+        (0..4000).for_each(|i| {
+            let (level, links) = g.node(i);
+            copy.restore(i as u32, level, links);
+        });
+        copy.restored(&HashSet::new());
+        assert!((0..4000).all(|i| g.node(i) == copy.node(i)));
+        assert!(recall(&copy, &all) > 0.97);
+
+        // Two of three nodes go.
+        let mut moved = vec![u32::MAX; 4000];
+        let left: Vec<[f32; 6]> = (0..4000).step_by(3).map(|i| all[i]).collect();
+        (0..4000).step_by(3).enumerate().for_each(|(new, old)| moved[old] = new as u32);
+        let weak = g.renumber(&moved);
+        assert_eq!(g.len(), left.len());
+        assert!(g.blocks.len() == left.len().div_ceil(g.per));
+        weak.iter().for_each(|i| insert(&g, &left, *i));
+        assert!(recall(&g, &left) > 0.97);
+        g.grow(left.len() + 10);
+        assert!((left.len()..left.len() + 10).all(|i| g.node(i).1[0].is_empty()), "nothing is left there");
+        assert!(g.renumber(&vec![u32::MAX; left.len() + 10]).is_empty());
+        assert!(g.search(10, &|_| 0.0, &|_| true, None).is_empty());
     }
 }
