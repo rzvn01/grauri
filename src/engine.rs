@@ -219,6 +219,8 @@ pub struct Status {
     pub epoch: u64,
     version: AtomicU64,
     failed: AtomicBool,
+    /// The engine is about to end.
+    ending: AtomicBool,
     /// Readers of segments; see `Frozen`.
     pins: AtomicU64,
     at: Mutex<(String, u64)>,
@@ -320,6 +322,7 @@ impl Engine {
 
     /// Stops writing. None if the contents of the log are uncertain.
     pub(crate) fn release(mut self) -> Option<Follower> {
+        self.status.ending.store(true, Ordering::SeqCst);
         self.tx.take();
         let w = self.writer.take()?.join().ok()?;
         let log = w.manifest.log.clone()?;
@@ -388,6 +391,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.status.ending.store(true, Ordering::SeqCst);
         self.tx.take();
         if let Some(h) = self.writer.take() {
             let _ = h.join();
@@ -429,7 +433,7 @@ struct Merge {
 }
 
 /// Without a limit, writes that are quicker than the merges could pile up segments.
-const MOST_SEGMENTS: usize = 64;
+const MOST_SEGMENTS: usize = 32;
 /// A merge that failed is tried again after this time.
 const AGAIN: Duration = Duration::from_secs(30);
 
@@ -489,6 +493,7 @@ impl Writer {
             epoch: claimed.epoch,
             version: AtomicU64::new(claimed.version),
             failed: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
             pins: AtomicU64::new(0),
             at: Mutex::new((first_log.clone(), 0)),
             trail: Mutex::new(None),
@@ -599,10 +604,11 @@ impl Writer {
     fn wait(&mut self, rx: &Receiver<Msg>) -> Option<Msg> {
         loop {
             self.care();
-            if self.merge.is_none() && self.look.is_none() {
+            let busy = self.merge.is_some() || self.look.is_some();
+            if !busy && self.unused.is_empty() {
                 return rx.recv().ok();
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            match rx.recv_timeout(Duration::from_millis(if busy { 50 } else { 500 })) {
                 Ok(msg) => return Some(msg),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return None,
@@ -615,8 +621,10 @@ impl Writer {
         if self.failed.is_some() {
             self.end_merge(false);
             self.look = None;
+            self.unused.clear();
             return;
         }
+        self.clear(&self.held_logs());
         if let Some(m) = self.merge.take_if(|m| m.thread.is_finished()) {
             let done = m.thread.join().unwrap_or_else(|_| Err(Error::Io("the merge ended early".into())));
             match done {
@@ -649,11 +657,12 @@ impl Writer {
             sizes.push(fs::metadata(self.dir.join(name))?.len());
         }
         let Some(from) = merge_from(&sizes, self.options.max_segments) else { return Ok(true) };
-        let size = sizes[from..].iter().sum::<u64>();
-        // Old and new files exist side by side until the end.
-        if size + size / 8 > fsio::room(&self.dir)?.0 {
-            return Ok(false);
-        }
+        // Old and new files exist side by side until the end, and writes go on meanwhile.
+        let (free, total) = fsio::room(&self.dir)?;
+        let spare = free.saturating_sub(2 * (fsio::reserve(total) + self.options.flush_bytes));
+        let fits = |from: &usize| sizes[*from..].iter().map(|s| s + s / 8).sum::<u64>() <= spare;
+        // A few of them are better than none.
+        let Some(from) = (from..sizes.len() - 1).find(fits) else { return Ok(false) };
         let from_start = from == 0;
         let from = all[from..].to_vec();
         let name = self.new_name("seg");
@@ -704,6 +713,8 @@ impl Writer {
             m.stop.store(true, Ordering::Relaxed);
             if wait {
                 let _ = m.thread.join();
+                // It may have been complete already. No manifest names it.
+                let _ = fs::remove_file(self.dir.join(&m.name));
             }
             self.look = Some(Instant::now());
         }
@@ -788,6 +799,18 @@ impl Writer {
         t.logs.iter().map(|l| l.name.clone()).collect()
     }
 
+    /// Removes files that are no longer in use, unless somebody still reads segments.
+    fn clear(&mut self, held: &[String]) {
+        if !self.unused.is_empty() && self.status.pins.load(Ordering::SeqCst) == 0 {
+            let all = std::mem::take(&mut self.unused);
+            let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|n| held.contains(n));
+            self.unused = stay;
+            for name in gone {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
+    }
+
     /// Logs that must stay because they were not copied to the backup storage.
     fn held_logs(&self) -> Vec<String> {
         let trail = self.status.trail.lock().unwrap();
@@ -864,7 +887,10 @@ impl Writer {
         fsio::sync_dir(&self.dir)?;
         crash_point("files-before-commit");
         self.publish(next, obsolete, true)?;
-        while self.merge.is_some() && self.manifest.segments.len() > MOST_SEGMENTS {
+        while self.merge.is_some()
+            && self.manifest.segments.len() > MOST_SEGMENTS
+            && !self.status.ending.load(Ordering::SeqCst)
+        {
             std::thread::sleep(Duration::from_millis(20));
             self.care();
         }
@@ -888,14 +914,7 @@ impl Writer {
         self.unused.append(&mut obsolete);
         let held = if rotated { self.follow_trail() } else { self.held_logs() };
         self.look = Some(Instant::now());
-        if self.status.pins.load(Ordering::SeqCst) == 0 {
-            let all = std::mem::take(&mut self.unused);
-            let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|n| held.contains(n));
-            self.unused = stay;
-            for name in gone {
-                let _ = fs::remove_file(self.dir.join(name));
-            }
-        }
+        self.clear(&held);
         if let Some(old) = self.manifest.version.checked_sub(8) {
             let _ = fs::remove_file(self.dir.join(manifest_name(old)));
         }
@@ -1143,11 +1162,11 @@ struct SegmentReader {
 }
 
 impl SegmentReader {
-    fn open(dir: &Path, name: &str) -> Result<SegmentReader> {
+    /// `many` are read at the same time.
+    fn open(dir: &Path, name: &str, many: usize) -> Result<SegmentReader> {
         let file = File::open(dir.join(name))?;
         let left = file.metadata()?.len();
-        // A merge reads all segments at the same time.
-        let ahead = if memory::pressed() { 128 << 10 } else { 1 << 20 };
+        let ahead = if memory::pressed() || many > 12 { 128 << 10 } else { 1 << 20 };
         let file = io::BufReader::with_capacity(ahead, file);
         Ok(SegmentReader {
             name: name.into(),
@@ -1201,7 +1220,8 @@ pub(crate) fn merged(
         Op::Put(k, v) => (k, Some(v)),
         Op::Delete(k) => (k, None),
     };
-    let mut readers = segments.iter().map(|n| SegmentReader::open(dir, n)).collect::<Result<Vec<_>>>()?;
+    let open = |n: &String| SegmentReader::open(dir, n, segments.len());
+    let mut readers = segments.iter().map(open).collect::<Result<Vec<_>>>()?;
     let mut heads = readers.iter_mut().map(|r| Ok(r.next()?.map(split))).collect::<Result<Vec<_>>>()?;
     let mut pending = delta.iter().peekable();
     loop {
@@ -1335,6 +1355,24 @@ mod tests {
             there == segments(dir.path()).into_iter().collect()
         });
         assert_eq!(e.get(&(9u32 * 60 + 99).to_be_bytes()), Some(10u32.to_be_bytes().into()));
+    }
+
+    #[test]
+    fn files_go_when_nobody_reads_them_any_more() {
+        let _one = ONE_AT_A_TIME.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        PAUSE.store(500, Ordering::SeqCst);
+        four(&e, 0);
+        let frozen = e.freeze().unwrap();
+        until(|| segments(dir.path()).len() == 1);
+        PAUSE.store(0, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(frozen.segments.len() == 4 && frozen.segments.iter().all(|s| dir.path().join(s).exists()));
+        let names = frozen.segments.clone();
+        drop(frozen);
+        // Without another write.
+        until(|| names.iter().all(|s| !dir.path().join(s).exists()));
     }
 
     #[test]

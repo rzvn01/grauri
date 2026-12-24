@@ -166,10 +166,13 @@ fn bad(m: impl Into<String>) -> ApiError {
 /// Appends a frame of a kind to a snapshot.
 type PutFrame<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), Error>;
 
+/// The right to carry out settings that need memory. None if there is no limit.
+type Turn<'a> = Option<parking_lot::MutexGuard<'a, ()>>;
+
 /// Memory for settings that are being carried out.
 struct Claim<'a> {
     promised: &'a AtomicUsize,
-    turn: Option<parking_lot::MutexGuard<'a, ()>>,
+    turn: Turn<'a>,
 }
 
 impl Drop for Claim<'_> {
@@ -336,11 +339,15 @@ impl Collection {
     /// For work in the background. While somebody waits for this lock behind a long search,
     /// all new searches wait too, so this only waits for moments.
     fn write_soon(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
+        // New searches wait behind each try, and go on for as long after it. The tries get longer,
+        // as some short searches may always run, and changes wait for this work.
+        let mut patience = Duration::from_millis(5);
         loop {
-            if let Some(inner) = self.inner.try_write_for(Duration::from_millis(5)) {
+            if let Some(inner) = self.inner.try_write_for(patience) {
                 return inner;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(patience);
+            patience = (patience * 2).min(Duration::from_millis(100));
         }
     }
 
@@ -893,15 +900,20 @@ impl Db {
         }
     }
 
+    /// To be taken before the lock of the collection: another one can take minutes, and changes
+    /// of points must not wait for that.
+    fn turn(&self) -> Turn<'_> {
+        memory::limit().map(|_| self.turn.lock())
+    }
+
     /// Checks the memory for settings before they are stored, because every start will need
     /// it: how much more it is in the end, and how much on the way. To be kept until they are
     /// carried out.
-    fn claim(&self, more: usize, meanwhile: usize) -> ApiResult<Claim<'_>> {
+    fn claim<'a>(&'a self, turn: Turn<'a>, more: usize, meanwhile: usize) -> ApiResult<Claim<'a>> {
         let promised = &self.promised;
-        if more == 0 && meanwhile == 0 {
+        if more == 0 && meanwhile == 0 || turn.is_none() {
             return Ok(Claim { promised, turn: None });
         }
-        let turn = Some(self.turn.lock());
         if more > 0 {
             let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
             self.check_memory(&engine, meanwhile.max(more))?;
@@ -1131,6 +1143,7 @@ impl Db {
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         check_payload_settings(new)?;
+        let turn = self.turn();
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let old = c.config.read().clone();
@@ -1162,7 +1175,7 @@ impl Db {
         let (dense, _) = parse_config(&config, small)?;
         let cache = payload_cache(&config, &self.cache);
         let (more, meanwhile) = c.inner.read().index_cost(&dense, cache.is_none());
-        let _claim = self.claim(more, meanwhile)?;
+        let _claim = self.claim(turn, more, meanwhile)?;
         // Searches go on meanwhile. Changes wait for the lock above.
         let ready = c.inner.read().prepare_index(&dense).map_err(ApiError::Outside)?;
         *c.config.write() = config;
@@ -1241,6 +1254,7 @@ impl Db {
         name: &str,
         edit: impl FnOnce(&mut Value, &mut BTreeMap<String, u64>) -> ApiResult<bool>,
     ) -> ApiResult<u64> {
+        let turn = self.turn();
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
@@ -1250,7 +1264,7 @@ impl Db {
             check_depth(&[&config])?;
             let (dense, sparse) = self.names_in(&config, c.small.load(Ordering::Relaxed))?;
             let more = c.inner.read().names_cost(&dense, &sparse);
-            let _claim = self.claim(more, more)?;
+            let _claim = self.claim(turn, more, more)?;
             *c.config.write() = config;
             *c.versions.write() = versions;
             let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -1528,11 +1542,12 @@ impl Db {
         check_path(field)?;
         check_depth(&spec.into_iter().collect::<Vec<_>>())?;
         let new = spec.map(Field::new).transpose()?;
+        let turn = if new.is_some() { self.turn() } else { None };
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
         let more = if new.is_some() { c.inner.read().slots() * 64 } else { 0 };
-        let _claim = self.claim(more, more)?;
+        let _claim = self.claim(turn, more, more)?;
         // Searches go on while the index is built. Changes wait for the lock above.
         let new = new.map(|f| c.inner.read().build_index(field, f)).transpose();
         let new = new.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?;
@@ -1722,6 +1737,25 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_millis(500));
             }
             drop(long);
+        });
+        // Short searches that overlap all the time do not keep it waiting for long.
+        let end = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for i in 0..6 {
+                let (c, end) = (&c, &end);
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(3 * i));
+                    while !end.load(Ordering::SeqCst) {
+                        let _one = c.inner.read();
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let start = Instant::now();
+            (0..5).for_each(|_| drop(c.write_soon()));
+            end.store(true, Ordering::SeqCst);
+            assert!(start.elapsed() < Duration::from_secs(5));
         });
     }
 }

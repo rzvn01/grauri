@@ -396,11 +396,12 @@ impl Column {
     }
 
     /// The same vectors under other settings. Fails if one of them cannot be read, or if they
-    /// would have to stay in memory because the cache cannot be written.
-    pub fn changed(&self, params: Params) -> Result<Column, String> {
+    /// would have to stay in memory because the cache cannot be written. Only those in use count.
+    pub fn changed(&self, params: Params, used: impl Fn(u32) -> bool) -> Result<Column, String> {
         let mut c = Column::new(params);
         for slot in 0..self.present.len() {
-            let row = self.present[slot].then(|| self.try_at(slot as u32)).transpose()?;
+            let there = self.present[slot] && used(slot as u32);
+            let row = there.then(|| self.try_at(slot as u32)).transpose()?;
             c.push(row.as_deref());
             if c.cache_failed && !self.cache_failed {
                 return Err("the vector cache cannot be written, see the log".into());
@@ -604,7 +605,10 @@ impl Column {
         let (to, now, cache) = (Vec::new(), Vec::new(), None);
         let mut p = Packer { from: self, left, to, now, cache, full: false, here: false };
         let mut done = Ok(());
+        // Nothing more has to be read after a failure.
+        let end = std::cell::Cell::new(false);
         let some = (0..moved.len() as u32).filter(|old| self.present[*old as usize] && new(old).is_some());
+        let some = some.take_while(|_| !end.get());
         self.try_each(some, |old, row| {
             if done.is_err() || p.here {
                 return;
@@ -618,9 +622,13 @@ impl Column {
                     }
                     None
                 }
-                Err(e) => return done = Err(e.into()),
+                Err(e) => {
+                    end.set(true);
+                    return done = Err(e.into());
+                }
             };
             done = p.add(slot as usize, row);
+            end.set(done.is_err() || p.here);
         });
         done?;
         while p.to.len() < left.div_ceil(CHUNK) && !p.here {
@@ -826,7 +834,7 @@ mod tests {
                 check(&c, &right);
                 for bits in [8, 4, 0, 2] {
                     if c.in_file() {
-                        c = c.changed(new(bits)).unwrap();
+                        c = c.changed(new(bits), |_| true).unwrap();
                     } else {
                         c.change(new(bits));
                     }
@@ -897,7 +905,7 @@ mod tests {
                 check(&c, &right);
                 let next = new(if bits == 0 { 8 } else { 0 });
                 if c.in_file() {
-                    c = c.changed(next).unwrap();
+                    c = c.changed(next, |_| true).unwrap();
                 } else {
                     c.change(next);
                 }
@@ -921,8 +929,8 @@ mod tests {
         (0..5000).for_each(|i| c.push(Some(&row(i))));
         std::fs::rename(&path, dir.path().join("away")).unwrap();
         std::fs::write(&path, "").unwrap();
-        assert!(c.changed(params(4, Type::Full, path.clone())).is_err());
-        assert!(c.changed(params(0, Type::Full, path)).is_ok(), "without codes, there is no file");
+        assert!(c.changed(params(4, Type::Full, path.clone()), |_| true).is_err());
+        assert!(c.changed(params(0, Type::Full, path), |_| true).is_ok(), "without codes, there is no file");
     }
 
     /// With wide vectors, a few hundred of them need more memory than a request may have.
@@ -970,7 +978,8 @@ mod tests {
         (0..3000).for_each(|s| c.insert(s));
         assert!(!c.graph.node(77).1[0].is_empty());
         let other = |bits| params(bits, Type::Full, dir.path().to_path_buf());
-        assert!(c.changed(other(1)).is_err() && c.changed(other(0)).is_err());
+        assert!(c.changed(other(1), |_| true).is_err() && c.changed(other(0), |_| true).is_err());
+        assert!(c.changed(other(1), |s| s != 77).is_ok(), "a deleted point does not matter");
         assert!(c.present.len() == 3000 && *c.at(76) == row(76));
     }
 }

@@ -1304,7 +1304,8 @@ impl Inner {
         let all = self.dense.iter().filter(|(_, d)| d.is_unsure());
         let all = all.filter_map(|(n, d)| Some((n, d, new.get(n).filter(|p| p.bits != d.params.bits)?)));
         all.map(|(n, d, p)| {
-            Ok((n.clone(), d.changed(Params { cache: d.params.cache.clone(), ..p.clone() })?))
+            let next = Params { cache: d.params.cache.clone(), ..p.clone() };
+            Ok((n.clone(), d.changed(next, |slot| self.slots[slot as usize] != Place::NONE)?))
         })
         .collect()
     }
