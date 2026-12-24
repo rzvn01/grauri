@@ -538,6 +538,57 @@ fn all_requests_have_the_same_answers() {
     }
 }
 
+/// Every part finds a mistake of its own. The first one in the request is named.
+#[test]
+fn mistakes_have_the_same_text() {
+    let (mut same, mut r) = (Same::new(), Random(9));
+    for name in ["c", "o"] {
+        same.create(name, config());
+        // A third has no price, a third one below zero.
+        let price = |i: usize| [json!({"n": i}), json!({"price": -1.5, "n": i}), json!({"price": 2, "n": "x"})][i % 3].clone();
+        let list: Vec<Value> =
+            (1..200).map(|i| json!({"id": i, "vector": {"dot": dense(&mut r, 4)}, "payload": price(i)})).collect();
+        same.ask("PUT", &format!("collections/{name}/points"), json!({"points": list}));
+    }
+    let mut texts = std::collections::HashSet::new();
+    let mut query = |same: &mut Same, body: Value| {
+        let got = same.ask("POST", "collections/c/points/query", body);
+        texts.insert(got.clone());
+        got
+    };
+    for i in 0..60 {
+        let list = [i % 3, 1, 2].map(|k| json!({"has_id": (0..9).map(|x| 1 + (x * 7 + i * k) % 199).collect::<Vec<_>>()}));
+        let branch = |f: &Value| json!({"using": "dot", "query": [1, i, 0, 1], "limit": 5, "filter": {"must": [f]}});
+        let formula = json!({"sum": [{"sqrt": "price"}, {"ln": "n"}]});
+        let body = json!({"prefetch": list.iter().map(branch).collect::<Vec<_>>(), "query": {"formula": formula}});
+        query(&mut same, body);
+    }
+    assert!(texts.len() >= 3, "{texts:?}");
+    let mut query = |body: Value| same.ask("POST", "collections/c/points/query", body);
+    // An unusual form, in which the points are found all the same.
+    let wrapped = json!({"nearest": {"recommend": {"positive": [1, 2], "negative": [3]}}});
+    let plain = json!({"recommend": {"positive": [1, 2], "negative": [3]}});
+    let got = query(json!({"using": "dot", "query": wrapped, "limit": 200}));
+    assert!(got.contains("score") && query(json!({"using": "dot", "query": plain})).contains("score"));
+    assert!(query(json!({"using": "dot", "query": {"nearest": {"recommend": {"positive": [999]}}}})).contains("999"));
+    // The first mistake of a list counts, whatever its kind is.
+    for (positive, first) in [
+        (json!([1, 999, "abc"]), "No point with id 999 found"),
+        (json!([1, "abc", 999]), "abc"),
+        (json!([[1, 1, 1, 1], 2, 3]), "score"),
+    ] {
+        for from in [json!({"collection": "o"}), json!({"collection": "c"}), Value::Null] {
+            let recommend = json!({"positive": positive, "strategy": "best_score"});
+            let got = query(json!({"using": "dot", "lookup_from": from, "query": {"recommend": recommend}}));
+            assert!(got.contains(first), "{positive} {from}: {got}");
+        }
+    }
+    let one = json!({"using": "dot", "lookup_from": {"collection": "o"}, "query": {"recommend": {"positive": [999, "abc"]}}});
+    let body = json!({"on_error": "fail_query", "searches": [one, {"using": "dot", "query": 1}]});
+    let got: Value = serde_json::from_str(&same.ask("POST", "collections/c/points/query/batch", body)).unwrap();
+    assert!(got[0]["error"]["point_id"] == 999 && got[1]["points"].as_array().unwrap().len() == 10, "{got}");
+}
+
 #[test]
 fn fewer_points_than_parts() {
     check(10, 2, false);

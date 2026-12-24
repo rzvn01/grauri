@@ -2630,6 +2630,32 @@ mod tests {
         assert_eq!(price(8, 16).0, Hnsw::estimate(16, 3000));
     }
 
+    /// A query can name very many terms, so the clock is looked at while they are counted.
+    #[test]
+    fn counting_terms_takes_time() {
+        let mut c = Inner::new(&BTreeMap::new(), &[("s".to_string(), true)].into());
+        c.set_schema("t", Some(Field::new(&json!({"type": "text", "scoring": true})).unwrap()));
+        let words: Vec<String> = (0..40).map(|w| format!("word{w}")).collect();
+        for i in 0..100 {
+            let vectors = vec![("s".to_string(), Vector::Sparse((0..40).collect(), vec![1.0; 40]))];
+            let payload = serde_json::from_value(json!({"t": words.join(" ")})).unwrap();
+            c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors }));
+        }
+        let corpus: HashSet<u32> = (0..50).collect();
+        let steps = |f: &dyn Fn() -> Counts| {
+            let run = || {
+                let before = crate::limits::ticks();
+                assert_eq!(f().having, vec![50; 40]);
+                Ok(crate::limits::ticks() - before)
+            };
+            crate::limits::run(true, run).0.unwrap()
+        };
+        // 40 lists of 100 points.
+        let terms: Vec<u32> = (0..40).collect();
+        assert!(steps(&|| c.term_counts("s", &terms, Some(&corpus))) >= 1000);
+        assert!(steps(&|| c.word_counts("t", &words.join(" "), Some(&corpus)).unwrap()) >= 1000);
+    }
+
     /// Everything around the query is rejected, and what may be found is far away.
     #[test]
     fn filtered_searches_reach_far_groups() {

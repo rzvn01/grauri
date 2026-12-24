@@ -308,6 +308,12 @@ pub fn fields(raw: &[u8], most: usize) -> (usize, usize) {
     (n.min(most), floats)
 }
 
+/// Steps since the clock was looked at.
+#[cfg(test)]
+pub fn ticks() -> usize {
+    WORK.get().map_or(0, |w| w.ticks)
+}
+
 /// For tests that use up the memory for all readers.
 #[cfg(test)]
 pub static ALONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
