@@ -1006,10 +1006,10 @@ impl Db {
 
     /// Frees the old contents first, so that memory is not needed twice.
     fn clear(&self) {
-        // In a statement of its own, which lets go of the list. A change that is in front at a
-        // gate may need the list.
-        let old = std::mem::take(&mut *self.collections.write());
-        for c in old.into_values() {
+        // Not in the head of the loop: the list would stay locked while waiting for a change,
+        // and that change may need the list.
+        let all = std::mem::take(&mut *self.collections.write());
+        for c in all.into_values() {
             c.gate.quiet().close();
         }
         self.aliases.write().clear();
@@ -2512,23 +2512,6 @@ mod tests {
         assert_eq!((by(&db, 1), by(&db, 2)), (Some(1), Some(2)));
     }
 
-    /// It reads the list of collections when it is its turn, while the old contents go.
-    #[test]
-    fn a_new_index_does_not_hold_up_loading_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = opened(dir.path());
-        let c = db.find("c").unwrap();
-        let entry = c.gate.enter();
-        let (one, two) = (db.clone(), db.clone());
-        let index = std::thread::spawn(move || one.set_schema("c", "by", Some(&json!("integer"))));
-        std::thread::sleep(Duration::from_millis(50));
-        let clear = std::thread::spawn(move || two.clear());
-        std::thread::sleep(Duration::from_millis(50));
-        drop(entry);
-        until("they wait for each other for ever", || index.is_finished() && clear.is_finished());
-        assert!(db.names().is_empty() && c.gate.is_closed());
-    }
-
     fn joined(dir: &Path, name: &str) -> (Arc<Db>, Arc<Ha>) {
         let (address, grpc) = (format!("{name}:1"), format!("{name}:2"));
         // Only a planned handover changes the leader.
@@ -2605,6 +2588,24 @@ mod tests {
         let engine = Engine::open(dir.path(), Options::default()).unwrap();
         let left: Vec<_> = engine.take_values().into_keys().filter(|k| k.starts_with(b"p/")).collect();
         assert!(left.is_empty(), "{} points stay in the files", left.len());
+    }
+
+    /// A change of settings holds its collection and asks for the name while the lead is lost.
+    #[test]
+    fn losing_the_lead_waits_for_changes_without_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.create("c", json!({"vectors": {"size": 2, "distance": "Dot"}})).unwrap();
+        let c = db.get("c").unwrap();
+        std::thread::scope(|s| {
+            let change = c.gate.quiet();
+            s.spawn(|| db.clear());
+            std::thread::sleep(Duration::from_millis(200));
+            let free = db.collections.try_read_for(Duration::from_secs(2)).is_some();
+            drop(change);
+            assert!(free, "the list of collections is locked");
+        });
+        assert!(c.gate.is_closed());
     }
 
     /// Searches that begin while the indexer waits behind a long one.
