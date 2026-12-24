@@ -110,8 +110,10 @@ impl Relay {
     /// Reads that must see the newest state go to the leader.
     fn strict(&self, r: &Request) -> bool {
         let query = r.uri().query().unwrap_or("");
-        // Only the leader knows which accounts are locked.
-        r.uri().path() == "/users"
+        // Only the leader knows which accounts are locked, and what it does with backups.
+        let path = r.uri().path();
+        path == "/users"
+            || path.starts_with("/backups")
             || query.split('&').any(|p| p.starts_with("consistency="))
             || r.headers().contains_key(NEWEST)
     }

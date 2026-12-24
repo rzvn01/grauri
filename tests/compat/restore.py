@@ -332,8 +332,10 @@ def times():
     tried = [s for s in states if s[0] > first]
     chosen = R.sample(tried[:-13], 25) + tried[-13:]
     for t, want, others in chosen:
+        plan = call(1, "POST", "/backups/restore/preview", {"time": text(t)})
         r = call(1, "POST", "/backups/restore", {"time": text(t), "replace": True})
         assert rows(1, "docs") == want, (text(t), r)
+        assert (plan["backup"], plan["collections"]) == (r["backup"], sorted(r["collections"])), (plan, r)
         assert ("extra" in r["collections"]) == ("extra" in others), (text(t), r, others)
     # The same from the first backup: all logs in between make one chain.
     r = call(1, "POST", "/backups/restore", {"time": text(late), "backup": all[0]["name"], "collection": "docs", "as": "long"})
@@ -341,6 +343,8 @@ def times():
     print(f"times: {len(chosen)} times between two writes give exactly the state of that time")
     for t, say in ((first - 5, "no backup"), (time.time() + 60, "newest moment")):
         code, why = call(1, "POST", "/backups/restore", {"time": text(t), "replace": True}, fine=False)
+        assert code == 400 and say in why, (code, why)
+        code, why = call(1, "POST", "/backups/restore/preview", {"time": text(t)}, fine=False)
         assert code == 400 and say in why, (code, why)
     for wrong in ("yesterday", "2026-01-01T00:00:00", 5):
         assert call(1, "POST", "/backups/restore", {"time": wrong}, fine=False)[0] == 400
@@ -447,6 +451,29 @@ def leaders():
     assert check["result"] == "proven"
     [stop(i) for i in (0, 1, 2)]
     print("leaders: one chain over all changes of the lead")
+
+
+def watch():
+    """A standby knows too that the leader is busy with a backup."""
+    data = tempfile.mkdtemp(dir=root)
+    for n in (0, 1):
+        server(n, "watch", data, between=True, GRAURI_ADVERTISE="127.0.0.1", GRAURI_TAKEOVER_SECONDS="2")
+    create(0, "docs")
+    put(0, "docs", [{"id": 1, "vector": [1, 1]}])
+    backup(0)
+    now = lambda: [call(n, "GET", "/backups/running") for n in (0, 1)]
+    assert now() == [{"backup": False, "check": False, "restore": False}] * 2, now()
+    Between.slow = 3
+    work = threading.Thread(target=call, args=(0, "POST", "/backups/check", {}))
+    work.start()
+    time.sleep(1.5)
+    seen = now()
+    Between.slow = 0
+    work.join()
+    assert [s["check"] for s in seen] == [True, True], seen
+    assert call(0, "GET", "/backups") == call(1, "GET", "/backups")
+    stop(0), stop(1)
+    print("watch: a standby tells what the leader does")
 
 
 def fork():
@@ -685,7 +712,7 @@ def schedule():
 
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-for part in [proof, versions, times, leaders, fork, outage, disk, cleaning, busy, schedule]:
+for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule]:
     if part.__name__ in os.environ.get("ONLY", part.__name__).split(","):
         part()
 print("restore ok")

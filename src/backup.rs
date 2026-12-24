@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -154,6 +154,7 @@ pub struct Backup {
     /// Stored files that a check found damaged. The next backup stores them again.
     doubt: Mutex<HashSet<String>>,
     checking: Mutex<()>,
+    restoring: Mutex<()>,
     /// Backups that are being read.
     in_use: Mutex<Vec<String>>,
     /// A backup is needed before its time.
@@ -348,6 +349,7 @@ impl Backup {
             known: Mutex::default(),
             doubt: Mutex::default(),
             checking: Mutex::default(),
+            restoring: Mutex::default(),
             in_use: Mutex::default(),
             wanted: AtomicBool::new(false),
             progress: Mutex::default(),
@@ -733,46 +735,77 @@ impl Backup {
         Err(Bad::Refused(format!("there is no backup from before {}", time_text(time))))
     }
 
+    /// The backup for a restore, if there is one.
+    async fn choose(
+        &self,
+        name: Option<&str>,
+        time: Option<u64>,
+    ) -> std::result::Result<Option<(InUse<'_>, String, Index)>, Bad> {
+        let names = self.names().await?;
+        let name = match name {
+            Some("latest") => names.last().cloned(),
+            Some(name) => names.iter().find(|n| *n == name).cloned(),
+            None => Some(self.before(&names, time.unwrap_or(0)).await?),
+        };
+        let Some(name) = name else { return Ok(None) };
+        let hold = self.hold(&name);
+        let index = self.index(&name).await?;
+        if time.is_some_and(|t| index.moment.is_some_and(|m| m > t)) {
+            return Err(Bad::Refused("this backup is newer than that time".into()));
+        }
+        Ok(Some((hold, name, index)))
+    }
+
+    /// What is going on now, also when somebody else has started it.
+    pub fn activity(&self) -> Value {
+        json!({"backup": self.running.is_locked(), "check": self.checking.is_locked(), "restore": self.restoring.is_locked()})
+    }
+
+    /// The collections that a restore would bring back. Reads the logs but not the segments, and
+    /// refuses the same times as `restore`.
+    pub fn preview(&self, ask: &Value) -> ApiResult<Value> {
+        let (name, time) = wanted(ask)?;
+        let work = async {
+            let Some((_hold, name, index)) = self.choose(name, time).await? else { return Ok(None) };
+            let mut names: BTreeSet<String> = index.collections.keys().cloned().collect();
+            if time.is_some() {
+                let mut each = |ops: Vec<Op>| {
+                    follow_names(&mut names, &ops);
+                    Ok(())
+                };
+                self.changes(&index, time, &mut each).await?;
+            }
+            Ok::<_, Bad>(Some((name, names)))
+        };
+        let found = self.runtime.block_on(work)?;
+        let (name, names) = found.ok_or_else(|| ApiError::NotFound("no such backup".into()))?;
+        let mut plan = json!({"backup": name, "collections": names});
+        if let Some(t) = time {
+            plan["time"] = json!(time_text(t));
+        }
+        Ok(plan)
+    }
+
     /// Restores one collection or everything into the running database.
     pub fn restore(&self, db: &Db, ask: &Value) -> ApiResult<Value> {
         let bad = |m: &str| ApiError::BadRequest(m.into());
-        let time = match &ask["time"] {
-            Value::Null => None,
-            t => {
-                let t = t.as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-                let t =
-                    t.ok_or_else(|| bad("`time` must be a time with its zone, like 2026-01-31T10:00:00Z"))?;
-                Some(u64::try_from(t.timestamp_millis()).map_err(|_| bad("`time` is too long ago"))?)
-            }
-        };
-        let name = match (ask["backup"].as_str(), time) {
-            (Some(n), _) => Some(n),
-            (None, Some(_)) if ask["backup"].is_null() => None,
-            _ => return Err(bad("`backup` must be a name or `latest`")),
-        };
+        let (name, time) = wanted(ask)?;
         let only = ask["collection"].as_str();
         let to = ask["as"].as_str();
         if to.is_some() && only.is_none() {
             return Err(bad("`as` needs `collection`"));
         }
         let replace = ask["replace"].as_bool().unwrap_or(false);
+        // Two at a time could replace each other's collections.
+        let _one =
+            self.restoring.try_lock().ok_or_else(|| ApiError::Conflict("a restore is running".into()))?;
         let dir = db.scratch("restore")?;
         let mut hold = None;
         let work = async {
-            let names = self.names().await?;
-            let name = match (name, time) {
-                (Some("latest"), _) => names.last().cloned(),
-                (Some(name), _) => names.iter().find(|n| *n == name).cloned(),
-                (None, time) => Some(self.before(&names, time.unwrap_or(0)).await?),
-            };
-            let Some(name) = name else { return Ok(None) };
-            hold = Some(self.hold(&name));
-            let index = self.index(&name).await?;
+            let Some((held, name, index)) = self.choose(name, time).await? else { return Ok(None) };
+            hold = Some(held);
             if time.is_none() && only.is_some_and(|c| !index.collections.contains_key(c)) {
                 return Ok(None);
-            }
-            if time.is_some_and(|t| index.moment.is_some_and(|m| m > t)) {
-                return Err(Bad::Refused("this backup is newer than that time".into()));
             }
             // The logs come first: without them, the large files are not needed.
             let mut later =
@@ -901,6 +934,37 @@ impl Backup {
     }
 }
 
+/// The backup and the time that a restore asks for.
+fn wanted(ask: &Value) -> ApiResult<(Option<&str>, Option<u64>)> {
+    let bad = |m: &str| ApiError::BadRequest(m.into());
+    let time = match &ask["time"] {
+        Value::Null => None,
+        t => {
+            let t = t.as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+            let t = t.ok_or_else(|| bad("`time` must be a time with its zone, like 2026-01-31T10:00:00Z"))?;
+            Some(u64::try_from(t.timestamp_millis()).map_err(|_| bad("`time` is too long ago"))?)
+        }
+    };
+    match (ask["backup"].as_str(), time) {
+        (Some(n), _) => Ok((Some(n), time)),
+        (None, Some(_)) if ask["backup"].is_null() => Ok((None, time)),
+        _ => Err(bad("`backup` must be a name or `latest`")),
+    }
+}
+
+/// Collections that were created or deleted by changes after a backup.
+fn follow_names(names: &mut BTreeSet<String>, ops: &[Op]) {
+    let name = |k: &[u8]| k.strip_prefix(META.as_bytes()).map(|n| String::from_utf8_lossy(n).into_owned());
+    for op in ops {
+        match op {
+            Op::Put(k, _) => names.extend(name(k)),
+            Op::Delete(k) => {
+                name(k).map(|n| names.remove(&n));
+            }
+        }
+    }
+}
+
 /// The first difference between what was recorded and what was restored.
 fn difference(want: &Contents, found: &Contents) -> Option<String> {
     for (name, w) in &want.collections {
@@ -922,6 +986,16 @@ fn difference(want: &Contents, found: &Contents) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_follows_the_changes_after_the_backup() {
+        let put = |k: &str| Op::Put(k.into(), b"{}".to_vec());
+        let mut names = BTreeSet::from(["old".to_string(), "kept".to_string()]);
+        let first = [put("m/collection/new"), put("m/aliases"), put("m/account/user/x"), put("p/1")];
+        follow_names(&mut names, &first);
+        follow_names(&mut names, &[Op::Delete(b"m/collection/old".to_vec()), put("m/collection/kept")]);
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["kept", "new"]);
+    }
 
     #[test]
     fn contents_do_not_depend_on_the_files() {

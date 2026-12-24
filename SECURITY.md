@@ -46,7 +46,11 @@ A new API key makes all tokens invalid. Use a long random key: whoever has a tok
 
 ## Only some documents of a collection
 
-A reader, a key or a token can be limited to the points of a collection that match a filter. The server applies this rule to every request, so the application cannot forget it. For a key or a user, send the rule with the names of the collections (`POST /keys`, `POST /users`):
+A reader, a key or a token can be limited to the points of a collection that match a filter. The server applies this rule to every request, so the application cannot forget it. Without a rule, a reader sees all documents of the collections it may read.
+
+In the dashboard, choose the role Reader and "Only these" collections for a user or a key. Then each collection has either all documents or a rule: a field that is one of some values, or any filter as JSON. "Count the documents" tells how many fit it now. The lists mark limited collections, and "Rules" shows the rules. Only readers can have rules: with another role, or with access to all collections, the dashboard asks before it removes them.
+
+Through the API, send the rule with the names of the collections (`POST /keys`, `POST /users`):
 
 ```json
 {"name": "chat of the HR team", "role": "reader", "collections": ["docs", "images"],
@@ -60,7 +64,7 @@ rule = {"must": [{"key": "groups", "match": {"any": ["hr", "all"]}}]}
 token = jwt.encode({"exp": int(time.time()) + 3600, "access": [], "grauri_documents": {"docs": rule}}, API_KEY, algorithm="HS256")
 ```
 
-**A rule** has the lists `must`, `should` and `must_not` with at least one condition each: `match` with `value`, `any` or `except`, `range`, `is_empty`, `is_null`, `has_id`, `nested`, or another filter. Everything else, a spelling mistake and an empty filter are refused, and a token with such a rule gives no access at all. Prefer `must`: with `must_not`, points without the field are visible. Changes of a rule or of a point count from the next request on.
+**A rule** has the lists `must`, `should` and `must_not` with at least one condition each: `match` with `value`, `any` or `except`, `range`, `is_empty`, `is_null`, `has_id`, `nested`, or another filter. Everything else, a spelling mistake and an empty filter are refused, and a token with such a rule gives no access at all. Prefer `must`: with `must_not`, points without the field are visible. Changes of a rule or of a point count from the next request on. `PATCH /keys/{id}` changes `name`, `role`, `collections` and `documents` of a key that exists; what is not sent stays, except that a rule goes with its collection.
 
 **Hidden points do not exist** for such a key: not in results, groups, counts, facets, samples and distances, not by their id, and not as an example or in `lookup_from` and `with_lookup`. Statistics for IDF and BM25 come from the visible points only, so scores do not tell which words the others contain. Scores always come from the original vectors, also with `rescore: false`. The information about the collection counts the visible points and gives 0 indexed vectors.
 

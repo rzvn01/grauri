@@ -211,7 +211,7 @@ impl Token {
             Scope::Edit => {
                 return match (method, path) {
                     (_, ["users" | "keys", ..]) => refuse("managing accounts"),
-                    ("POST" | "PUT", ["backups", "restore"] | ["snapshots", "recover" | "upload"]) => {
+                    ("POST" | "PUT", ["backups", "restore", ..] | ["snapshots", "recover" | "upload"]) => {
                         refuse("replacing all data")
                     }
                     _ => Ok(None),

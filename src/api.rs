@@ -180,6 +180,7 @@ pub fn handle(
         ("POST", ["users"]) => db.change_accounts(|a| a.change_user(&body, username))?,
         ("GET", ["keys"]) => db.accounts.read().list_keys(),
         ("POST", ["keys"]) => db.change_accounts(|a| a.create_key(&body, name))?,
+        ("PATCH", ["keys", id]) => db.change_accounts(|a| a.change_key(id, &body))?,
         ("DELETE", ["keys", id]) => db.change_accounts(|a| {
             if !a.keys.contains_key(*id) {
                 return Err(ApiError::NotFound(format!("Not found: there is no key `{id}`")));
@@ -342,7 +343,9 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["backups"]) => backup(db)?.list()?,
         ("POST", ["backups"]) => backup(db)?.run(db)?,
         ("POST", ["backups", "check"]) => backup(db)?.check(db, &body)?,
+        ("GET", ["backups", "running"]) => backup(db)?.activity(),
         ("POST", ["backups", "restore"]) => backup(db)?.restore(db, &body)?,
+        ("POST", ["backups", "restore", "preview"]) => backup(db)?.preview(&body)?,
         ("GET", ["snapshots"]) => snapshot::list(db, None)?,
         ("POST", ["snapshots"]) => snapshot::create(db, None)?,
         ("DELETE", ["snapshots", file]) => snapshot::delete(db, None, file)?,
