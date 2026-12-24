@@ -6,6 +6,9 @@ about 300 requests that read. Then come larger collections: requests at the same
 and the search index. LARGE is the number of points there, 0 leaves them out. PORT is the first
 of four ports."""
 import atexit, copy, http.client, json, os, random, subprocess, sys, tempfile, threading, time, uuid, warnings
+
+# Both servers are here, but the client for gRPC would ask a proxy.
+os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
@@ -136,7 +139,8 @@ def by_grpc(kind, ask):
             x = ask(QdrantClient(url=f"http://127.0.0.1:{PORT + 2 * i}", grpc_port=PORT + 2 * i + 1, prefer_grpc=True, api_key=KEY, timeout=60, check_compatibility=False))
             answers.append((200, json.loads(json.dumps(x, default=lambda o: o.model_dump() if hasattr(o, "model_dump") else str(o)))))
         except Exception as e:
-            if not hasattr(e, "code"):
+            # A server that cannot be reached is no answer that could be compared.
+            if not hasattr(e, "code") or e.code().name not in ("INVALID_ARGUMENT", "NOT_FOUND"):
                 raise
             answers.append((e.code().name, e.details()))
     compare(kind, *answers, "over gRPC")
