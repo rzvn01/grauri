@@ -184,6 +184,14 @@ def scratch(data):
     return [d for d in os.listdir(dir) if d.startswith(("check", "restore"))] if os.path.isdir(dir) else []
 
 
+def settled(data):
+    """Waits until no files are merged in the background, which takes and gives room."""
+    look = lambda: {f: os.path.getsize(f"{data}/{f}") for f in os.listdir(data) if f.startswith("seg-")}
+    was = None
+    while was != (was := look()):
+        time.sleep(1.5)
+
+
 def proof():
     data = server(0, "proof", between=True)
     create(0, "docs", 256)
@@ -550,7 +558,10 @@ def disk():
     create(0, "docs")
     for i in range(120):
         put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"big": os.urandom(1 << 19).hex()}}])
+    backup(0)
+    settled(small + "/data")
     b = backup(0)
+    settled(small + "/data")
     free = lambda: metric(0, "disk_free_bytes") - metric(0, "disk_reserve_bytes")
 
     def ballast(mb):
