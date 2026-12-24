@@ -920,7 +920,10 @@ impl Db {
 
     /// Frees the old contents first, so that memory is not needed twice.
     fn clear(&self) {
-        for c in std::mem::take(&mut *self.collections.write()).into_values() {
+        // Not in the head of the loop: the list would stay locked while waiting for a change,
+        // and that change may need the list.
+        let all = std::mem::take(&mut *self.collections.write());
+        for c in all.into_values() {
             *c.dropped.lock() = true;
         }
         self.aliases.write().clear();
@@ -1888,6 +1891,24 @@ fn index_loop(db: Weak<Db>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of settings holds its collection and asks for the name while the lead is lost.
+    #[test]
+    fn losing_the_lead_waits_for_changes_without_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.create("c", json!({"vectors": {"size": 2, "distance": "Dot"}})).unwrap();
+        let c = db.get("c").unwrap();
+        std::thread::scope(|s| {
+            let change = c.dropped.lock();
+            s.spawn(|| db.clear());
+            std::thread::sleep(Duration::from_millis(200));
+            let free = db.collections.try_read_for(Duration::from_secs(2)).is_some();
+            drop(change);
+            assert!(free, "the list of collections is locked");
+        });
+        assert!(*c.dropped.lock());
+    }
 
     /// Searches that begin while the indexer waits behind a long one.
     #[test]
