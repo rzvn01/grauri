@@ -5,6 +5,7 @@ use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{payloads_on_disk, Collection, Db, Mode, Selector, Update};
 use crate::explain;
 use crate::filter::Filter;
+use crate::parts::Key;
 use crate::query::{self, Shape};
 use crate::rights;
 use crate::snapshot;
@@ -103,14 +104,15 @@ fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
 }
 
 fn info(c: &Collection) -> Value {
-    let inner = c.inner.read();
+    let parts = c.read();
+    let (inner, total) = (parts.settings(), parts.count(None));
     let g = &*c.config.read();
     let or = |v: &Value, d: Value| if v.is_null() { d } else { v.clone() };
     let schema: Map<String, Value> = inner
         .schema()
         .iter()
         .map(|(k, f)| {
-            let mut v = json!({"data_type": f.kind, "points": inner.len()});
+            let mut v = json!({"data_type": f.kind, "points": total});
             if f.spec.is_object() {
                 v["params"] = f.spec.clone();
             }
@@ -118,7 +120,7 @@ fn info(c: &Collection) -> Value {
         })
         .collect();
     let mut params = json!({
-        "vectors": or(&g["vectors"], json!({})), "shard_number": 1, "replication_factor": 1,
+        "vectors": or(&g["vectors"], json!({})), "shard_number": c.parts.len(), "replication_factor": 1,
         "write_consistency_factor": 1, "on_disk_payload": payloads_on_disk(g)});
     if g["payload"].is_object() {
         params["payload"] = g["payload"].clone();
@@ -126,7 +128,7 @@ fn info(c: &Collection) -> Value {
     if !g["sparse_vectors"].is_null() {
         params["sparse_vectors"] = g["sparse_vectors"].clone();
     }
-    let failed = inner.payloads_failed().then(|| {
+    let failed = parts.payloads_failed().then(|| {
         "on_disk_payload: the cache directory cannot be written, so payloads are in memory".to_string()
     });
     let warnings: Vec<_> = ignored_settings(g, c.small.load(std::sync::atomic::Ordering::Relaxed))
@@ -136,7 +138,7 @@ fn info(c: &Collection) -> Value {
         .collect();
     json!({
         "status": "green", "optimizer_status": "ok", "warnings": warnings,
-        "points_count": inner.len(), "indexed_vectors_count": inner.indexed(), "segments_count": 1,
+        "points_count": total, "indexed_vectors_count": parts.indexed(), "segments_count": 1,
         "config": {
             "params": params,
             "hnsw_config": {"m": or(&g["hnsw_config"]["m"], json!(16)),
@@ -308,16 +310,15 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         }
         ("POST", ["collections", c, "points"]) => {
             let ids = body["ids"].as_array().ok_or_else(|| bad("`ids` is required"))?;
-            let ids: Vec<PointId> = ids.iter().map(PointId::parse).collect::<ApiResult<_>>()?;
+            let ids: Vec<Key> =
+                ids.iter().map(|v| Ok(PointId::parse(v)?.into())).collect::<ApiResult<_>>()?;
             let (c, shape) = (db.get(c)?, Shape::new(&body, true));
-            let inner = c.inner.read();
-            let found = || ids.iter().filter_map(|i| inner.slot(*i));
-            shape.expect(&inner, found());
-            Value::Array(found().map(|s| Value::Object(shape.point(&inner, s))).collect())
+            let found = c.read().points(&ids, &shape);
+            Value::Array(found.into_iter().flatten().map(Value::Object).collect())
         }
-        ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&db.get(c)?.inner, &body)?,
-        ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner, &body)?,
-        ("POST", ["collections", c, "facet"]) => query::facet(&db.get(c)?.inner, &body)?,
+        ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&*db.get(c)?, &body)?,
+        ("POST", ["collections", c, "points", "count"]) => query::count(&*db.get(c)?, &body)?,
+        ("POST", ["collections", c, "facet"]) => query::facet(&*db.get(c)?, &body)?,
         ("POST", ["collections", c, "points", "query"]) => {
             json!({"points": query::query(db, c, &body)?})
         }
@@ -364,12 +365,11 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("GET", ["collections", c, "points", id]) => {
             let v = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
             let (c, id) = (db.get(c)?, PointId::parse(&v)?);
-            let inner = c.inner.read();
-            let slot = inner.slot(id);
-            let slot = slot.ok_or_else(|| {
+            let shape = Shape::new(&json!({"with_vector": true}), true);
+            let found = c.read().points(&[id.into()], &shape).pop().flatten();
+            Value::Object(found.ok_or_else(|| {
                 ApiError::NotFound(format!("Not found: Point with id {v} does not exists!"))
-            })?;
-            Value::Object(Shape::new(&json!({"with_vector": true}), true).point(&inner, slot))
+            })?)
         }
         _ => return Err(ApiError::NotFound(format!("{method} /{} is not supported", path.join("/")))),
     })

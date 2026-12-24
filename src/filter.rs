@@ -19,8 +19,8 @@ pub struct Filter {
     should: Vec<Cond>,
     must_not: Vec<Cond>,
     min_should: Option<(Vec<Cond>, usize)>,
-    /// Slots that were looked at before.
-    pub known: Option<Arc<Known>>,
+    /// Slots that were looked at before, for the parts where that was done.
+    pub known: Vec<Arc<Known>>,
 }
 
 /// The slots that passed a filter at some moment.
@@ -33,14 +33,14 @@ pub struct Known {
 
 thread_local! {
     /// Results for filters that the current request is going to parse.
-    static PREPARED: RefCell<Vec<(Value, Arc<Known>)>> = const { RefCell::new(Vec::new()) };
+    static PREPARED: RefCell<Vec<(Value, Vec<Arc<Known>>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Keeps results for a request that runs in this thread.
 pub struct Prepared(());
 
 impl Prepared {
-    pub fn new(all: Vec<(Value, Arc<Known>)>) -> Prepared {
+    pub fn new(all: Vec<(Value, Vec<Arc<Known>>)>) -> Prepared {
         PREPARED.set(all);
         Prepared(())
     }
@@ -136,7 +136,7 @@ pub fn parse_date(s: &str) -> Option<f64> {
 
 /// SipHash-2-4 with a key of zeros, the same on every machine and version.
 #[allow(deprecated)] // The successor promises no fixed algorithm.
-fn hash(id: PointId) -> u64 {
+pub fn hash(id: PointId) -> u64 {
     use std::hash::Hasher;
     let mut h = std::hash::SipHasher::new();
     match id {
@@ -156,7 +156,8 @@ impl Filter {
             None | Some(Value::Null) => Ok(None),
             Some(v) => {
                 let mut f = Self::parse_one(v)?;
-                f.known = PREPARED.with_borrow(|all| all.iter().find(|p| p.0 == *v).map(|p| p.1.clone()));
+                let known = PREPARED.with_borrow(|all| Some(all.iter().find(|p| p.0 == *v)?.1.clone()));
+                f.known = known.unwrap_or_default();
                 Ok(Some(f))
             }
         }
@@ -184,7 +185,7 @@ impl Filter {
             should: list(obj.get("should"))?,
             must_not: list(obj.get("must_not"))?,
             min_should,
-            known: None,
+            known: Vec::new(),
         })
     }
 

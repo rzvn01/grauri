@@ -31,7 +31,7 @@ fn wait(what: &str, done: impl Fn() -> bool) {
 
 fn finds_itself(db: &Db, i: u64) -> bool {
     let c = db.get("c").unwrap();
-    let inner = c.inner.read();
+    let inner = c.parts[0].read();
     let none = Default::default();
     let q = Vector::Dense(vector(i));
     let hits = inner.search("", &q, 1, &inner.allowed(None, &none, None), SearchParams::default());
@@ -61,6 +61,6 @@ fn a_stored_index_goes_when_it_lost_too_much() {
     assert!((0..12_000).filter(|i| i % 10 < 3).step_by(37).all(|i| finds_itself(&db, i)));
     drop(db);
     let db = Db::open(dir.path()).unwrap();
-    wait("there is a new index", || db.get("c").unwrap().inner.read().indexed() == 3600);
+    wait("there is a new index", || db.get("c").unwrap().parts[0].read().indexed() == 3600);
     assert!((0..12_000).filter(|i| i % 10 < 3).step_by(37).all(|i| finds_itself(&db, i)));
 }

@@ -1,15 +1,15 @@
 //! Why a point is missing from the result of a query. The query runs as usual, then the
 //! point is compared with every other one.
-use crate::collection::{prepare, Allowed, Inner, SearchParams};
+use crate::collection::{prepare, Inner};
 use crate::db::Db;
 use crate::filter::Filter;
 use crate::limits::{spend, tick, weight};
 use crate::packed::View;
-use crate::query::{count_of, look_up, named, parts_of, pool_of, Request, Scored};
+use crate::parts::{Blend, Key, Parts, Scope, Scored, Search, Stored, Tally, What};
+use crate::query::{count_of, look_up, parts_of, pool_of, Named, Request};
 use crate::types::{ApiError, ApiResult, PointId, Vector};
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::collections::HashSet;
 
 /// How a request is run.
 #[derive(Clone, Copy)]
@@ -22,9 +22,8 @@ pub enum Mode<'a> {
 }
 
 /// The exact place of one point.
-#[derive(Default)]
 pub struct Watch {
-    slot: u32,
+    key: Key,
     seen: Cell<Option<Seen>>,
 }
 
@@ -32,87 +31,33 @@ pub struct Watch {
 struct Seen {
     /// None if the point has nothing to compare.
     score: Option<f32>,
-    better: usize,
-    /// Points with the same score, this one included if it passes the filter.
-    equal: usize,
-    compared: usize,
+    /// Points with the same score, this one included if it passes the filter, are `equal`.
+    others: Tally,
     smaller_is_better: bool,
 }
 
 impl Watch {
-    /// The others are only counted, so this needs no memory for them.
-    pub fn rank(
-        &self,
-        inner: &Inner,
-        using: &str,
-        examples: &[Vector],
-        allowed: &Allowed,
-        score: impl Fn(&[f32]) -> f32,
-    ) -> ApiResult<Scored> {
-        let own = inner.rank(using, examples, 1, &Allowed::Few(vec![self.slot]), &score)?;
-        let own = own.first().map(|h| h.1);
-        let [better, equal, compared] = [const { Cell::new(0usize) }; 3];
-        if let Some(own) = own {
-            let add = |c: &Cell<usize>, yes: bool| c.set(c.get() + yes as usize);
-            let count = |s: &[f32]| {
-                let x = score(s);
-                add(&compared, true);
-                add(&better, x > own);
-                add(&equal, x == own);
-                x
-            };
-            inner.rank(using, examples, 0, allowed, count)?;
-        }
-        self.seen.set(Some(Seen {
-            score: own,
-            better: better.get(),
-            equal: equal.get(),
-            compared: compared.get(),
-            smaller_is_better: false,
+    /// Finds the exact place of the point in a search.
+    pub fn look(&self, parts: &Parts, s: &Search, corpus: Option<&Filter>, scope: &Scope) -> ApiResult<()> {
+        let seen = |s: &Search| -> ApiResult<Seen> {
+            let (score, others) = parts.place(s, corpus, scope, self.key)?;
+            Ok(Seen { score, others, smaller_is_better: false })
+        };
+        self.seen.set(Some(match s.what {
+            What::Nearest(q, _) if !matches!(q, Vector::Sparse(..)) => {
+                let mut q = [(s.using.to_string(), q.clone())];
+                parts.settings().prepare(&mut q)?;
+                let what = What::Examples(std::slice::from_ref(&q[0].1), &Blend::First);
+                let mut found = seen(&Search { what, ..*s })?;
+                if let Some(metric) = parts.settings().distance(s.using) {
+                    found.score = found.score.map(|x| metric.score(x));
+                    found.smaller_is_better = metric.smaller_is_better();
+                }
+                found
+            }
+            _ => seen(s)?,
         }));
-        Ok(Vec::new())
-    }
-
-    pub fn nearest(
-        &self,
-        inner: &Inner,
-        using: &str,
-        q: &Vector,
-        allowed: &Allowed,
-        p: SearchParams,
-    ) -> ApiResult<Scored> {
-        if matches!(q, Vector::Sparse(..)) {
-            return self.list(inner, allowed, |a, n| inner.search(using, q, n, a, p));
-        }
-        let mut q = [(using.to_string(), q.clone())];
-        inner.prepare(&mut q)?;
-        self.rank(inner, using, std::slice::from_ref(&q[0].1), allowed, |s| s[0])?;
-        if let (Some(mut seen), Some(metric)) = (self.seen.get(), inner.distance(using)) {
-            seen.score = seen.score.map(|x| metric.score(x));
-            seen.smaller_is_better = metric.smaller_is_better();
-            self.seen.set(Some(seen));
-        }
-        Ok(Vec::new())
-    }
-
-    /// For searches in lists of terms, which only reach points that have one of them.
-    pub fn list(
-        &self,
-        inner: &Inner,
-        allowed: &Allowed,
-        find: impl Fn(&Allowed, usize) -> ApiResult<Scored>,
-    ) -> ApiResult<Scored> {
-        let own = find(&Allowed::Few(vec![self.slot]), 1)?.first().map(|h| h.1);
-        let all = if own.is_some() { find(allowed, inner.len())? } else { Vec::new() };
-        spend(16 * all.len());
-        self.seen.set(Some(Seen {
-            score: own,
-            better: all.iter().filter(|h| own.is_some_and(|x| h.1 > x)).count(),
-            equal: all.iter().filter(|h| own == Some(h.1)).count(),
-            compared: all.len(),
-            smaller_is_better: false,
-        }));
-        Ok(Vec::new())
+        Ok(())
     }
 }
 
@@ -122,7 +67,17 @@ const LONG: usize = 4096;
 const MOST: usize = 100;
 
 /// A filter as the client sent it, and where in the request it is.
-type Sent<'a> = (&'a Value, String);
+pub type Sent<'a> = (&'a Value, String);
+
+/// The conditions that a point fails.
+pub fn conditions(inner: &Inner, slot: u32, sent: &[Sent]) -> ApiResult<Vec<Value>> {
+    let mut failed = Vec::new();
+    let mut c = Conditions { inner, slot, left: MOST };
+    for (f, at) in sent {
+        c.filter(f, at, &mut failed)?;
+    }
+    Ok(failed)
+}
 
 /// Finds the conditions that a point fails.
 struct Conditions<'a> {
@@ -252,9 +207,9 @@ fn is_random(body: &Value) -> bool {
 
 /// One level of a query.
 struct Level<'a> {
-    inner: &'a Inner,
-    slot: u32,
-    without: &'a HashSet<u32>,
+    parts: &'a Parts<'a>,
+    key: Key,
+    named: &'a Named,
     body: &'a Value,
     /// Where it is in the request.
     at: String,
@@ -269,18 +224,18 @@ struct Level<'a> {
 impl Level<'_> {
     fn run(&self, body: &Value, take: usize, mode: Mode) -> ApiResult<Scored> {
         let using = body["using"].as_str().unwrap_or("").to_string();
-        let (inner, without, filters) = (self.inner, self.without, self.filters.clone());
-        Request { inner, body, using, filters, without, mode }.run(take)
+        let (parts, named, filters) = (self.parts, self.named, self.filters.clone());
+        Request { parts, body, using, filters, named, mode }.run(take)
     }
 
-    fn place(&self, found: &[(u32, f32)]) -> Option<usize> {
-        found.iter().position(|h| h.0 == self.slot).map(|i| i + 1)
+    fn place(&self, found: &[(Key, f32)]) -> Option<usize> {
+        found.iter().position(|h| h.0 == self.key).map(|i| i + 1)
     }
 
     /// The explanation, and whether this level returns the point.
     fn explain(&self) -> ApiResult<(Value, bool)> {
         spend(1000);
-        let (inner, body, slot) = (self.inner, self.body, self.slot);
+        let (parts, body, key) = (self.parts, self.body, self.key);
         // This also finds mistakes in the request.
         let normal = self.run(body, self.take, Mode::Normal)?;
         if is_random(body) {
@@ -297,15 +252,10 @@ impl Level<'_> {
         if own.is_some() {
             sent.push((&body["filter"], format!("{}filter", self.at)));
         }
-        let mut failed = Vec::new();
-        let mut c = Conditions { inner, slot, left: MOST };
-        for (f, at) in &sent {
-            c.filter(f, at, &mut failed)?;
-        }
-        let passes = inner.matches(slot, Some(&filters));
+        let (passes, failed) = parts.failed(key, &filters, &sent)?;
 
-        let (parts, mut branches, mut inside) = (parts_of(body), Vec::new(), false);
-        for (i, part) in parts.iter().enumerate() {
+        let (below, mut branches, mut inside) = (parts_of(body), Vec::new(), false);
+        for (i, part) in below.iter().enumerate() {
             let name = if body["prefetch"].is_array() { format!("prefetch[{i}]") } else { "prefetch".into() };
             let (why, found) = Level {
                 body: part,
@@ -336,9 +286,9 @@ impl Level<'_> {
             }
         };
 
-        let watch = Watch { slot, seen: Cell::new(None) };
-        let all = self.run(search, inner.len(), Mode::Watch(&watch))?;
-        let excluded = self.without.contains(&slot);
+        let watch = Watch { key, seen: Cell::new(None) };
+        let all = self.run(search, parts.count(None), Mode::Watch(&watch))?;
+        let excluded = self.named.ids.contains(&key.id);
         let scored = !query.is_null() && query["order_by"].is_null();
         let seen = watch.seen.get().unwrap_or_else(|| {
             // Everything that this level could return, in its order.
@@ -346,27 +296,29 @@ impl Level<'_> {
             let same = |x: f32| all.iter().filter(|h| scored && h.1 == x).count().max(1);
             Seen {
                 score: own.map(|o| o.1),
-                better: own.map_or(0, |(p, x)| {
-                    if scored {
-                        all.iter().position(|h| h.1 == x).unwrap_or(0)
-                    } else {
-                        p - 1
-                    }
-                }),
-                equal: own.map_or(0, |o| same(o.1)),
-                compared: all.len(),
+                others: Tally {
+                    better: own.map_or(0, |(p, x)| {
+                        if scored {
+                            all.iter().position(|h| h.1 == x).unwrap_or(0)
+                        } else {
+                            p - 1
+                        }
+                    }),
+                    equal: own.map_or(0, |o| same(o.1)),
+                    compared: all.len(),
+                },
                 smaller_is_better: false,
             }
         });
-        let candidate = passes && !excluded && (parts.is_empty() || inside);
-        let rank = seen.score.map(|_| seen.better + 1);
-        let ties = seen.equal.saturating_sub(candidate as usize);
+        let candidate = passes && !excluded && (below.is_empty() || inside);
+        let rank = seen.score.map(|_| seen.others.better + 1);
+        let ties = seen.others.equal.saturating_sub(candidate as usize);
         out["score"] = json!(seen.score.filter(|_| scored));
         out["rank"] = json!(rank);
         out["ties"] = json!(ties);
-        out["compared"] = json!(seen.compared);
+        out["compared"] = json!(seen.others.compared);
         out["failed"] = json!(failed);
-        if !parts.is_empty() {
+        if !below.is_empty() {
             out["prefetch"] = Value::Array(branches);
         }
 
@@ -380,7 +332,7 @@ impl Level<'_> {
             _ if excluded => {
                 Some(("example", "the query names it as an example, and those are left out".into()))
             }
-            _ if !parts.is_empty() && !inside => {
+            _ if !below.is_empty() && !inside => {
                 Some(("prefetch", "no branch of `prefetch` returned it, so it was no candidate".into()))
             }
             (_, Some(x), _) if too_far(x) => {
@@ -392,8 +344,8 @@ impl Level<'_> {
             }
             (_, Some(_), Some(r)) => Some(self.missed(search, want, mmr.is_some(), r + ties)?),
             _ if watch.seen.get().is_some()
-                && inner.has_vector_name(using)
-                && inner.vector(slot, using).is_none() =>
+                && parts.settings().has_vector_name(using)
+                && matches!(parts.vector(key, using), Stored::NoVector) =>
             {
                 Some(("no_vector", format!("it has no vector `{using}`")))
             }
@@ -420,7 +372,7 @@ impl Level<'_> {
         if last > want {
             return Ok(("ties", "other points with the same score took the last places".into()));
         }
-        if self.inner.compressed(body["using"].as_str().unwrap_or("")) {
+        if self.parts.settings().compressed(body["using"].as_str().unwrap_or("")) {
             let m = "it is close enough, but its compressed vector looked too far away; more `oversampling`, `rescore` or `exact` finds it";
             return Ok(("compression", m.into()));
         }
@@ -438,21 +390,20 @@ pub fn explain(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     let id = PointId::parse(&body["id"])?;
     let c = db.get(name)?;
     let body = &*look_up(db, name, body)?;
-    let _prepared = prepare(&c.inner, body, true)?;
-    let inner = &*c.inner.read();
-    let Some(slot) = inner.slot(id) else {
+    let _prepared = prepare(&c.parts, body, true)?;
+    let parts = &c.read();
+    if matches!(parts.vector(id.into(), ""), Stored::NoPoint) {
         let message = "there is no point with this id";
         return Ok(
             json!({"id": id.json(), "exists": false, "returned": false, "reason": "missing", "message": message}),
         );
-    };
-    let mut without = HashSet::new();
-    named(inner, body, &mut without)?;
+    }
+    let named = Named::new(parts, body)?;
     let offset = count_of(body, "offset", 0)?;
     let level = Level {
-        inner,
-        slot,
-        without: &without,
+        parts,
+        key: id.into(),
+        named: &named,
         body,
         at: String::new(),
         filters: Vec::new(),

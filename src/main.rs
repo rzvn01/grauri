@@ -640,9 +640,9 @@ fn metrics(app: &App) -> String {
     }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
-            let inner = c.inner.read();
+            let parts = c.read();
             let label = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", inner.len(), inner.indexed());
+            out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", parts.count(None), parts.indexed());
             for (name, count) in recall::NAMES {
                 out += &format!(
                     "grauri_{name}{{collection=\"{label}\"}} {}\n",

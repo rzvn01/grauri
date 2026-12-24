@@ -1,17 +1,19 @@
 //! Collections on top of the storage engine.
 use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
-use crate::collection::{self, Change, Inner, Params};
+pub use crate::collection::Change;
+use crate::collection::{self, Inner, Params};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
 use crate::ha::Ha;
-use crate::index::Field;
+use crate::index::{Field, FieldIndex};
 use crate::memory;
+use crate::parts::{self, part_of, Parts};
 use crate::stored;
 use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,9 @@ pub struct Collection {
     number: u64,
     /// The settings as the client sent them.
     pub config: RwLock<Value>,
-    pub inner: RwLock<Inner>,
+    /// The points, see `parts`. Whoever takes several of these locks takes them at once and in
+    /// this order. The locks of the collection come before them.
+    pub parts: Box<[RwLock<Inner>]>,
     /// How often a vector name was added later. Points keep the vectors of names
     /// that were removed, so a name that returns is stored under a new version.
     versions: RwLock<BTreeMap<String, u64>>,
@@ -84,15 +88,15 @@ struct Restore {
 impl Restore {
     /// `raw` is the point in encoded form.
     fn add(&mut self, db: &Db, p: Point, raw: Vec<u8>) -> ApiResult<()> {
-        self.collection.inner.read().check_point(&p)?;
+        self.collection.part(p.id).read().check_point(&p)?;
         check_depth(&p.payload.values().collect::<Vec<_>>())?;
         self.size += raw.len();
         self.ops.push(Op::Put(point_key(self.collection.number, p.id), raw));
-        self.collection.inner.write().apply(Change::Put(p));
+        self.collection.part(p.id).write().apply(Change::Put(p));
         if self.ops.len() >= 1000 || self.size > 4 << 20 {
             self.size = 0;
             // Nobody else knows about the index that this collection will need.
-            let more = self.collection.inner.read().expected();
+            let more = self.collection.expected();
             db.write_with(std::mem::take(&mut self.ops), Some(more))?;
         }
         Ok(())
@@ -100,11 +104,7 @@ impl Restore {
 
     /// Removes what was already written.
     fn abort(self, db: &Db) {
-        let inner = self.collection.inner.read();
-        let gone: Vec<Op> = inner
-            .scan(None, None)
-            .map(|s| Op::Delete(point_key(self.collection.number, inner.id(s))))
-            .collect();
+        let gone = self.collection.deletions();
         for part in gone.chunks(10_000) {
             if db.write(part.to_vec()).is_err() {
                 return;
@@ -124,9 +124,7 @@ impl Restore {
         db.collections.write().insert(name, Arc::new(c));
         if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
             **dropped = true;
-            let inner = old.inner.read();
-            let gone = inner.scan(None, None).map(|s| Op::Delete(point_key(old.number, inner.id(s))));
-            db.write(gone.collect())?;
+            db.write(old.deletions())?;
         }
         Ok(())
     }
@@ -231,7 +229,7 @@ impl Contents {
         } else {
             let number = number_of(&k)?;
             match self.by_number.get(&number) {
-                Some(c) => c.inner.write().apply(Change::Put(c.point_of(&k, &v)?)),
+                Some(c) => c.load(&k, &v)?,
                 None => drop(self.early.entry(number).or_default().insert(k, v)),
             }
         }
@@ -240,6 +238,8 @@ impl Contents {
 }
 
 type Names = (BTreeMap<String, Params>, BTreeMap<String, bool>);
+/// The index of one payload field in every part, None where there is none.
+type Indexes = Vec<Option<(Arc<Field>, FieldIndex)>>;
 
 fn parse_config(c: &Value, small: bool) -> ApiResult<Names> {
     let mut dense = BTreeMap::new();
@@ -291,17 +291,22 @@ impl Collection {
     fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
         let (mut dense, sparse) = parse_config(&meta["config"], is_small(meta))?;
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
-        let mut inner = Inner::new(&dense, &sparse);
-        inner.keep_payloads(payload_cache(&meta["config"], cache));
-        for (k, v) in meta["schema"].as_object().into_iter().flatten() {
-            inner.set_schema(k, Some(Field::new(v)?));
-        }
+        let number = parts::number(&meta["config"]);
+        let part = |_| {
+            let mut inner = Inner::new(&dense, &sparse).part(number);
+            inner.keep_payloads(payload_cache(&meta["config"], cache));
+            for (k, v) in meta["schema"].as_object().into_iter().flatten() {
+                inner.set_schema(k, Some(Field::new(v)?));
+            }
+            Ok(RwLock::new(inner))
+        };
+        let parts: ApiResult<Box<[_]>> = (0..number).map(part).collect();
         Ok(Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
             config: RwLock::new(meta["config"].clone()),
             versions: RwLock::new(versions_of(meta)),
             small: AtomicBool::new(is_small(meta)),
-            inner: RwLock::new(inner),
+            parts: parts?,
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
             expected: AtomicUsize::new(0),
@@ -309,11 +314,62 @@ impl Collection {
         })
     }
 
-    fn meta(&self) -> Vec<u8> {
-        self.meta_of(&self.inner.read())
+    /// All parts for one request that reads.
+    pub fn read(&self) -> Parts<'_> {
+        Parts::new(&self.parts)
     }
 
-    fn meta_of(&self, inner: &Inner) -> Vec<u8> {
+    /// All parts for a change that has to become visible at once.
+    fn write(&self) -> Vec<RwLockWriteGuard<'_, Inner>> {
+        self.parts.iter().map(|p| p.write()).collect()
+    }
+
+    fn part(&self, id: PointId) -> &RwLock<Inner> {
+        &self.parts[part_of(id, self.parts.len())]
+    }
+
+    /// Names a part in files. Undivided collections have only their number, as always.
+    fn owner(&self, part: usize) -> String {
+        match self.parts.len() {
+            1 => self.number.to_string(),
+            all => format!("{}-{part}of{all}", self.number),
+        }
+    }
+
+    /// Takes over a point from the files.
+    fn load(&self, k: &[u8], v: &[u8]) -> Result<(), Error> {
+        let p = self.point_of(k, v)?;
+        self.part(p.id).write().apply(Change::Put(p));
+        Ok(())
+    }
+
+    /// Makes the changes of one batch visible, for each part its own. Everybody who reads sees
+    /// all of them or none: no lock is released before the last one is taken.
+    fn apply(&self, changes: Vec<Vec<Change>>) {
+        let own = self.parts.iter().zip(changes).filter(|(_, c)| !c.is_empty());
+        let mut held: Vec<_> = own.map(|(p, c)| (p.write(), c)).collect();
+        for (inner, changes) in &mut held {
+            std::mem::take(changes).into_iter().for_each(|x| inner.apply(x));
+        }
+    }
+
+    /// What removes all points from the files.
+    fn deletions(&self) -> Vec<Op> {
+        let mut out = Vec::new();
+        for part in &self.parts {
+            let inner = part.read();
+            out.extend(inner.scan(None, None).map(|s| Op::Delete(point_key(self.number, inner.id(s)))));
+        }
+        out
+    }
+
+    /// Puts an index in the place of another one, for each part its own.
+    fn put_schema(&self, field: &str, new: Indexes) -> Indexes {
+        self.write().iter_mut().zip(new).map(|(inner, new)| inner.put_schema(field, new)).collect()
+    }
+
+    fn meta(&self) -> Vec<u8> {
+        let inner = self.parts[0].read();
         let schema: Map<String, Value> =
             inner.schema().iter().map(|(k, f)| (k.clone(), f.spec.clone())).collect();
         let mut out = json!({"number": self.number, "config": *self.config.read(), "schema": schema});
@@ -330,33 +386,21 @@ impl Collection {
     /// Drops the room of deleted points if that is worth it. Changes have to wait. In the
     /// `background`, searches come first.
     fn compact(&self, short: bool, background: bool) {
-        // Two statements: the first one ends the time with the lock for readers.
-        let plan = self.inner.read().plan(short);
-        if let Some(plan) = plan {
-            let mut inner = if background { self.write_soon() } else { self.inner.write() };
-            inner.leave_out(plan);
-        }
-    }
-
-    /// For work in the background. While somebody waits for this lock behind a long search,
-    /// all new searches wait too, so this only waits for moments.
-    fn write_soon(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
-        // New searches wait behind each try, and go on for as long after it. The tries get longer,
-        // as some short searches may always run, and changes wait for this work.
-        let mut patience = Duration::from_millis(5);
-        loop {
-            if let Some(inner) = self.inner.try_write_for(patience) {
-                return inner;
+        for part in &self.parts {
+            // Two statements: the first one ends the time with the lock for readers.
+            let plan = part.read().plan(short);
+            if let Some(plan) = plan {
+                let mut inner = if background { write_soon(part) } else { part.write() };
+                inner.leave_out(plan);
             }
-            std::thread::sleep(patience);
-            patience = (patience * 2).min(Duration::from_millis(100));
         }
     }
 
     /// Memory that will be needed for what is not done yet. Never waits for a change.
     fn expected(&self) -> usize {
-        if let Some(inner) = self.inner.try_read() {
-            self.expected.store(inner.expected(), Ordering::SeqCst);
+        let all: Option<Vec<_>> = self.parts.iter().map(|p| p.try_read()).collect();
+        if let Some(all) = all {
+            self.expected.store(all.iter().map(|p| p.expected()).sum(), Ordering::SeqCst);
         }
         self.expected.load(Ordering::SeqCst)
     }
@@ -386,6 +430,21 @@ impl Collection {
             Some(v) => format!("{name}\0{v}").into(),
             None => name.into(),
         })
+    }
+}
+
+/// For work in the background. While somebody waits for this lock behind a long search,
+/// all new searches wait too, so this only waits for moments.
+fn write_soon(part: &RwLock<Inner>) -> RwLockWriteGuard<'_, Inner> {
+    // New searches wait behind each try, and go on for as long after it. The tries get longer,
+    // as some short searches may always run, and changes wait for this work.
+    let mut patience = Duration::from_millis(5);
+    loop {
+        if let Some(inner) = part.try_write_for(patience) {
+            return inner;
+        }
+        std::thread::sleep(patience);
+        patience = (patience * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -443,9 +502,10 @@ impl Selector {
         Ok(Selector::Ids(ids.iter().map(PointId::parse).collect::<ApiResult<_>>()?))
     }
 
-    fn slots(&self, inner: &Inner) -> Vec<u32> {
+    /// `ids` are those of the list that belong to this part.
+    fn slots(&self, ids: &[PointId], inner: &Inner) -> Vec<u32> {
         match self {
-            Selector::Ids(ids) => {
+            Selector::Ids(_) => {
                 let mut seen = HashSet::new();
                 ids.iter().filter_map(|i| inner.slot(*i)).filter(|s| seen.insert(*s)).collect()
             }
@@ -523,63 +583,81 @@ pub fn remove_at(root: &mut Map<String, Value>, path: &str) {
     }
 }
 
+/// The points of an update that belong to one part.
+#[derive(Default)]
+pub struct Own {
+    points: Vec<Point>,
+    ids: Vec<PointId>,
+    vectors: Vec<(PointId, Vec<(String, Vector)>)>,
+    /// Where the points were in the request, if there are several parts.
+    at: Vec<usize>,
+}
+
 impl Update {
-    fn changes(self, inner: &Inner) -> ApiResult<Vec<Change>> {
-        let edit = |to: &Selector, f: &dyn Fn(&mut Point)| {
-            let edited = to.slots(inner).into_iter().map(|s| {
-                let mut p = inner.point(s);
-                f(&mut p);
-                Change::Payload(p)
-            });
-            Ok(edited.collect())
-        };
+    /// Takes the points out of the update and gives them to their parts. What is left says what
+    /// to do with them.
+    pub fn split(&mut self, parts: usize) -> Vec<Own> {
+        fn share<T>(
+            list: &mut Vec<T>,
+            id: impl Fn(&T) -> PointId,
+            put: impl Fn(&mut Own, Vec<T>),
+            out: &mut [Own],
+        ) {
+            let list = std::mem::take(list);
+            if let [one] = out {
+                return put(one, list);
+            }
+            let mut lists: Vec<Vec<T>> = out.iter().map(|_| Vec::new()).collect();
+            for (i, x) in list.into_iter().enumerate() {
+                let part = part_of(id(&x), out.len());
+                out[part].at.push(i);
+                lists[part].push(x);
+            }
+            out.iter_mut().zip(lists).for_each(|(own, list)| put(own, list));
+        }
+        let mut out: Vec<Own> = (0..parts).map(|_| Own::default()).collect();
         match self {
-            Update::Upsert { mut points, mode, only } => {
-                for p in &mut points {
-                    inner.prepare(&mut p.vectors)?;
+            Update::Upsert { points, .. } => share(points, |p| p.id, |own, l| own.points = l, &mut out),
+            Update::SetVectors(list, _) => share(list, |p| p.0, |own, l| own.vectors = l, &mut out),
+            Update::Delete(to)
+            | Update::SetPayload { to, .. }
+            | Update::DeletePayload(_, to)
+            | Update::ClearPayload(to)
+            | Update::DeleteVectors(_, to) => {
+                if let Selector::Ids(ids) = to {
+                    share(ids, |id| *id, |own, l| own.ids = l, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// What this means for the points of one part. An error comes with the place of its point in
+    /// the request.
+    pub fn changes(&self, own: Own, inner: &Inner) -> Result<Vec<Change>, (usize, ApiError)> {
+        let Own { points, ids, vectors, at } = own;
+        let place = |i: usize| at.get(i).copied().unwrap_or(i);
+        match self {
+            Update::Upsert { mode, only, .. } => {
+                let mut points = points;
+                for (i, p) in points.iter_mut().enumerate() {
+                    inner.prepare(&mut p.vectors).map_err(|e| (place(i), e))?;
                 }
                 let only = only.as_ref().map(|f| vec![f]);
                 points.retain(|p| match inner.slot(p.id) {
-                    Some(s) => mode != Mode::InsertOnly && inner.matches(s, only.as_deref()),
-                    None => mode != Mode::UpdateOnly,
+                    Some(s) => *mode != Mode::InsertOnly && inner.matches(s, only.as_deref()),
+                    None => *mode != Mode::UpdateOnly,
                 });
                 Ok(points.into_iter().map(Change::Put).collect())
             }
-            Update::Delete(sel) => {
-                Ok(sel.slots(inner).into_iter().map(|s| Change::Delete(inner.id(s))).collect())
-            }
-            Update::SetPayload { at: Some(path), .. } if check_path(&path).is_err() => {
-                check_path(&path).map(|()| Vec::new())
-            }
-            Update::SetPayload { payload, at, replace, to } => edit(&to, &|p| match &at {
-                _ if replace => p.payload = payload.clone(),
-                Some(path) => set_at(&mut p.payload, path, &payload),
-                None => merge(&mut p.payload, &payload),
-            }),
-            Update::DeletePayload(keys, to) => {
-                few(keys.len())?;
-                edit(&to, &|p| keys.iter().for_each(|k| remove_at(&mut p.payload, k)))
-            }
-            Update::ClearPayload(to) => edit(&to, &|p| p.payload.clear()),
-            Update::DeleteVectors(names, to) => {
-                few(names.len())?;
-                if let Some(n) = names.iter().find(|n| !inner.has_vector_name(n)) {
-                    return Err(bad(format!("Wrong input: Not existing vector name error: {n}")));
-                }
-                let edited = to.slots(inner).into_iter().map(|s| {
-                    let mut p = inner.point(s);
-                    p.vectors.retain(|(n, _)| !names.contains(n));
-                    Change::Put(p)
-                });
-                Ok(edited.collect())
-            }
-            Update::SetVectors(list, only) => {
+            Update::SetVectors(_, only) => {
                 let only = only.as_ref().map(|f| vec![f]);
                 let mut points: BTreeMap<PointId, Point> = BTreeMap::new();
-                for (id, mut vectors) in list {
-                    inner.prepare(&mut vectors)?;
+                for (i, (id, mut vectors)) in vectors.into_iter().enumerate() {
+                    inner.prepare(&mut vectors).map_err(|e| (place(i), e))?;
                     let slot = inner.slot(id).ok_or_else(|| {
-                        ApiError::NotFound(format!("Not found: No point with id {} found", id.json()))
+                        let m = format!("Not found: No point with id {} found", id.json());
+                        (place(i), ApiError::NotFound(m))
                     })?;
                     if !inner.matches(slot, only.as_deref()) {
                         continue;
@@ -591,6 +669,50 @@ impl Update {
                     }
                 }
                 Ok(points.into_values().map(Change::Put).collect())
+            }
+            // Mistakes in these are the same for all parts.
+            _ => self.edits(&ids, inner).map_err(|e| (0, e)),
+        }
+    }
+
+    fn edits(&self, ids: &[PointId], inner: &Inner) -> ApiResult<Vec<Change>> {
+        let edit = |to: &Selector, f: &dyn Fn(&mut Point)| {
+            let edited = to.slots(ids, inner).into_iter().map(|s| {
+                let mut p = inner.point(s);
+                f(&mut p);
+                Change::Payload(p)
+            });
+            Ok(edited.collect())
+        };
+        match self {
+            Update::Upsert { .. } | Update::SetVectors(..) => Ok(Vec::new()),
+            Update::Delete(sel) => {
+                Ok(sel.slots(ids, inner).into_iter().map(|s| Change::Delete(inner.id(s))).collect())
+            }
+            Update::SetPayload { at: Some(path), .. } if check_path(path).is_err() => {
+                check_path(path).map(|()| Vec::new())
+            }
+            Update::SetPayload { payload, at, replace, to } => edit(to, &|p| match at {
+                _ if *replace => p.payload = payload.clone(),
+                Some(path) => set_at(&mut p.payload, path, payload),
+                None => merge(&mut p.payload, payload),
+            }),
+            Update::DeletePayload(keys, to) => {
+                few(keys.len())?;
+                edit(to, &|p| keys.iter().for_each(|k| remove_at(&mut p.payload, k)))
+            }
+            Update::ClearPayload(to) => edit(to, &|p| p.payload.clear()),
+            Update::DeleteVectors(names, to) => {
+                few(names.len())?;
+                if let Some(n) = names.iter().find(|n| !inner.has_vector_name(n)) {
+                    return Err(bad(format!("Wrong input: Not existing vector name error: {n}")));
+                }
+                let edited = to.slots(ids, inner).into_iter().map(|s| {
+                    let mut p = inner.point(s);
+                    p.vectors.retain(|(n, _)| !names.contains(n));
+                    Change::Put(p)
+                });
+                Ok(edited.collect())
             }
         }
     }
@@ -848,8 +970,10 @@ impl Db {
             engine.write(chunk.to_vec())?;
         }
         *self.engine.write() = Some(engine);
-        let known: Vec<u64> = self.collections.read().values().map(|c| c.number).collect();
-        stored::clean(&self.dir, &|n| known.contains(&n));
+        let all: Vec<_> = self.collections.read().values().cloned().collect();
+        let owners = all.iter().flat_map(|c| (0..c.parts.len()).map(|i| c.owner(i)));
+        let known: HashSet<String> = owners.collect();
+        stored::clean(&self.dir, &|owner| known.contains(owner));
         Ok(())
     }
 
@@ -1026,10 +1150,16 @@ impl Db {
     fn absorb_points(&self, group: Option<(u64, Vec<Change>)>) {
         let Some((number, changes)) = group else { return };
         let Some(c) = self.by_number(number) else { return };
+        let mut own: Vec<Vec<Change>> = c.parts.iter().map(|_| Vec::new()).collect();
+        for x in changes {
+            let (Change::Put(Point { id, .. })
+            | Change::Payload(Point { id, .. })
+            | Change::Follow(Point { id, .. })
+            | Change::Delete(id)) = &x;
+            own[part_of(*id, c.parts.len())].push(x);
+        }
         let _changes = c.dropped.lock();
-        let mut inner = c.inner.write();
-        changes.into_iter().for_each(|x| inner.apply(x));
-        drop(inner);
+        c.apply(own);
         c.compact(memory::short(0).is_some(), false);
     }
 
@@ -1057,7 +1187,7 @@ impl Db {
         let Some(c) = old.as_ref().filter(|c| c.number == number) else {
             let c = Arc::new(Collection::new(&meta, &self.cache).map_err(|_| damaged(k))?);
             for (k, v) in self.early.lock().remove(&number).unwrap_or_default() {
-                c.inner.write().apply(Change::Put(c.point_of(&k, &v)?));
+                c.load(&k, &v)?;
             }
             self.collections.write().insert(name, c);
             old.into_iter().for_each(|c| *c.dropped.lock() = true);
@@ -1066,23 +1196,26 @@ impl Db {
         let _changes = c.dropped.lock();
         let (dense, sparse) = self.names_in(&meta["config"], is_small(&meta)).map_err(|_| damaged(k))?;
         // The leader has stored the setting already. Loading fills the cache again.
-        let ready = c.inner.read().prepare_index(&dense).map_err(|e| {
+        let ready: Result<Vec<_>, _> = c.parts.iter().map(|p| p.read().prepare_index(&dense)).collect();
+        let ready = ready.map_err(|e| {
             eprintln!("standby: {e}");
             Error::Behind
         })?;
         c.small.store(is_small(&meta), Ordering::Relaxed);
         *c.config.write() = meta["config"].clone();
         *c.versions.write() = versions_of(&meta);
-        let mut inner = c.inner.write();
-        inner.change_names(&dense, &sparse);
-        inner.change_index(&dense, ready);
-        inner.keep_payloads(payload_cache(&meta["config"], &self.cache));
         let new = meta["schema"].as_object().cloned().unwrap_or_default();
-        let gone: Vec<String> = inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
-        gone.iter().for_each(|field| inner.set_schema(field, None));
-        for (field, spec) in &new {
-            if inner.schema().get(field).is_none_or(|f| f.spec != *spec) {
-                inner.set_schema(field, Some(Field::new(spec).map_err(|_| damaged(k))?));
+        for (inner, ready) in c.write().iter_mut().zip(ready) {
+            inner.change_names(&dense, &sparse);
+            inner.change_index(&dense, ready);
+            inner.keep_payloads(payload_cache(&meta["config"], &self.cache));
+            let gone: Vec<String> =
+                inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
+            gone.iter().for_each(|field| inner.set_schema(field, None));
+            for (field, spec) in &new {
+                if inner.schema().get(field).is_none_or(|f| f.spec != *spec) {
+                    inner.set_schema(field, Some(Field::new(spec).map_err(|_| damaged(k))?));
+                }
             }
         }
         Ok(())
@@ -1185,10 +1318,12 @@ impl Db {
         let small = was || new["vectors"].as_object().is_some_and(|o| o.values().any(set));
         let (dense, _) = parse_config(&config, small)?;
         let cache = payload_cache(&config, &self.cache);
-        let (more, meanwhile) = c.inner.read().index_cost(&dense, cache.is_none());
+        let costs = c.parts.iter().map(|p| p.read().index_cost(&dense, cache.is_none()));
+        let (more, meanwhile) = costs.fold((0, 0), |sum, x| (sum.0 + x.0, sum.1 + x.1));
         let _claim = self.claim(turn, more, meanwhile)?;
         // Searches go on meanwhile. Changes wait for the lock above.
-        let ready = c.inner.read().prepare_index(&dense).map_err(ApiError::Outside)?;
+        let ready: Result<Vec<_>, _> = c.parts.iter().map(|p| p.read().prepare_index(&dense)).collect();
+        let ready = ready.map_err(ApiError::Outside)?;
         *c.config.write() = config;
         c.small.store(small, Ordering::Relaxed);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -1197,12 +1332,14 @@ impl Db {
             c.small.store(was, Ordering::Relaxed);
             return Err(e);
         }
-        let mut inner = c.inner.write();
-        inner.change_index(&dense, ready);
-        // The payloads that exist follow in the background.
-        inner.keep_payloads(cache);
+        let mut all = c.write();
+        for (inner, ready) in all.iter_mut().zip(ready) {
+            inner.change_index(&dense, ready);
+            // The payloads that exist follow in the background.
+            inner.keep_payloads(cache.clone());
+        }
         // Before anybody else can ask.
-        c.expected.store(inner.expected(), Ordering::SeqCst);
+        c.expected.store(all.iter().map(|p| p.expected()).sum(), Ordering::SeqCst);
         Ok(())
     }
 
@@ -1274,7 +1411,7 @@ impl Db {
         if edit(&mut config, &mut versions)? {
             check_depth(&[&config])?;
             let (dense, sparse) = self.names_in(&config, c.small.load(Ordering::Relaxed))?;
-            let more = c.inner.read().names_cost(&dense, &sparse);
+            let more = c.parts.iter().map(|p| p.read().names_cost(&dense, &sparse)).sum();
             let _claim = self.claim(turn, more, more)?;
             *c.config.write() = config;
             *c.versions.write() = versions;
@@ -1283,7 +1420,7 @@ impl Db {
                 (*c.config.write(), *c.versions.write()) = old;
                 return Err(e);
             }
-            c.inner.write().change_names(&dense, &sparse);
+            c.write().iter_mut().for_each(|inner| inner.change_names(&dense, &sparse));
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
     }
@@ -1299,10 +1436,7 @@ impl Db {
             crate::snapshot::detach(self, old)?;
         }
         aliases.retain(|_, to| to != name);
-        let mut ops: Vec<Op> = {
-            let inner = c.inner.read();
-            inner.scan(None, None).map(|s| Op::Delete(point_key(c.number, inner.id(s)))).collect()
-        };
+        let mut ops = c.deletions();
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         self.write(ops)?;
@@ -1552,20 +1686,24 @@ impl Db {
     pub fn set_schema(&self, name: &str, field: &str, spec: Option<&Value>) -> ApiResult<u64> {
         check_path(field)?;
         check_depth(&spec.into_iter().collect::<Vec<_>>())?;
-        let new = spec.map(Field::new).transpose()?;
-        let turn = if new.is_some() { self.turn() } else { None };
+        spec.map(Field::new).transpose()?;
+        let turn = if spec.is_some() { self.turn() } else { None };
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
-        let more = if new.is_some() { c.inner.read().slots() * 64 } else { 0 };
+        let more = if spec.is_some() { c.read().slots() * 64 } else { 0 };
         let _claim = self.claim(turn, more, more)?;
         // Searches go on while the index is built. Changes wait for the lock above.
-        let new = new.map(|f| c.inner.read().build_index(field, f)).transpose();
-        let new = new.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?;
-        let old = c.inner.write().put_schema(field, new);
+        let build = |part: &RwLock<Inner>| -> ApiResult<_> {
+            let Some(new) = spec.map(Field::new).transpose()? else { return Ok(None) };
+            let index = part.read().build_index(field, new);
+            Ok(Some(index.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?))
+        };
+        let new = c.parts.iter().map(build).collect::<ApiResult<_>>()?;
+        let old = c.put_schema(field, new);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
-            c.inner.write().put_schema(field, old);
+            c.put_schema(field, old);
             return Err(e);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
@@ -1595,14 +1733,14 @@ impl Db {
             update,
             Update::DeletePayload(..) | Update::ClearPayload(_) | Update::DeleteVectors(..)
         );
-        let changes = update.changes(&c.inner.read())?;
-        for x in &changes {
+        let changes = c.read().changes(update)?;
+        for x in changes.iter().flatten() {
             if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
                 check_depth(&p.payload.values().collect::<Vec<_>>())?;
             }
         }
-        if !changes.is_empty() {
-            let ops = changes.iter().map(|x| match x {
+        if changes.iter().any(|own| !own.is_empty()) {
+            let ops = changes.iter().flatten().map(|x| match x {
                 Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
                     Op::Put(point_key(c.number, p.id), c.encode(p))
                 }
@@ -1614,9 +1752,7 @@ impl Db {
                 c.compact(true, false);
             }
             self.write_with(ops, grows.then_some(0))?;
-            let mut inner = c.inner.write();
-            changes.into_iter().for_each(|x| inner.apply(x));
-            drop(inner);
+            c.apply(changes);
             c.compact(memory::short(0).is_some(), false);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
@@ -1624,25 +1760,104 @@ impl Db {
 }
 
 /// Moves payloads between memory and files, and saves room. Searches and changes go on.
-fn payloads(c: &Collection) {
+fn payloads(part: &RwLock<Inner>) {
     loop {
         let (job, generation) = {
-            let inner = c.inner.read();
+            let inner = part.read();
             (inner.payload_job(), inner.generation)
         };
         let Some(job) = job else { return };
         let moved = job.run();
-        let mut inner = c.write_soon();
+        let mut inner = write_soon(part);
         if inner.generation == generation {
             inner.payloads_moved(moved);
         }
     }
 }
 
+/// Parts, generations and vector names whose files were looked at.
+type Tried = HashSet<(String, u64, String)>;
+
+/// Work on the indexes and caches of one part. None if the storage was closed.
+fn tend(
+    db: &Weak<Db>,
+    c: &Collection,
+    number: usize,
+    dir: &Path,
+    tried: &mut Tried,
+    threads: usize,
+) -> Option<()> {
+    let (part, owner) = (&c.parts[number], &c.owner(number));
+    let (wanted, generation, outdated) = {
+        let inner = part.read();
+        (inner.graphs_wanted(), inner.generation, inner.any_outdated())
+    };
+    if outdated {
+        let names = write_soon(part).graphs_outdated();
+        // Standbys read the files of the leader and leave them alone.
+        if db.upgrade().is_some_and(|db| db.leads_now() && db.still_leads()) {
+            names.iter().for_each(|name| stored::remove(dir, owner, name));
+        }
+    }
+    for name in wanted {
+        if tried.insert((owner.clone(), generation, name.clone())) {
+            let start = std::time::Instant::now();
+            if let Some((g, generation)) = stored::load(dir, owner, part, &name) {
+                let (all, open) = (g.slots, g.open.len());
+                let used = write_soon(part).graph_restore(&name, g, generation);
+                if used {
+                    println!("search index of {all} points read in {:.1?}, {open} to add", start.elapsed());
+                }
+                memory::give_back();
+            }
+        }
+    }
+    let grown = part.read().graphs_grown();
+    for name in grown {
+        let db = db.upgrade()?;
+        if !db.leads_now() {
+            break;
+        }
+        if db.tight().is_some() {
+            // It can be built again; the points cannot.
+            write_soon(part).graph_is_left(&name);
+            continue;
+        }
+        let leads = || db.still_leads();
+        match stored::save(dir, owner, part, &name, &leads) {
+            Ok(true) => write_soon(part).graph_is_stored(&name),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("search index: {e}; it will be built again after a restart");
+                write_soon(part).graph_is_left(&name);
+            }
+        }
+    }
+    payloads(part);
+    if number == 0 && memory::short(0).is_some() {
+        let dropped = c.dropped.lock();
+        if !*dropped {
+            c.compact(true, true);
+        }
+    }
+    // Waiting for the lock would hold up new searches behind a long one.
+    if !part.try_write().is_some_and(|mut inner| inner.index_reserve()) {
+        return Some(());
+    }
+    loop {
+        // Changes would shift the slots, so hold them off for one step.
+        let dropped = c.dropped.lock();
+        let done = part.read().index_step(threads);
+        if *dropped || done.is_empty() {
+            return Some(());
+        }
+        write_soon(part).index_commit(done, threads);
+    }
+}
+
 fn index_loop(db: Weak<Db>) {
     let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 16));
-    // Collections and generations whose files were looked at.
-    let mut tried = std::collections::HashSet::new();
+    let mut tried = Tried::new();
     let mut told: Option<Instant> = None;
     while let Some(strong) = db.upgrade() {
         if let Some((used, limit)) = memory::short(0) {
@@ -1656,73 +1871,10 @@ fn index_loop(db: Weak<Db>) {
         let dir = strong.dir.clone();
         drop(strong);
         for c in all {
-            let (wanted, generation, outdated) = {
-                let inner = c.inner.read();
-                (inner.graphs_wanted(), inner.generation, inner.any_outdated())
-            };
-            if outdated {
-                let names = c.write_soon().graphs_outdated();
-                // Standbys read the files of the leader and leave them alone.
-                if db.upgrade().is_some_and(|db| db.leads_now() && db.still_leads()) {
-                    names.iter().for_each(|name| stored::remove(&dir, c.number, name));
+            for part in 0..c.parts.len() {
+                if tend(&db, &c, part, &dir, &mut tried, threads).is_none() {
+                    return;
                 }
-            }
-            for name in wanted {
-                if tried.insert((c.number, generation, name.clone())) {
-                    let start = std::time::Instant::now();
-                    if let Some((g, generation)) = stored::load(&dir, c.number, &c.inner, &name) {
-                        let (all, open) = (g.slots, g.open.len());
-                        let used = c.write_soon().graph_restore(&name, g, generation);
-                        if used {
-                            println!(
-                                "search index of {all} points read in {:.1?}, {open} to add",
-                                start.elapsed()
-                            );
-                        }
-                        memory::give_back();
-                    }
-                }
-            }
-            let grown = c.inner.read().graphs_grown();
-            for name in grown {
-                let Some(db) = db.upgrade() else { return };
-                if !db.leads_now() {
-                    break;
-                }
-                if db.tight().is_some() {
-                    // It can be built again; the points cannot.
-                    c.write_soon().graph_is_left(&name);
-                    continue;
-                }
-                let leads = || db.still_leads();
-                match stored::save(&dir, c.number, &c.inner, &name, &leads) {
-                    Ok(true) => c.write_soon().graph_is_stored(&name),
-                    Ok(false) => {}
-                    Err(e) => {
-                        eprintln!("search index: {e}; it will be built again after a restart");
-                        c.write_soon().graph_is_left(&name);
-                    }
-                }
-            }
-            payloads(&c);
-            if memory::short(0).is_some() {
-                let dropped = c.dropped.lock();
-                if !*dropped {
-                    c.compact(true, true);
-                }
-            }
-            // Waiting for the lock would hold up new searches behind a long one.
-            if !c.inner.try_write().is_some_and(|mut inner| inner.index_reserve()) {
-                continue;
-            }
-            loop {
-                // Changes would shift the slots, so hold them off for one step.
-                let dropped = c.dropped.lock();
-                let done = c.inner.read().index_step(threads);
-                if *dropped || done.is_empty() {
-                    break;
-                }
-                c.write_soon().index_commit(done, threads);
             }
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1739,12 +1891,12 @@ mod tests {
         let meta = json!({"number": 1, "config": {"vectors": {}}, "schema": {}});
         let c = Collection::new(&meta, Path::new("")).unwrap();
         std::thread::scope(|s| {
-            let long = c.inner.read();
-            s.spawn(|| drop(c.write_soon()));
+            let long = c.parts[0].read();
+            s.spawn(|| drop(write_soon(&c.parts[0])));
             for _ in 0..50 {
                 std::thread::sleep(Duration::from_millis(3));
                 let start = Instant::now();
-                assert_eq!(s.spawn(|| c.inner.read().len()).join().unwrap(), 0);
+                assert_eq!(s.spawn(|| c.parts[0].read().len()).join().unwrap(), 0);
                 assert!(start.elapsed() < Duration::from_millis(500));
             }
             drop(long);
@@ -1757,14 +1909,14 @@ mod tests {
                 s.spawn(move || {
                     std::thread::sleep(Duration::from_millis(3 * i));
                     while !end.load(Ordering::SeqCst) {
-                        let _one = c.inner.read();
+                        let _one = c.parts[0].read();
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
             }
             std::thread::sleep(Duration::from_millis(50));
             let start = Instant::now();
-            (0..5).for_each(|_| drop(c.write_soon()));
+            (0..5).for_each(|_| drop(write_soon(&c.parts[0])));
             end.store(true, Ordering::SeqCst);
             assert!(start.elapsed() < Duration::from_secs(5));
         });

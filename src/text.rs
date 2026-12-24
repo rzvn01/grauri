@@ -1,4 +1,5 @@
 //! Splitting text into terms, and sparse vectors for keyword search (BM25).
+use crate::parts::Counts;
 use crate::types::{ApiError, ApiResult, Vector};
 use rust_stemmers::{Algorithm, Stemmer};
 use serde_json::Value;
@@ -353,33 +354,41 @@ impl Scores {
         }
     }
 
-    pub fn search(
-        &self,
-        terms: &[String],
-        k: f32,
-        b: f32,
-        corpus: Option<&HashSet<u32>>,
-        allowed: &dyn Fn(u32) -> bool,
-    ) -> HashMap<u32, f32> {
-        let mut out: HashMap<u32, f32> = HashMap::new();
-        let (documents, total) = match corpus {
-            None => (self.count, self.total),
+    /// How many points have which of the terms, among all points or only some.
+    pub fn counts_of(&self, terms: &[String], corpus: Option<&HashSet<u32>>) -> Counts {
+        let (points, length) = match corpus {
+            None => (self.count as u64, self.total),
             Some(c) => {
                 let lengths =
                     c.iter().filter_map(|s| Some(self.slots.get(*s as usize)?.0)).filter(|n| *n > 0);
                 lengths.fold((0, 0), |(n, sum), length| (n + 1, sum + length as u64))
             }
         };
-        let average = total as f32 / documents.max(1) as f32;
-        for t in terms.iter().collect::<HashSet<_>>() {
+        let live = |e: &&(u32, u32, u32)| self.slots[e.0 as usize].1 == e.2;
+        let having = |t: &String| match corpus {
+            None => self.documents.get(t.as_str()).map_or(0, |n| *n as u64),
+            Some(c) => self
+                .lists
+                .get(t.as_str())
+                .map_or(0, |list| list.iter().filter(live).filter(|e| c.contains(&e.0)).count() as u64),
+        };
+        Counts { points, length, having: terms.iter().map(having).collect() }
+    }
+
+    /// Scores by BM25. Every term is given once.
+    pub fn search(
+        &self,
+        terms: &[String],
+        k: f32,
+        b: f32,
+        counts: &Counts,
+        allowed: &dyn Fn(u32) -> bool,
+    ) -> HashMap<u32, f32> {
+        let mut out: HashMap<u32, f32> = HashMap::new();
+        let average = counts.length as f32 / counts.points.max(1) as f32;
+        for (i, t) in terms.iter().enumerate() {
             let Some(list) = self.lists.get(t.as_str()) else { continue };
-            let live = |e: &&(u32, u32, u32)| self.slots[e.0 as usize].1 == e.2;
-            let having = match corpus {
-                None => self.documents[t.as_str()] as usize,
-                Some(c) => list.iter().filter(live).filter(|e| c.contains(&e.0)).count(),
-            };
-            let (n, df) = (documents as f32, having as f32);
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
+            let idf = counts.rarity(i).max(0.0);
             for (slot, count, version) in list {
                 let (length, now) = self.slots[*slot as usize];
                 if now == *version && allowed(*slot) {

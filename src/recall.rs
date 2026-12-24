@@ -4,6 +4,7 @@ use crate::collection::{Allowed, Inner, SearchParams};
 use crate::db::Collection;
 use crate::filter::Filter;
 use crate::limits::weight;
+use crate::parts::{by_score, part_of, Key, Parts, Scope, Scored, Search, Stored, What};
 use crate::query::{count_of, parts_of, search_params};
 use crate::types::{ApiResult, PointId, Vector};
 use serde_json::Value;
@@ -50,7 +51,7 @@ struct Sample {
     without: Option<PointId>,
     filters: Vec<Value>,
     take: usize,
-    params: SearchParams<'static>,
+    params: SearchParams,
 }
 
 static QUEUE: OnceLock<(Instant, SyncSender<Sample>)> = OnceLock::new();
@@ -79,14 +80,14 @@ pub fn start(seconds: u64) {
 }
 
 /// The first search among dense vectors in a query, with the filters that apply to it.
-fn leaf<'a>(inner: &Inner, body: &'a Value, take: usize, filters: &mut Vec<&'a Value>) -> Option<Sample> {
+fn leaf<'a>(all: &Parts, body: &'a Value, take: usize, filters: &mut Vec<&'a Value>) -> Option<Sample> {
     let before = filters.len();
     filters.extend(body.get("filter").filter(|f| !f.is_null()));
     let parts = parts_of(body);
     if !parts.is_empty() {
         for part in parts {
             let take = count_of(part, "limit", 10).ok()?;
-            if let Some(found) = leaf(inner, part, take, filters) {
+            if let Some(found) = leaf(all, part, take, filters) {
                 return Some(found);
             }
         }
@@ -96,11 +97,11 @@ fn leaf<'a>(inner: &Inner, body: &'a Value, take: usize, filters: &mut Vec<&'a V
     let using = body["using"].as_str().unwrap_or("");
     let q = &body["query"];
     let q = if q["nearest"].is_null() { q } else { &q["nearest"] };
-    let params = SearchParams { corpus: None, ..search_params(body, None).ok()? };
+    let params = search_params(body).ok()?;
     let suits = (1..=RESULTS).contains(&take)
         && body["query"]["mmr"].is_null()
         && body["lookup_from"].is_null()
-        && inner.approximate(using, take, params)
+        && all.approximate(using, take, params)
         && filters.iter().map(|f| weight(f)).sum::<usize>() <= FILTER;
     if !suits {
         filters.truncate(before);
@@ -108,7 +109,10 @@ fn leaf<'a>(inner: &Inner, body: &'a Value, take: usize, filters: &mut Vec<&'a V
     }
     let without = if q.is_array() { None } else { PointId::parse(q).ok() };
     let query = match without {
-        Some(id) => inner.vector(inner.slot(id)?, using)?,
+        Some(id) => match all.vector(id.into(), using) {
+            Stored::Here(v) => v,
+            _ => return None,
+        },
         None if q.is_array() => Vector::parse(q).ok()?,
         None => return None,
     };
@@ -118,13 +122,13 @@ fn leaf<'a>(inner: &Inner, body: &'a Value, take: usize, filters: &mut Vec<&'a V
 }
 
 /// Hands over a search if it is time for one. Costs nothing otherwise.
-pub fn offer(c: &Arc<Collection>, inner: &Inner, body: &Value, take: usize) {
+pub fn offer(c: &Arc<Collection>, all: &Parts, body: &Value, take: usize) {
     let next = NEXT.load(Relaxed);
     let Some((begin, queue)) = QUEUE.get().filter(|_| next < u64::MAX) else { return };
     if (begin.elapsed().as_millis() as u64) < next {
         return;
     }
-    let Some(mut sample) = leaf(inner, body, take, &mut Vec::new()) else { return };
+    let Some(mut sample) = leaf(all, body, take, &mut Vec::new()) else { return };
     // Only one of several requests at the same time.
     if NEXT.compare_exchange(next, u64::MAX, Relaxed, Relaxed).is_ok() {
         sample.collection = Arc::downgrade(c);
@@ -139,79 +143,91 @@ fn check(s: &Sample, busy: &mut Duration) -> Option<()> {
     let own: Vec<Filter> = s.filters.iter().filter_map(|f| Filter::parse(Some(f)).ok()?).collect();
     let refs: Vec<&Filter> = own.iter().collect();
     let filters = (!refs.is_empty()).then_some(&refs[..]);
-    let mut without = HashSet::new();
-    let (generation, total);
-    let mut found: Vec<u32>;
-    let q = {
+    let without: HashSet<PointId> = s.without.into_iter().collect();
+    let q = Vector::Dense(s.query.clone());
+    let what = Search { using: &s.using, what: What::Nearest(&q, s.params) };
+    let scope = Scope { filters, without: &without, among: None };
+    let (states, mut found): (Vec<(u64, usize)>, Scored);
+    let exact = {
         let c = s.collection.upgrade()?;
-        let inner = c.inner.read();
+        let parts = c.read();
         let start = Instant::now();
-        (generation, total) = (inner.generation, inner.slots());
-        without.extend(s.without.and_then(|id| inner.slot(id)));
-        let allowed = inner.allowed(filters, &without, None);
-        if matches!(allowed, Allowed::Few(_)) && !inner.compressed(&s.using) {
+        states = parts.each().map(|p| (p.generation, p.slots())).collect();
+        if parts.compares_all(&scope) && !parts.settings().compressed(&s.using) {
             return None;
         }
-        let q = Vector::Dense(s.query.clone());
-        found =
-            inner.search(&s.using, &q, s.take, &allowed, s.params).ok()?.into_iter().map(|h| h.0).collect();
-        let mut q = [(s.using.clone(), q)];
-        inner.prepare(&mut q).ok()?;
+        found = parts.best(&what, None, &scope, s.take).ok()?;
+        let mut q = [(s.using.clone(), q.clone())];
+        parts.settings().prepare(&mut q).ok()?;
         *busy += start.elapsed();
         q
     };
-    let exact = |inner: &Inner, slots: Vec<u32>, k: usize| -> ApiResult<Vec<(u32, f32)>> {
-        inner.rank(&s.using, std::slice::from_ref(&q[0].1), k, &Allowed::Few(slots), |x| x[0])
+    let exact = |inner: &Inner, slots: Vec<u32>, k: usize| -> ApiResult<Scored> {
+        let one = std::slice::from_ref(&exact[0].1);
+        let found = inner.rank(&s.using, one, k, &Allowed::Few(slots), |x| x[0])?;
+        Ok(found.into_iter().map(|(slot, x)| (inner.key(slot), x)).collect())
     };
 
     // In small parts: while somebody waits for a change, new searches wait too.
     let begin = Instant::now();
-    let (mut best, mut at, mut step) = (Vec::new(), 0, STEP);
-    while at < total {
-        let c = s.collection.upgrade()?;
-        let inner = c.inner.read();
-        if inner.generation != generation || begin.elapsed() > LONGEST {
-            return None;
+    let (mut best, mut step): (Scored, usize) = (Vec::new(), STEP);
+    for (i, (generation, total)) in states.iter().enumerate() {
+        let mut at = 0;
+        while at < *total {
+            let c = s.collection.upgrade()?;
+            let inner = c.parts[i].read();
+            if inner.generation != *generation || begin.elapsed() > LONGEST {
+                return None;
+            }
+            let start = Instant::now();
+            let end = (at + step).min(*total);
+            let part = at as u32..end as u32;
+            let own: HashSet<u32> = without.iter().filter_map(|id| inner.slot(*id)).collect();
+            let slots = part.filter(|x| !own.contains(x) && inner.matches(*x, filters)).collect();
+            best.extend(exact(&inner, slots, s.take).ok()?);
+            drop(inner);
+            best.sort_by(by_score);
+            best.truncate(s.take);
+            let time = start.elapsed();
+            *busy += time;
+            at = end;
+            if time > TURN {
+                step = (step / 2).max(STEP);
+            } else if time < TURN / 2 {
+                step *= 2;
+            }
+            drop(c);
+            std::thread::sleep(time * REST);
         }
-        let start = Instant::now();
-        let end = (at + step).min(total);
-        let part = at as u32..end as u32;
-        let slots = part.filter(|x| !without.contains(x) && inner.matches(*x, filters)).collect();
-        best.extend(exact(&inner, slots, s.take).ok()?);
-        drop(inner);
-        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-        best.truncate(s.take);
-        let time = start.elapsed();
-        *busy += time;
-        at = end;
-        if time > TURN {
-            step = (step / 2).max(STEP);
-        } else if time < TURN / 2 {
-            step *= 2;
-        }
-        drop(c);
-        std::thread::sleep(time * REST);
     }
 
     let c = s.collection.upgrade()?;
-    let inner = c.inner.read();
-    if inner.generation != generation {
+    let parts = c.read();
+    if parts.each().zip(&states).any(|(p, s)| p.generation != s.0) {
         return None;
     }
     let start = Instant::now();
     // Points may have changed since the first search, so what a second one finds counts too.
-    let allowed = inner.allowed(filters, &without, None);
-    let q = Vector::Dense(s.query.clone());
-    found.extend(inner.search(&s.using, &q, s.take, &allowed, s.params).ok()?.into_iter().map(|h| h.0));
-    let still = |x: u32| (x as usize) < total && inner.matches(x, filters);
-    best.retain(|h| still(h.0));
-    found.retain(|x| still(*x));
-    found.sort_unstable();
-    found.dedup();
+    found.extend(parts.best(&what, None, &scope, s.take).ok()?);
+    // Those that were written since the first search were not compared.
+    let still = |k: &Key| {
+        let i = part_of(k.id, states.len());
+        let inner = parts.each().nth(i).expect("every id has a part");
+        inner.at(*k).filter(|x| (*x as usize) < states[i].1 && inner.matches(*x, filters)).map(|x| (i, x))
+    };
+    best.retain(|h| still(&h.0).is_some());
+    let mut own = vec![Vec::new(); states.len()];
+    for (i, slot) in found.iter().filter_map(|h| still(&h.0)).collect::<HashSet<_>>() {
+        own[i].push(slot);
+    }
     // Another point at the same distance is as good.
     let edge = best.last()?.1;
-    let n = found.len();
-    let good = exact(&inner, found, n).ok()?.iter().filter(|h| h.1 >= edge).count();
+    let mut good = 0;
+    for (inner, mut slots) in parts.each().zip(own) {
+        slots.sort_unstable();
+        let n = slots.len();
+        good += exact(inner, slots, n).ok()?.iter().filter(|h| h.1 >= edge).count();
+    }
     *busy += start.elapsed();
     c.recall.checks.fetch_add(1, Relaxed);
     c.recall.expected.fetch_add(best.len() as u64, Relaxed);

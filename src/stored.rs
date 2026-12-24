@@ -44,26 +44,27 @@ pub fn folder(dir: &Path) -> PathBuf {
     dir.join("index")
 }
 
-fn file(dir: &Path, number: u64, name: &str) -> PathBuf {
+/// `owner` is the number of the collection, with the part if it is divided.
+fn file(dir: &Path, owner: &str, name: &str) -> PathBuf {
     let hash = digest::digest(&digest::SHA256, name.as_bytes());
     let short: String = hash.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
-    folder(dir).join(format!("{number}-{short}.graph"))
+    folder(dir).join(format!("{owner}-{short}.graph"))
 }
 
-/// Removes files of collections that do not exist, and unfinished ones.
-pub fn clean(dir: &Path, known: &dyn Fn(u64) -> bool) {
+/// Removes files of owners that do not exist, and unfinished ones.
+pub fn clean(dir: &Path, known: &dyn Fn(&str) -> bool) {
     for f in fs::read_dir(folder(dir)).into_iter().flatten().flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
-        let number = name.split('-').next().and_then(|n| n.parse().ok());
-        if !name.ends_with(".graph") || !number.is_some_and(known) {
+        let owner = name.rsplit_once('-').map(|n| n.0);
+        if !name.ends_with(".graph") || !owner.is_some_and(known) {
             let _ = fs::remove_file(f.path());
         }
     }
 }
 
 /// Removes the file of a graph that was given up.
-pub fn remove(dir: &Path, number: u64, name: &str) {
-    let _ = fs::remove_file(file(dir, number, name));
+pub fn remove(dir: &Path, owner: &str, name: &str) {
+    let _ = fs::remove_file(file(dir, owner, name));
 }
 
 /// What is known about the vector of a slot.
@@ -138,7 +139,7 @@ fn decode(mut b: &[u8]) -> Option<Vec<Node>> {
 /// Only the thread that changes graphs may call this.
 pub fn save(
     dir: &Path,
-    number: u64,
+    owner: &str,
     inner: &RwLock<Inner>,
     name: &str,
     leads: &dyn Fn() -> bool,
@@ -148,7 +149,7 @@ pub fn save(
         let Some((head, end)) = inner.graph_head(name) else { return Ok(false) };
         (head, inner.generation, end)
     };
-    let to = file(dir, number, name);
+    let to = file(dir, owner, name);
     fs::create_dir_all(folder(dir))?;
     let part = to.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
     let write = || -> std::io::Result<bool> {
@@ -195,14 +196,14 @@ thread_local! {
 
 /// Reads the graph of one vector name and fits it to the present points. None if there is
 /// none, if it cannot be read, or if too little of it is left to be of use.
-pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Option<(Graph, u64)> {
+pub(crate) fn load(dir: &Path, owner: &str, inner: &RwLock<Inner>, name: &str) -> Option<(Graph, u64)> {
     let (head, mut graph, generation, end) = {
         let inner = inner.read();
         (inner.graph_settings(name)?, inner.graph_empty(name)?, inner.generation, inner.slots())
     };
     // Read twice, so that the memory for all nodes is not needed next to the graph. It has to
     // be the same file: the leader can put a newer one in its place at any time.
-    let file = fs::File::open(file(dir, number, name)).ok()?;
+    let file = fs::File::open(file(dir, owner, name)).ok()?;
     let read = |each: &mut dyn FnMut(Vec<Node>) -> Option<()>| -> Option<()> {
         (&file).rewind().ok()?;
         let mut f = BufReader::with_capacity(1 << 20, &file);

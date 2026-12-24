@@ -8,14 +8,16 @@ use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
 use crate::memory;
 use crate::packed::{pack, View};
+use crate::parts::{Counts, Key};
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::rights;
 use crate::stored::Sum;
-use crate::text::Use;
+use crate::text::{Scores, Use};
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -126,9 +128,12 @@ impl Rows {
     }
 }
 
+/// The points of a collection, or one part of them.
 pub struct Inner {
     /// Changes when slots get new numbers.
     pub generation: u64,
+    /// So many parts the collection has.
+    share: usize,
     ids: Ids,
     /// Where the payload of each slot is, or `Place::NONE` if the point is deleted.
     slots: Vec<Place>,
@@ -161,11 +166,11 @@ pub enum Change {
 }
 
 #[derive(Default, Clone, Copy)]
-pub struct SearchParams<'a> {
+pub struct SearchParams {
     /// The request names a source for the IDF statistics.
     pub idf: bool,
-    /// Only these points count for the statistics.
-    pub corpus: Option<&'a HashSet<u32>>,
+    /// Slots in all parts of the collection, if there are more than one.
+    pub slots: usize,
     pub exact: bool,
     /// Look at every point instead of using the index, but still on codes.
     pub complete: bool,
@@ -207,6 +212,7 @@ impl Inner {
     pub fn new(dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> Inner {
         Inner {
             generation: 0,
+            share: 1,
             ids: Ids::default(),
             slots: Vec::new(),
             payloads: Payloads::default(),
@@ -228,6 +234,11 @@ impl Inner {
             replaced: Mask::default(),
             stuck: None,
         }
+    }
+
+    /// This is one of so many parts of a collection.
+    pub fn part(self, share: usize) -> Inner {
+        Inner { share, ..self }
     }
 
     /// Adds and removes vector names. Existing points have no vector under a new name.
@@ -462,6 +473,27 @@ impl Inner {
         self.put_schema(path, new);
     }
 
+    /// The index of a text field, and the words of a query for it, each once.
+    fn words(&self, path: &str, q: &str) -> ApiResult<(&Scores, Vec<String>)> {
+        let index = self.indexes.0.get(path).and_then(|i| i.scores.as_ref());
+        let analyzer = self.indexes.1.get(path).and_then(|f| f.analyzer.as_ref());
+        let (Some(scores), Some(a)) = (index, analyzer) else {
+            let msg = format!("a `text` query needs a text index with `scoring` on `{path}`");
+            return Err(Fault::unfit(msg));
+        };
+        let mut words = a.terms(q, Use::Ranking);
+        words.sort_unstable();
+        words.dedup();
+        Ok((scores, words))
+    }
+
+    /// Statistics for the words of a query, from all points or only some.
+    pub fn word_counts(&self, path: &str, q: &str, corpus: Option<&HashSet<u32>>) -> ApiResult<Counts> {
+        let (scores, words) = self.words(path, q)?;
+        let visible = rights::corpus(self);
+        Ok(scores.counts_of(&words, corpus.or(visible.as_deref())))
+    }
+
     /// Best `k` points by BM25 over a text field.
     pub fn text_scores(
         &self,
@@ -469,21 +501,36 @@ impl Inner {
         q: &str,
         (k, b): (f32, f32),
         take: usize,
-        corpus: Option<&HashSet<u32>>,
+        counts: &Counts,
         allowed: &Allowed,
     ) -> ApiResult<Vec<(u32, f32)>> {
-        let index = self.indexes.0.get(path).and_then(|i| i.scores.as_ref());
-        let analyzer = self.indexes.1.get(path).and_then(|f| f.analyzer.as_ref());
-        let (Some(scores), Some(a)) = (index, analyzer) else {
-            let msg = format!("a `text` query needs a text index with `scoring` on `{path}`");
-            return Err(Fault::unfit(msg));
-        };
-        let mut top = Top::new(take);
-        let visible = rights::corpus(self);
-        let corpus = corpus.or(visible.as_deref());
-        let found = scores.search(&a.terms(q, Use::Ranking), k, b, corpus, &|s| self.is_allowed(s, allowed));
+        let (scores, words) = self.words(path, q)?;
+        let mut top = self.top(take);
+        let found = scores.search(&words, k, b, counts, &|s| self.is_allowed(s, allowed));
         found.into_iter().for_each(|(s, x)| top.add(Hit(x, s)));
         Ok(self.shown(top.finish().into_iter().map(|h| (h.1, h.0)).collect()))
+    }
+
+    /// Statistics for the terms of a query in sparse vectors.
+    pub fn term_counts(&self, name: &str, terms: &[u32], corpus: Option<&HashSet<u32>>) -> Counts {
+        let Some(s) = self.sparse.get(name) else { return Counts::default() };
+        let visible = rights::corpus(self);
+        let corpus = corpus.or(visible.as_deref());
+        let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
+        let having = |t: &u32| match corpus {
+            None => s.counts.get(t).copied().unwrap_or(0),
+            Some(c) => s.lists.get(t).map_or(0, |list| list.iter().filter(|x| c.contains(&x.0)).count()),
+        };
+        Counts {
+            points: corpus.map_or(s.live, |c| c.iter().filter(has_terms).count()) as u64,
+            length: 0,
+            having: terms.iter().map(|t| having(t) as u64).collect(),
+        }
+    }
+
+    /// Whether a search in these vectors weights terms by how common they are.
+    pub fn weighs(&self, name: &str) -> bool {
+        self.sparse.get(name).is_some_and(|s| s.idf)
     }
 
     fn kill(&mut self, slot: u32) {
@@ -545,7 +592,9 @@ impl Inner {
     /// change until `leave_out`.
     pub fn plan(&self, short: bool) -> Option<Result<Plan, String>> {
         let (dead, live) = (self.slots.len() - self.ids.len(), self.ids.len());
-        let few = if short { dead < 1000 || dead < live / 10 } else { dead < 5000 || dead < live };
+        // The parts of a collection together keep as many as an undivided one.
+        let least = if short { 1000 } else { 5000 } / self.share;
+        let few = dead < least || dead < if short { live / 10 } else { live };
         if few || self.stuck.is_some_and(|at| at.elapsed() < AGAIN) {
             return None;
         }
@@ -647,6 +696,18 @@ impl Inner {
         self.ids.of(slot)
     }
 
+    pub fn key(&self, slot: u32) -> Key {
+        Key::new(self.id(slot), slot)
+    }
+
+    /// The slot of a point, also of a hidden one.
+    pub fn at(&self, k: Key) -> Option<u32> {
+        match k.hint() {
+            s if self.live(s) && self.id(s) == k.id => Some(s),
+            _ => self.ids.get(k.id),
+        }
+    }
+
     fn place(&self, slot: u32) -> Place {
         debug_assert!(self.live(slot));
         self.slots[slot as usize]
@@ -743,7 +804,7 @@ impl Inner {
     fn answered(&self, slot: u32, all: &[&Filter]) -> Option<bool> {
         let mut open = false;
         for f in all {
-            let known = f.known.as_ref().filter(|k| {
+            let known = f.known.iter().find(|k| {
                 k.generation == self.generation && self.payloads.known_at(self.place(slot), &k.moment)
             });
             match known.map(|k| k.passed.has(slot)) {
@@ -840,7 +901,12 @@ impl Inner {
         for f in filters {
             only &= f.numbers(&self.indexes, &mut numbers);
         }
-        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && f.known.is_none()) }
+        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
+    }
+
+    /// Whether points of this part were looked at for the filter before the request.
+    fn knows(&self, f: &Filter) -> bool {
+        f.known.iter().any(|k| k.generation == self.generation && self.payloads.has_any_of(&k.moment))
     }
 
     /// Those of the slots that pass, ascending. Payloads in files are read together. As with
@@ -947,18 +1013,18 @@ impl Inner {
         }))
     }
 
-    /// Whether searches in some vectors go without the index.
-    fn compares_all(&self) -> bool {
+    /// Whether searches in some vectors go without the index. `total` is for all parts.
+    fn compares_all(&self, total: usize) -> bool {
         let slots = self.slots.len();
         let all =
-            |d: &Column| slots * d.params.size * 4 <= d.params.full_scan || d.indexed + INDEX_FROM < slots;
+            |d: &Column| total * d.params.size * 4 <= d.params.full_scan || d.indexed + INDEX_FROM < slots;
         self.dense.values().any(all)
     }
 
     /// Whether a request reads so many payloads from files for this filter that it should not
     /// keep the collection meanwhile.
     fn wants(&self, f: &Filter, complete: bool) -> bool {
-        if !self.payloads.many_in_files() || !f.reads() || f.names_vectors() {
+        if !self.payloads.many_in_files(self.share) || !f.reads() || f.names_vectors() {
             return false;
         }
         let (one, total) = ([f], self.slots.len());
@@ -974,7 +1040,7 @@ impl Inner {
         &'a self,
         f: Option<&'a [&'a Filter]>,
         without: &'a HashSet<u32>,
-        among: Option<&HashSet<u32>>,
+        among: Option<&[u32]>,
     ) -> Allowed<'a> {
         rights::prepare(self);
         let keep = |s: &u32| !without.contains(s);
@@ -1050,7 +1116,7 @@ impl Inner {
         }
     }
 
-    /// Closest `k` points. The hits carry similarities, see `Distance::score`.
+    /// Closest `k` points with their scores.
     pub fn search(
         &self,
         name: &str,
@@ -1059,39 +1125,44 @@ impl Inner {
         allowed: &Allowed,
         p: SearchParams,
     ) -> ApiResult<Vec<(u32, f32)>> {
+        let mut hits = self.nearest(name, q, k, allowed, p, None)?;
+        if let Some(metric) = self.distance(name) {
+            hits.iter_mut().for_each(|h| h.1 = metric.score(h.1));
+        }
+        Ok(hits)
+    }
+
+    /// Closest `k` points. The hits carry similarities, see `Distance::score`. `counts` has the
+    /// statistics of all parts, by default those of this one are used.
+    pub fn nearest(
+        &self,
+        name: &str,
+        q: &Vector,
+        k: usize,
+        allowed: &Allowed,
+        p: SearchParams,
+        counts: Option<&Counts>,
+    ) -> ApiResult<Vec<(u32, f32)>> {
         if p.idf && !self.sparse.get(name).is_some_and(|s| s.idf) {
             return Err(ApiError::BadRequest(format!(
                 "Wrong input: the search parameter `idf` needs a sparse vector with the modifier `idf`, which `{name}` is not"
             )));
         }
-        let mut top = Top::new(k);
+        let mut top = self.top(k);
         match q {
             Vector::Multi(..) => {
                 let mut q = [(name.to_string(), q.clone())];
                 self.prepare(&mut q)?;
-                let metric = self.multi[name].params.distance;
-                let found = self.rank(name, std::slice::from_ref(&q[0].1), k, allowed, |s| s[0])?;
-                Ok(found.into_iter().map(|(s, x)| (s, metric.score(x))).collect())
+                self.rank(name, std::slice::from_ref(&q[0].1), k, allowed, |s| s[0])
             }
             Vector::Sparse(terms, weights) => {
                 let s = self.sparse.get(name).ok_or_else(|| unknown(name))?;
                 let mut scores: HashMap<u32, f32> = HashMap::new();
-                let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
-                let visible = if s.idf { rights::corpus(self) } else { None };
-                let corpus = p.corpus.or(visible.as_deref());
-                let documents = corpus.map_or(s.live, |c| c.iter().filter(has_terms).count());
-                for (t, w) in terms.iter().zip(weights) {
+                let own = (s.idf && counts.is_none()).then(|| self.term_counts(name, terms, None));
+                let counts = counts.or(own.as_ref()).filter(|_| s.idf);
+                for (i, (t, w)) in terms.iter().zip(weights).enumerate() {
                     let Some(list) = s.lists.get(t) else { continue };
-                    let w = if s.idf {
-                        let having = match corpus {
-                            None => s.counts[t],
-                            Some(c) => list.iter().filter(|x| c.contains(&x.0)).count(),
-                        };
-                        let (n, df) = (documents as f32, having as f32);
-                        w * ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
-                    } else {
-                        *w
-                    };
+                    let w = w * counts.map_or(1.0, |c| c.rarity(i));
                     tick(1 + list.len() / 4);
                     for (slot, x) in list {
                         if self.is_allowed(*slot, allowed) {
@@ -1124,7 +1195,7 @@ impl Inner {
                 } else {
                     k
                 };
-                let mut top = Top::new(pool);
+                let mut top = self.top(pool);
                 if quick {
                     self.walk(d, pool, allowed, p, &d.compare(&q), &mut top);
                 } else if d.params.bits > 0 {
@@ -1135,7 +1206,7 @@ impl Inner {
                 }
                 let mut hits = top.finish();
                 if rescore {
-                    let mut best = Top::new(k);
+                    let mut best = self.top(k);
                     // The first ones show how far the codes are off, so that only those of the
                     // others are read that can still be among the best.
                     let first =
@@ -1144,7 +1215,7 @@ impl Inner {
                     let mut off = 0.0;
                     self.compare_again(d, &q, first, &mut best, &mut off);
                     let off = (off / first.len().max(1) as f64).sqrt() as f32;
-                    let least = best.heap.peek().map_or(f32::NEG_INFINITY, |h| h.0 .0);
+                    let least = best.least();
                     // Numbers near the largest possible ones say nothing about the others.
                     let near = if off.is_finite() && least.is_finite() {
                         others.partition_point(|h| h.0 + UNSURE * off >= least)
@@ -1154,7 +1225,7 @@ impl Inner {
                     self.compare_again(d, &q, &others[..near], &mut best, &mut 0.0);
                     hits = best.finish();
                 }
-                Ok(self.shown(hits.into_iter().map(|h| (h.1, metric.score(h.0))).collect()))
+                Ok(self.shown(hits.into_iter().map(|h| (h.1, h.0)).collect()))
             }
         }
     }
@@ -1180,7 +1251,7 @@ impl Inner {
 
     /// Whether a search for `k` points compares all of them.
     fn scans(&self, d: &Column, k: usize, p: SearchParams) -> bool {
-        let small = self.slots.len() * d.params.size * 4 <= d.params.full_scan;
+        let small = self.slots.len().max(p.slots) * d.params.size * 4 <= d.params.full_scan;
         p.exact || small || k >= d.indexed / 4
     }
 
@@ -1237,7 +1308,7 @@ impl Inner {
         allowed: &Allowed,
         score: impl Fn(&[f32]) -> f32,
     ) -> ApiResult<Vec<(u32, f32)>> {
-        let mut top = Top::new(k);
+        let mut top = self.top(k);
         let mut sims = vec![0.0; examples.len()];
         if let Some(d) = self.dense.get(name) {
             let slots = self.candidates(allowed, 0).filter(|s| d.present[*s as usize]);
@@ -1295,6 +1366,23 @@ impl Inner {
             (Some(a), Ok(Some(b))) => self.similarity(name, &a, &b),
             _ => f32::NEG_INFINITY,
         }
+    }
+
+    /// The same for vectors that come from another part.
+    pub fn alike(&self, name: &str, a: &Vector, b: &Vector) -> f32 {
+        let b = match b {
+            Vector::Dense(v) | Vector::Multi(_, v) => Raw::Rows(Cow::Borrowed(v)),
+            Vector::Sparse(t, v) => Raw::Sparse(t, v),
+        };
+        self.similarity(name, a, &b)
+    }
+
+    fn top(&self, k: usize) -> Top<'_> {
+        let heap = match self.share {
+            1 => Heap::Slots(BinaryHeap::new()),
+            _ => Heap::Ids(&self.ids, BinaryHeap::new()),
+        };
+        Top { k, heap }
     }
 
     /// The first step to other settings of vectors: those whose originals are in a file get
@@ -1369,7 +1457,9 @@ impl Inner {
     /// Names of vectors whose graph has grown since it was stored.
     pub fn graphs_grown(&self) -> Vec<String> {
         let grown = |d: &Column| {
-            d.open.is_empty() && d.indexed >= 10_000 && d.indexed - d.stored.min(d.indexed) > d.indexed / 20
+            d.open.is_empty()
+                && d.indexed >= 10_000 / self.share
+                && d.indexed - d.stored.min(d.indexed) > d.indexed / 20
         };
         self.dense.iter().filter(|(_, d)| grown(d)).map(|(n, _)| n.clone()).collect()
     }
@@ -1541,7 +1631,7 @@ impl Inner {
 /// Looks for the filters in a request and finds out which points pass, where that means
 /// reading many payloads from files. Changes and other requests go on meanwhile. To be kept
 /// until the request is answered. `complete` is for requests that look at all points.
-pub fn prepare(lock: &RwLock<Inner>, body: &Value, complete: bool) -> ApiResult<Prepared> {
+pub fn prepare(parts: &[RwLock<Inner>], body: &Value, complete: bool) -> ApiResult<Prepared> {
     fn filters<'a>(body: &'a Value, complete: bool, out: &mut Vec<(&'a Value, bool)>) {
         let q = &body["query"];
         let nearest = q.is_array() || q.is_u64() || q.is_string() || !q["nearest"].is_null();
@@ -1556,24 +1646,35 @@ pub fn prepare(lock: &RwLock<Inner>, body: &Value, complete: bool) -> ApiResult<
         }
     }
     let mut all = Vec::new();
-    if lock.read().payloads.many_in_files() {
+    let many = |lock: &RwLock<Inner>| {
+        let inner = lock.read();
+        inner.payloads.many_in_files(inner.share)
+    };
+    if parts.iter().any(many) {
         filters(body, complete, &mut all);
     }
+    let total = if all.is_empty() { 0 } else { parts.iter().map(|p| p.read().slots()).sum() };
     let mut known = Vec::new();
     for (v, complete) in all {
         let Some(f) = Filter::parse(Some(v))? else { continue };
-        let (complete, payloads, sample) = {
-            let inner = lock.read();
-            let places: Vec<Place> = inner.sample().into_iter().map(|s| inner.place(s)).collect();
-            (complete || inner.compares_all(), inner.payloads.clone(), places)
-        };
-        if !complete && f.reads() && !rights::active() {
-            // The system keeps what was read, so the next step takes no time.
-            payloads.each(sample.into_iter().map(|p| (p, ())), &mut |_, _| {});
+        let mut found = Vec::new();
+        for lock in parts {
+            let (complete, payloads, sample) = {
+                let inner = lock.read();
+                let places: Vec<Place> = inner.sample().into_iter().map(|s| inner.place(s)).collect();
+                (complete || inner.compares_all(total), inner.payloads.clone(), places)
+            };
+            if !complete && f.reads() && !rights::active() {
+                // The system keeps what was read, so the next step takes no time.
+                payloads.each(sample.into_iter().map(|p| (p, ())), &mut |_, _| {});
+            }
+            let wanted = lock.read().wants(&f, complete);
+            if wanted {
+                found.extend(look_through(lock, &f).map(Arc::new));
+            }
         }
-        let wanted = lock.read().wants(&f, complete);
-        if wanted {
-            known.extend(look_through(lock, &f).map(|k| (v.clone(), Arc::new(k))));
+        if !found.is_empty() {
+            known.push((v.clone(), found));
         }
     }
     // Points may change before the request reads them.
@@ -1622,20 +1723,31 @@ fn look_through(lock: &RwLock<Inner>, f: &Filter) -> Option<Known> {
     Some(Known { generation, moment, passed })
 }
 
-/// Calls `f` with the payloads of all points that pass. Nobody waits while many are read
-/// from files.
-pub fn each_passing(lock: &RwLock<Inner>, filter: Option<&Filter>, mut f: impl FnMut(View)) {
-    let (payloads, places) = {
-        let inner = lock.read();
+/// Payloads that are read once nobody waits for the collection any more.
+pub struct Later {
+    payloads: Payloads,
+    places: Vec<Place>,
+}
+
+impl Later {
+    pub fn each(self, mut f: impl FnMut(View)) {
+        let all = self.places.into_iter().map(|p| (p, ()));
+        self.payloads.each(all, &mut |_, raw| f(readable(raw).view()));
+    }
+}
+
+impl Inner {
+    /// Calls `f` with the payloads of all points that pass, unless many are in files.
+    pub fn each_passing(&self, filter: Option<&Filter>, mut f: impl FnMut(View)) -> Option<Later> {
         let one = filter.map(|f| vec![f]);
-        let slots = inner.scan(None, one.as_deref());
-        if !inner.payloads.many_in_files() {
-            return inner.each_payload(slots, |_, v| f(v));
+        let slots = self.scan(None, one.as_deref());
+        if !self.payloads.many_in_files(self.share) {
+            self.each_payload(slots, |_, v| f(v));
+            return None;
         }
-        let places: Vec<Place> = slots.map(|s| inner.place(s)).collect();
-        (inner.payloads.clone(), places)
-    };
-    payloads.each(places.into_iter().map(|p| (p, ())), &mut |_, raw| f(readable(raw).view()));
+        let places = slots.map(|s| self.place(s)).collect();
+        Some(Later { payloads: self.payloads.clone(), places })
+    }
 }
 
 enum Raw<'a> {
@@ -1677,27 +1789,70 @@ fn sparse_dot(t: &[u32], v: &[f32], u: &[u32], w: &[f32]) -> f32 {
     sum
 }
 
-struct Top {
+/// The best `k` hits.
+struct Top<'a> {
     k: usize,
-    heap: BinaryHeap<std::cmp::Reverse<Hit>>,
+    heap: Heap<'a>,
 }
 
-impl Top {
-    fn new(k: usize) -> Top {
-        Top { k, heap: BinaryHeap::new() }
-    }
+/// Points with the same score come in the order of their slots. Those of several parts cannot
+/// be compared, so there the ids decide, also about which ones are left out.
+enum Heap<'a> {
+    Slots(BinaryHeap<Reverse<Hit>>),
+    Ids(&'a Ids, BinaryHeap<Reverse<Named>>),
+}
 
+#[derive(PartialEq)]
+struct Named(f32, PointId, u32);
+
+impl Eq for Named {}
+impl PartialOrd for Named {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Named {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
+    }
+}
+
+fn put<T: Ord>(heap: &mut BinaryHeap<Reverse<T>>, k: usize, h: T) {
+    if heap.len() < k {
+        heap.push(Reverse(h));
+    } else if heap.peek().is_some_and(|w| h > w.0) {
+        heap.pop();
+        heap.push(Reverse(h));
+    }
+}
+
+impl Top<'_> {
     fn add(&mut self, h: Hit) {
-        if self.heap.len() < self.k {
-            self.heap.push(std::cmp::Reverse(h));
-        } else if self.heap.peek().is_some_and(|w| h > w.0) {
-            self.heap.pop();
-            self.heap.push(std::cmp::Reverse(h));
+        match &mut self.heap {
+            Heap::Slots(heap) => put(heap, self.k, h),
+            Heap::Ids(ids, heap) => {
+                let far = heap.peek().is_some_and(|w| h.0.total_cmp(&w.0 .0) == Ordering::Less);
+                if !far || heap.len() < self.k {
+                    put(heap, self.k, Named(h.0, ids.of(h.1), h.1));
+                }
+            }
         }
     }
 
+    /// The lowest score so far.
+    fn least(&self) -> f32 {
+        let least = match &self.heap {
+            Heap::Slots(heap) => heap.peek().map(|h| h.0 .0),
+            Heap::Ids(_, heap) => heap.peek().map(|h| h.0 .0),
+        };
+        least.unwrap_or(f32::NEG_INFINITY)
+    }
+
     fn finish(self) -> Vec<Hit> {
-        self.heap.into_sorted_vec().into_iter().map(|r| r.0).collect()
+        match self.heap {
+            Heap::Slots(heap) => heap.into_sorted_vec().into_iter().map(|r| r.0).collect(),
+            Heap::Ids(_, heap) => heap.into_sorted_vec().into_iter().map(|r| Hit(r.0 .0, r.0 .2)).collect(),
+        }
     }
 }
 
@@ -1848,7 +2003,8 @@ pub fn ignored_settings(config: &Value, small: bool) -> Vec<String> {
         named.iter().filter(|(_, v)| v.is_object()).for_each(|(n, v)| check(&format!("vectors.{n}."), v));
     }
     for k in ["shard_number", "replication_factor", "write_consistency_factor"] {
-        if config[k].as_u64().is_some_and(|n| n > 1) {
+        let used = k == "shard_number" && crate::parts::number(config) > 1;
+        if !used && config[k].as_u64().is_some_and(|n| n > 1) {
             out.push(format!("{k} has no effect: the server runs as a single node"));
         }
     }
@@ -2092,9 +2248,9 @@ mod tests {
                 json!({"must": [other], "must_not": [one]}),
             ];
             let body = json!({"query": [1], "filter": f[round % 3], "prefetch": {"filter": f[1]}});
-            let prepared = prepare(&lock, &body, round % 2 == 0).unwrap();
+            let prepared = prepare(std::slice::from_ref(&lock), &body, round % 2 == 0).unwrap();
             let (known, again) = (parse(body["filter"].clone()), parse(json!({"must": [body["filter"]]})));
-            used += usize::from(known.known.is_some());
+            used += known.known.len();
             let mut c = lock.write();
             for _ in 0..40 {
                 let id = PointId::Num(pick(1700) as u64);
@@ -2114,7 +2270,7 @@ mod tests {
             let found: HashSet<u32> = c.scan(None, Some(&[&known])).collect();
             assert_eq!(found, right.into_iter().collect());
             drop(prepared);
-            assert!(parse(body["filter"].clone()).known.is_none());
+            assert!(parse(body["filter"].clone()).known.is_empty());
         }
         assert_eq!(used > 50, cache.is_some(), "{used}");
     }
@@ -2222,14 +2378,14 @@ mod tests {
 
     fn store(c: Inner, dir: &std::path::Path) -> Inner {
         let lock = RwLock::new(c);
-        assert!(crate::stored::save(dir, 1, &lock, "", &|| true).unwrap());
+        assert!(crate::stored::save(dir, "1", &lock, "", &|| true).unwrap());
         lock.into_inner()
     }
 
     /// Reads the graph from the file as after a start. False if it was not used.
     fn restore(c: &mut Inner, dir: &std::path::Path) -> bool {
         let lock = RwLock::new(std::mem::replace(c, Inner::new(&BTreeMap::new(), &BTreeMap::new())));
-        let read = crate::stored::load(dir, 1, &lock, "");
+        let read = crate::stored::load(dir, "1", &lock, "");
         *c = lock.into_inner();
         read.is_some_and(|(g, generation)| c.graph_restore("", g, generation))
     }

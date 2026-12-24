@@ -275,8 +275,12 @@ pub fn note(db: &Db, name: &str, c: &Arc<Collection>) -> ApiResult<()> {
 /// Calls `f` with the rules for these points.
 fn with<T>(inner: &Inner, f: impl FnOnce(&[Arc<Filter>]) -> T) -> T {
     VIEW.with_borrow(|view| {
-        let seen =
-            view.as_ref().and_then(|v| v.seen.iter().find(|(c, _)| std::ptr::eq(c.inner.data_ptr(), inner)));
+        // One range of addresses holds all parts of a collection.
+        let has = |c: &Collection| {
+            let all = c.parts.as_ptr_range();
+            (all.start as usize..all.end as usize).contains(&(inner as *const Inner as usize))
+        };
+        let seen = view.as_ref().and_then(|v| v.seen.iter().find(|(c, _)| has(c)));
         match seen {
             Some((_, rules)) => f(rules),
             None => f(std::slice::from_ref(&NOTHING)),
@@ -513,7 +517,7 @@ mod tests {
     fn nothing_else_reads_collections() {
         let grpc = include_str!("grpc.rs");
         assert_eq!(grpc.matches("api::handle(").count(), 1);
-        assert!(!grpc.contains("db.get(") && !grpc.contains(".inner."));
+        assert!(!grpc.contains("db.get(") && !grpc.contains(".parts["));
         let main = include_str!("main.rs");
         assert_eq!(main.matches("db.get(").count(), 1, "only the metrics read collections there");
         assert_eq!(main.matches("api::handle(").count(), 1);

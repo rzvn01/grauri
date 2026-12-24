@@ -25,6 +25,7 @@ pub mod limits;
 pub mod memory;
 pub mod models;
 mod packed;
+pub mod parts;
 mod payloads;
 mod query;
 pub mod recall;

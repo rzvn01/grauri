@@ -295,9 +295,10 @@ impl Payloads {
         }
     }
 
-    /// Whether there are so many that reading all of them takes a while.
-    pub fn many_in_files(&self) -> bool {
-        self.in_files() > PIECE * 16
+    /// Whether there are so many that reading all of them takes a while, in all parts of the
+    /// collection together.
+    pub fn many_in_files(&self, share: usize) -> bool {
+        self.in_files() > PIECE * 16 / share
     }
 
     /// Bytes in files.
@@ -316,6 +317,12 @@ impl Payloads {
 
     pub fn moment(&self) -> Moment {
         Moment(self.parts.iter().map(|p| p.as_ref().map_or((0, 0), |p| (p.id, p.len()))).collect())
+    }
+
+    /// Whether anything that was there at that moment still is.
+    pub fn has_any_of(&self, then: &Moment) -> bool {
+        let same = |(p, t): (&Option<Part>, &(u64, usize))| p.as_ref().is_some_and(|p| p.id == t.0);
+        self.parts.iter().zip(&then.0).any(same)
     }
 
     /// Whether this payload was there already. A payload that changes gets a new place.

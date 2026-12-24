@@ -198,7 +198,7 @@ impl Token {
         if let Some((collection, filter)) = &self.exists {
             let gone = |_| ApiError::Forbidden("the collection that this token depends on is missing".into());
             let c = db.get(collection).map_err(gone)?;
-            if c.inner.read().scan(None, Some(&[filter])).next().is_none() {
+            if c.read().scan(None, Some(&[filter]), 1).is_empty() {
                 return Err(ApiError::Unauthorized("the point that this token depends on is missing".into()));
             }
         }

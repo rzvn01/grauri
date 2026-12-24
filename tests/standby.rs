@@ -30,7 +30,7 @@ fn vector(i: u64) -> Vec<f32> {
 }
 
 fn count(db: &Db) -> usize {
-    db.get("c").map_or(0, |c| c.inner.read().len())
+    db.get("c").map_or(0, |c| c.parts[0].read().len())
 }
 
 fn wait(what: &str, done: impl Fn() -> bool) {
@@ -68,7 +68,7 @@ fn a_damaged_cache_stops_neither_a_standby_nor_a_change() {
     put(&leader, 3000..3001);
     wait("the standby goes on", || count(&standby) == 3001 && bits(&standby).contains("binary"));
     let c = standby.get("c").unwrap();
-    let inner = c.inner.read();
+    let inner = c.parts[0].read();
     let none = Default::default();
     let q = Vector::Dense(vector(7));
     let hits = inner.search("", &q, 3, &inner.allowed(None, &none, None), SearchParams::default()).unwrap();

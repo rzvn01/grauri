@@ -99,7 +99,7 @@ fn settings_that_need_nothing_are_always_accepted() {
     db.change_settings("c", &json!({"metadata": {"a": 1}})).unwrap();
     db.change_settings("c", &json!({"vectors": {"": {"on_disk": true}}})).unwrap();
     let c = db.get("c").unwrap();
-    assert!(c.inner.read().compressed(""));
+    assert!(c.parts[0].read().compressed(""));
     // The other way round, more is needed.
     let back = json!({"vectors": {"": {"on_disk": false}}});
     while memory::short(0).is_none() {
