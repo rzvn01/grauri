@@ -6,7 +6,7 @@ All settings are in [settings.md](settings.md), differences to Qdrant in [compat
 
 NFS differs from a local disk in three ways: writes can be lost between the client's memory and the server, two machines can open the same files, and writing through memory maps fails without an error. Grauri is built around these.
 
-1. A write goes to an append-only log and is synced. Writes that arrive together are synced together.
+1. A write goes to an append-only log and is synced. Writes that arrive together are synced together, also those of one collection. They become visible in the order of the log, each once it is durable. A change that depends on stored points (changes of payloads and vectors, deletions, conditional writes) waits until those before it are visible; writing whole points does not wait.
 2. After the sync, Grauri reads the file `OWNER` again, directly from the server: a copy in the memory of the NFS client can be outdated. If another instance has taken over, the write is refused and the process stops. Only then is the write acknowledged.
 3. When the log reaches 64 MiB, its changes are written as an immutable, sorted segment. Segments of similar size are merged in the background while writes go on; the result then takes their place in one step.
 4. A manifest lists the current segments and the log. Each version is created with a hard link, which fails on the server if that version exists, so two instances can never both publish. The versions before the last eight are removed, so an instance that publishes also checks that no later version exists. Otherwise one that stood still for long could publish an old version again.
@@ -311,7 +311,8 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 | Test | What it checks |
 | --- | --- |
-| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change |
+| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`, which uses the ports 8500 to 8503, or four others from `ORDER_PORT` on) |
+| `src/bin/writes` | Speed of writes through the server for several numbers of clients, points and collections, with two versions in turns. `GRAURI_SYNC_DELAY_MS` makes each sync of a server so much slower, as on a remote storage |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
 | `tests/nfs/failover.py` | Two servers on two NFS clients. Kills, stops, freezes and disconnects the leader while clients write and search |
