@@ -640,7 +640,9 @@ impl Writer {
     }
 
     fn check_owner(&self) -> Result<()> {
-        if fsio::read_fresh(&self.dir.join("OWNER"))? == self.manifest.token.as_bytes() {
+        let (path, token) = (self.dir.join("OWNER"), self.manifest.token.as_bytes());
+        // Giving up is final, so that needs the thorough way of reading.
+        if fsio::read_small(&path)? == token || fsio::read_fresh(&path)? == token {
             Ok(())
         } else {
             Err(Error::Fenced)
@@ -864,7 +866,7 @@ impl Manifest {
 }
 
 pub(crate) fn owned_by(dir: &Path, token: &str) -> bool {
-    fsio::read_fresh(&dir.join("OWNER")).is_ok_and(|t| t == token.as_bytes())
+    fsio::read_small(&dir.join("OWNER")).is_ok_and(|t| t == token.as_bytes())
 }
 
 fn claim(dir: &Path, token: &str, only_new: bool) -> Result<Manifest> {

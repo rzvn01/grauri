@@ -47,7 +47,7 @@ impl Beat {
 
     /// None while there is no complete beat.
     pub fn read(dir: &Path) -> Option<Beat> {
-        serde_json::from_slice(&fsio::read_fresh(&dir.join("LEADER")).ok()?).ok()
+        serde_json::from_slice(&fsio::read_small(&dir.join("LEADER")).ok()?).ok()
     }
 }
 

@@ -57,7 +57,23 @@ pub fn read_fresh(path: &Path) -> io::Result<Vec<u8>> {
     read_from(path, 0)
 }
 
-/// The same, starting at `offset`.
+/// The same with a single request, for files that are read all the time. Large reads are split
+/// into many requests by the client, also behind the end of the file.
+pub fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    const SIZE: usize = 4096;
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) else {
+        return read_fresh(path);
+    };
+    let mut space = vec![0u8; 2 * SIZE];
+    let shift = space.as_ptr().align_offset(SIZE);
+    let buf = &mut space[shift..][..SIZE];
+    match file.read_at(buf, 0) {
+        Ok(n) if n < SIZE => Ok(buf[..n].to_vec()),
+        _ => read_fresh(path),
+    }
+}
+
+/// Like `read_fresh`, starting at `offset`.
 pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     let direct = OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path);
     let file = match direct {
