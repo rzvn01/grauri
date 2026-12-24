@@ -241,14 +241,18 @@ Segments never change, so only those that the bucket does not have are uploaded.
 | --- | --- |
 | `POST /backups` | Makes a backup now |
 | `GET /backups` | Lists the backups with their collections and number of points, the last check, and from when (`moment`) to when (`until`) a time can be restored |
+| `GET /backups/running` | Tells whether a backup, a check or a restore is running now |
 | `POST /backups/check` | Checks the newest backup now, or another one with `{"backup": "<name>"}` |
 | `POST /backups/restore` with `{"backup": "latest"}` | Restores everything, for example into a new, empty installation |
 | the same with `"collection": "docs"` | Restores one collection |
 | `{"time": "2026-01-31T10:00:00Z"}` instead of `backup` | Restores that time, see [below](#restoring-a-chosen-time) |
 | `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
 | `"replace": true` | Replaces collections that exist. Without it, the request is refused |
+| `POST /backups/restore/preview` with `backup` or `time` | Changes nothing. Names the backup that would be used and the `collections` it would bring back, or says why it cannot be done, with the nearest possible times |
 
-Instead of `latest`, use a name from the list. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. A restore needs free space in the cache directory for the whole backup.
+Instead of `latest`, use a name from the list. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. A restore needs free space in the cache directory for the whole backup. Only one runs at a time.
+
+The dashboard does the same under **Backups**: it lists the backups with the result of their last check, makes and checks backups, and shows which times can be restored. A restore takes a backup or a time and then shows which collections it has and which of them exist now. Those are kept, and a copy with another name is restored next to them, unless you choose to replace them. Then a second step names what will be deleted and has to be confirmed. Aliases come back only with a restore of all collections under their own names. Editors can make and check backups there, administrators can restore.
 
 To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
 
@@ -379,7 +383,7 @@ IDF and BM25 statistics are counted from the visible points for every request, w
 
 ## Dashboard
 
-`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, tells why a point is missing from a result, and handles snapshots, backups, users and API keys. It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
+`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, tells why a point is missing from a result, and handles snapshots, [backups](#backups), users and API keys with their [rules for documents](../SECURITY.md#only-some-documents-of-a-collection). It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
 
 The first sign-in uses the API key of the server. Then add users: each gets a role and a temporary password. See [Security](../SECURITY.md#users-and-api-keys).
 
