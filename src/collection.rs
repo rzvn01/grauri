@@ -1279,7 +1279,10 @@ impl Inner {
         let few = matches!(allowed, Allowed::Few(_));
         let start = if few || p.complete || self.scans(d, k, p) { 0 } else { d.indexed };
         if start > 0 {
-            let ef = p.ef.unwrap_or(d.params.ef_construct.max(SEARCH_EF)).max(k);
+            // Several parts find more together, so each may look less far. Measured with 2 to 16
+            // parts, this finds more than an undivided index, for less than twice the work.
+            let usual = d.params.ef_construct.max(SEARCH_EF) as f64 / (self.share as f64).sqrt();
+            let ef = p.ef.unwrap_or(usual.ceil() as usize).max(k);
             let mask = match allowed {
                 Allowed::Check(_, _, Some(l)) if l.rare => Some(&l.mask),
                 _ => None,
@@ -1547,8 +1550,10 @@ impl Inner {
     pub fn index_reserve(&mut self) -> bool {
         let total = self.slots.len();
         let mut any = false;
+        // What waits is compared one by one, so it counts for all parts together.
+        let more = INDEX_FROM / 4 / self.share;
         for d in self.dense.values_mut().filter(|d| d.params.m > 0) {
-            if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= INDEX_FROM / 4) {
+            if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= more) {
                 d.graph.grow(total);
                 any = true;
             }
