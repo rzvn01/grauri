@@ -453,6 +453,29 @@ def leaders():
     print("leaders: one chain over all changes of the lead")
 
 
+def watch():
+    """A standby knows too that the leader is busy with a backup."""
+    data = tempfile.mkdtemp(dir=root)
+    for n in (0, 1):
+        server(n, "watch", data, between=True, GRAURI_ADVERTISE="127.0.0.1", GRAURI_TAKEOVER_SECONDS="2")
+    create(0, "docs")
+    put(0, "docs", [{"id": 1, "vector": [1, 1]}])
+    backup(0)
+    now = lambda: [call(n, "GET", "/backups/running") for n in (0, 1)]
+    assert now() == [{"backup": False, "check": False, "restore": False}] * 2, now()
+    Between.slow = 3
+    work = threading.Thread(target=call, args=(0, "POST", "/backups/check", {}))
+    work.start()
+    time.sleep(1.5)
+    seen = now()
+    Between.slow = 0
+    work.join()
+    assert [s["check"] for s in seen] == [True, True], seen
+    assert call(0, "GET", "/backups") == call(1, "GET", "/backups")
+    stop(0), stop(1)
+    print("watch: a standby tells what the leader does")
+
+
 def fork():
     """The data directory goes back to an older copy. Its new history is another one."""
     data = server(0, "fork", GRAURI_BACKUP_LOG_SECONDS="5")
@@ -689,7 +712,7 @@ def schedule():
 
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-for part in [proof, versions, times, leaders, fork, outage, disk, cleaning, busy, schedule]:
+for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule]:
     if part.__name__ in os.environ.get("ONLY", part.__name__).split(","):
         part()
 print("restore ok")
