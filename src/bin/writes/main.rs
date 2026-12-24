@@ -1,11 +1,13 @@
 //! Speed of writes through the server.
 //!
 //! usage: writes <address>[,<address>...] [clients=1,4,16] [points=1,100,1000] [collections=1,8]
-//!               [what=upsert,payload] [seconds=5] [rounds=1] [dimensions=384]
+//!               [searches=0] [stored=0] [what=upsert,payload] [seconds=5] [rounds=1] [dimensions=384]
 //!
 //! With several servers, for example an old and a new version, each round asks all of them one
 //! after the other, and the first one is what the others are compared with. `upsert` writes new
-//! points, `payload` changes the payload of points that exist. All of it goes into collections
+//! points, `payload` changes the payload of points that exist. `searches` is how many clients
+//! search meanwhile, one after the other; every search compares all points, so with `stored`
+//! points in each collection before the start, it takes longer. All of it goes into collections
 //! `writes-<n>`, which are removed again. The search index is off, because building it would
 //! use the processors. GRAURI_API_KEY is the key.
 mod http;
@@ -37,6 +39,8 @@ struct Load<'a> {
     clients: usize,
     points: usize,
     collections: usize,
+    searches: usize,
+    stored: usize,
     payload: bool,
     time: Duration,
     vectors: &'a [String],
@@ -88,6 +92,20 @@ impl Load<'_> {
         times
     }
 
+    /// Searches of one client. Returns how many there were.
+    fn search(&self, number: usize, stop: &AtomicBool, start: &std::sync::Barrier) -> usize {
+        let mut http = Http::new(self.address, PATIENCE);
+        let path = format!("/collections/writes-{}/points/search", number % self.collections);
+        start.wait();
+        let mut count = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let v = &self.vectors[count % self.vectors.len()];
+            self.must(&mut http, "POST", &path, &format!(r#"{{"vector":[{v}],"limit":10}}"#));
+            count += 1;
+        }
+        count
+    }
+
     /// Points per second.
     fn run(&self) -> f64 {
         let mut http = Http::new(self.address, PATIENCE);
@@ -99,13 +117,26 @@ impl Load<'_> {
                 r#"{{"vectors":{{"size":{dimensions},"distance":"Dot"}},"hnsw_config":{{"m":0}}}}"#
             );
             self.must(&mut http, "PUT", &path, &config);
+            // Ids that no client uses.
+            let first = self.clients << 32;
+            for from in (first..first + self.stored).step_by(500) {
+                let ids = from..(from + 500).min(first + self.stored);
+                self.must(&mut http, "PUT", &format!("{path}/points?wait=true"), &self.upsert(ids));
+            }
         }
-        let (stop, start) = (AtomicBool::new(false), std::sync::Barrier::new(self.clients + 1));
-        let (mut times, took) = std::thread::scope(|s| {
+        let all = self.clients + self.searches + 1;
+        let (stop, start) = (AtomicBool::new(false), std::sync::Barrier::new(all));
+        let (mut times, searches, took) = std::thread::scope(|s| {
             let all: Vec<_> = (0..self.clients)
                 .map(|n| {
                     let (stop, start) = (&stop, &start);
                     s.spawn(move || self.client(n, stop, start))
+                })
+                .collect();
+            let searches: Vec<_> = (0..self.searches)
+                .map(|n| {
+                    let (stop, start) = (&stop, &start);
+                    s.spawn(move || self.search(n, stop, start))
                 })
                 .collect();
             start.wait();
@@ -113,7 +144,9 @@ impl Load<'_> {
             std::thread::sleep(self.time);
             stop.store(true, Ordering::Relaxed);
             let times: Vec<_> = all.into_iter().flat_map(|t| t.join().expect("a client failed")).collect();
-            (times, begin.elapsed())
+            let took = begin.elapsed();
+            let searches: usize = searches.into_iter().map(|t| t.join().expect("a search failed")).sum();
+            (times, searches, took)
         });
         (0..self.collections)
             .for_each(|n| self.must(&mut http, "DELETE", &format!("/collections/writes-{n}"), ""));
@@ -121,11 +154,12 @@ impl Load<'_> {
         let at = |percent: usize| times[(times.len() * percent / 100).min(times.len() - 1)].as_secs_f64() * 1e3;
         let speed = (times.len() * self.points) as f64 / took.as_secs_f64();
         println!(
-            "  {:22} {speed:9.0} points/s {:7.0} requests/s, median {:6.2} ms, 99 % {:6.2} ms",
+            "  {:22} {speed:9.0} points/s {:7.0} requests/s, median {:6.2} ms, 99 % {:6.2} ms, {:.0} searches/s",
             self.address,
             times.len() as f64 / took.as_secs_f64(),
             at(50),
-            at(99)
+            at(99),
+            searches as f64 / took.as_secs_f64()
         );
         speed
     }
@@ -139,7 +173,9 @@ fn middle(all: &[f64]) -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let known = ["clients", "points", "collections", "what", "seconds", "rounds", "dimensions"];
+    let known = [
+        "clients", "points", "collections", "searches", "stored", "what", "seconds", "rounds", "dimensions",
+    ];
     let right = |a: &String| a.split_once('=').is_some_and(|(k, _)| known.contains(&k));
     if args.is_empty() || !args[1..].iter().all(right) {
         fail(format!("usage: writes <address>[,<address>...] [{}=...]", known.join("=...] [")));
@@ -151,6 +187,7 @@ fn main() {
     let numbers = |name: &str, default: &str| -> Vec<usize> {
         let read = |v: String| match v.parse() {
             Ok(n) if n > 0 => n,
+            Ok(0) if ["searches", "stored"].contains(&name) => 0,
             _ => fail(format!("{name} must be numbers above 0")),
         };
         given(name, default).into_iter().map(read).collect()
@@ -158,6 +195,7 @@ fn main() {
     let servers: Vec<&str> = args[0].split(',').collect();
     let (seconds, rounds) = (numbers("seconds", "5")[0], numbers("rounds", "1")[0]);
     let vectors = vectors(numbers("dimensions", "384")[0]);
+    let stored = numbers("stored", "0")[0];
     let mut table = Vec::new();
     for what in given("what", "upsert") {
         if !["upsert", "payload"].contains(&&what[..]) {
@@ -165,10 +203,11 @@ fn main() {
         }
         for &collections in &numbers("collections", "1,8") {
             for &points in &numbers("points", "1,100,1000") {
-                for &clients in &numbers("clients", "1,4,16") {
-                    let name = format!(
-                        "{what}, {collections} collections, {clients} clients, {points} points each"
-                    );
+                let both = |clients: usize| {
+                    numbers("searches", "0").into_iter().map(move |searches| (clients, searches))
+                };
+                for (clients, searches) in numbers("clients", "1,4,16").into_iter().flat_map(both) {
+                    let name = format!("{what}, {collections} collections, {clients} clients, {points} points each, {searches} searches");
                     println!("{name}");
                     let mut speeds = vec![Vec::new(); servers.len()];
                     for round in 0..rounds {
@@ -178,7 +217,17 @@ fn main() {
                             let time = Duration::from_secs(seconds as u64);
                             let (address, payload) = (servers[i], what == "payload");
                             let vectors = &vectors[..];
-                            let load = Load { address, clients, points, collections, payload, time, vectors };
+                            let load = Load {
+                                address,
+                                clients,
+                                points,
+                                collections,
+                                searches,
+                                stored,
+                                payload,
+                                time,
+                                vectors,
+                            };
                             speeds[i].push(load.run());
                         }
                     }
