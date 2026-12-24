@@ -18,7 +18,8 @@ binary = lambda e: m.BinaryQuantization(binary=m.BinaryQuantizationConfig(encodi
 product = lambda c: m.ProductQuantization(product=m.ProductQuantizationConfig(compression=c))
 turbo = lambda b: m.TurboQuantization(turbo=m.TurboQuantQuantizationConfig(bits=b)) if hasattr(m, "TurboQuantQuantizationConfig") else None
 kinds = {"none": (None, None, 0.97), "int8": (Q, None, 0.97), "product x8": (product("x8"), None, 0.97), "two bits": (binary("two_bits"), None, 0.95), "one bit": (binary("one_bit"), None, 0.9),
-         "product x32": (product("x32"), None, 0.9), "float16": (None, "float16", 0.97), "uint8": (None, "uint8", 0.97), "uint8 int8": (Q, "uint8", 0.97), "uint8 x8": (product("x8"), "uint8", 0.97), "uint8 1 bit": (binary("one_bit"), "uint8", 0.9)}
+         "product x32": (product("x32"), None, 0.9), "float16": (None, "float16", 0.97), "uint8": (None, "uint8", 0.97), "uint8 int8": (Q, "uint8", 0.97), "uint8 x8": (product("x8"), "uint8", 0.97), "uint8 1 bit": (binary("one_bit"), "uint8", 0.9),
+         "on disk": ("disk", None, 0.98), "uint8 on disk": ("disk", "uint8", 0.98)}
 bad = 0
 for metric in os.environ.get("METRICS", "Cosine Euclid Dot").split():
     for name, (q, kind, least) in kinds.items():
@@ -33,7 +34,8 @@ for metric in os.environ.get("METRICS", "Cosine Euclid Dot").split():
         time.sleep(0.7)
         rss = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 / 1e6
         before = rss()
-        c.create_collection("c", vectors_config=m.VectorParams(size=DIM, distance=metric, datatype=kind), quantization_config=q, hnsw_config=m.HnswConfigDiff(full_scan_threshold=10))
+        disk, q = q == "disk", None if q == "disk" else q
+        c.create_collection("c", vectors_config=m.VectorParams(size=DIM, distance=metric, datatype=kind, on_disk=disk or None), quantization_config=q, hnsw_config=m.HnswConfigDiff(full_scan_threshold=10))
         t = time.time()
         for i in range(0, N, 2000):
             c.upsert("c", m.Batch(ids=list(range(i, min(N, i + 2000))), vectors=rows[i:i + 2000].tolist()), wait=True)

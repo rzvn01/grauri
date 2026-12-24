@@ -80,6 +80,37 @@ try:
         check(n, standby, f"after takeover {turn}")
         leader, standby = standby, leader
     print(f"pairs: 6 takeovers, {n} points", flush=True)
+    [kill(p) for p in (7870, 7872)]
+    # Vectors on disk keep the codes that they had, until somebody asks for the present ones.
+    root, D = tempfile.mkdtemp(), "/collections/d"
+    vector = lambda i: [(i * 7 + k) % 23 - 11 for k in range(128)]
+    codes = lambda: next(w["message"] for w in call("GET", D)[1]["result"]["warnings"] if "on_disk" in w["message"])
+
+    def same(what):
+        for i in (0, 1500, 2999):
+            r = call("POST", D + "/points/search", {"vector": vector(i), "limit": 1, "with_vector": True})
+            assert r[0] == 200 and r[1]["result"][0]["vector"] == vector(i), (what, i, r)
+
+    start(old, 7870, root, False)
+    before = [int(x) for x in call("GET", "/")[1]["build"].split(".")[:2]]
+    assert call("PUT", D, {"vectors": {"size": 128, "distance": "Euclid", "on_disk": True}})[0] == 200
+    assert call("PUT", D + "/points?wait=true", {"points": [{"id": i, "vector": vector(i)} for i in range(3000)]})[0] == 200
+    kill(7870)
+    start(new, 7870, root, False)
+    assert before > [0, 11] or "8 bits" in codes() and "again" in codes(), codes()
+    same("new version")
+    assert call("PATCH", D, {"vectors": {"": {"on_disk": True}}})[0] == 200
+    for _ in range(2):
+        assert "2 bits" in codes() and "again" not in codes(), codes()
+        same("other codes")
+        kill(7870)
+        start(new, 7870, root, False)
+    kill(7870)
+    for binary in (old, new):
+        start(binary, 7870, root, False)
+        same("back and forth")
+        kill(7870)
+    print("vectors on disk: the same after every change", flush=True)
     print("versions ok")
 finally:
     [s.kill() for s in servers.values()]
