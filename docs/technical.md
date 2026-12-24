@@ -311,8 +311,8 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 | Test | What it checks |
 | --- | --- |
-| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`, which uses the ports 8500 to 8503, or four others from `ORDER_PORT` on) |
-| `src/bin/writes` | Speed of writes through the server for several numbers of clients, points and collections, with two versions in turns. `GRAURI_SYNC_DELAY_MS` makes each sync of a server so much slower, as on a remote storage |
+| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`). More writes than threads at a storage that stands still (`tests/waiting.rs`). The last two use the ports 8500 to 8505, or six others from `ORDER_PORT` on |
+| `src/bin/writes` | Speed of writes through the server for several numbers of clients, points and collections, also while others search, with two versions in turns. `GRAURI_SYNC_DELAY_MS` makes each sync of a server so much slower, as on a remote storage |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
 | `tests/nfs/failover.py` | Two servers on two NFS clients. Kills, stops, freezes and disconnects the leader while clients write and search |

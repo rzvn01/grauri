@@ -370,8 +370,6 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         Ok(b) => b,
         Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
     };
-    // The rights may have changed while the body arrived.
-    let who = app.keys.check(&app.db, &headers);
     // Every value takes 32 bytes or more in memory, however short its text is.
     let values = bytes.iter().filter(|b| matches!(b, b',' | b'[' | b'{')).count();
     if values > if limit == app.limit { 8_000_000 } else { 1_000_000 } {
@@ -387,8 +385,12 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         Ok(s) => s,
         Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
     };
+    let turn = limits::change(reads).await;
+    // The rights may have changed while the body arrived, or while others were in front.
+    let who = app.keys.check(&app.db, &headers);
     let work = app.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
         let body = match bytes.is_empty() {
             true => Value::Null,
             false => serde_json::from_slice(&bytes)
@@ -698,6 +700,7 @@ fn main() {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // A thread that ends gives back the memory that it kept.
     runtime.enable_all().thread_keep_alive(std::time::Duration::from_secs(3));
+    runtime.max_blocking_threads(limits::THREADS);
     runtime.build().unwrap_or_else(|e| fail(format!("cannot start: {e}"), 2)).block_on(run())
 }
 

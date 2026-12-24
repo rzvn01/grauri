@@ -189,6 +189,25 @@ pub fn weight(v: &serde_json::Value) -> usize {
     }
 }
 
+/// Threads for requests and everything else that waits.
+pub const THREADS: usize = 1024;
+
+/// Changes that are carried out at the same time. Each keeps a thread, and if the storage stands
+/// still, all of them do. With standbys, a look at `OWNER` follows each one and waits for the same
+/// storage, so together they take half of the threads at most. The other half is for searches,
+/// metrics and the rest, as many as if there were no changes. More at the same time would not be
+/// faster: 256 writes that share a sync of 10 ms are 25,600 in a second.
+static CHANGES: Semaphore = Semaphore::const_new(THREADS / 4);
+
+/// Waits until one more change may begin. To be kept until it has ended, also if nobody waits
+/// for its answer any more.
+pub async fn change(reads: bool) -> Option<SemaphorePermit<'static>> {
+    if reads {
+        return None;
+    }
+    CHANGES.acquire().await.ok()
+}
+
 /// Bodies of readers that are being received, in KiB. They have a share of their own, so that
 /// they cannot hold up changes.
 static READS: Semaphore = Semaphore::const_new(128 << 10);

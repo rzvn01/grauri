@@ -66,15 +66,17 @@ impl Service {
         body: Json,
     ) -> Result<(Json, f64), Status> {
         let start = Instant::now();
-        let db = self.db.clone();
+        let (db, reads) = (self.db.clone(), only_reads(method, path));
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
         let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
         let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
         let need = NEED.try_with(|n| *n).unwrap_or(0);
+        let turn = limits::change(reads).await;
         let work = move || {
+            let _turn = turn;
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
             let done =
-                limits::run(only_reads(method, &path), || api::handle(&db, &who, method, &path, &args, body));
+                limits::run(reads, || api::handle(&db, &who, method, &path, &args, body));
             memory::done(need);
             done
         };

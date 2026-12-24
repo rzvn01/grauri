@@ -24,6 +24,12 @@ impl Http {
     /// Status and body of the answer. After an error it is unknown whether the request was
     /// carried out.
     pub fn send(&mut self, method: &str, path: &str, body: &str) -> io::Result<(u16, String)> {
+        self.begin(method, path, body)?;
+        self.finish()
+    }
+
+    /// Sends a request without waiting for its answer.
+    pub fn begin(&mut self, method: &str, path: &str, body: &str) -> io::Result<()> {
         let mut stream = match self.stream.take() {
             Some(s) => s,
             None => {
@@ -44,8 +50,14 @@ impl Http {
         request += "\r\n";
         request += body;
         stream.get_mut().write_all(request.as_bytes())?;
-        let answer = read(&mut stream)?;
         // A connection that had an error is not used again.
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> io::Result<(u16, String)> {
+        let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
+        let answer = read(&mut stream)?;
         self.stream = Some(stream);
         Ok(answer)
     }
