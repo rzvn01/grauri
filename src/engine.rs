@@ -679,10 +679,19 @@ impl Writer {
             #[cfg(test)]
             tests::pause(&halt);
             let file = dir.join(&to);
-            let mut out = SegmentWriter::create(&dir, &to)?;
+            let (mut out, mut written) = (SegmentWriter::create(&dir, &to)?, 0);
             let done = merged(&dir, &parts, &Delta::new(), &mut |k, v| {
                 if halt.load(Ordering::Relaxed) {
                     return Err(Error::Stopped("the merge is not needed".into()));
+                }
+                written += v.as_ref().map_or(0, |v| k.len() + v.len()) as u64;
+                if written >= 8 << 20 {
+                    written = 0;
+                    let (free, total) = fsio::room(&dir)?;
+                    // Writes need what is left more than this does.
+                    if free < fsio::reserve(total) / 2 {
+                        return Err(Error::Io("there is too little room".into()));
+                    }
                 }
                 match v {
                     // Deletions matter only while an older segment can hold the key.
@@ -968,11 +977,13 @@ fn cost(sizes: &[u64]) -> u64 {
 
 /// Whether merging all segments fits now, but soon not any more. Points that are written again
 /// and again would then fill the disk with their old versions, which only that removes. It has
-/// to be worth it: much must have been written since the oldest segment was made.
+/// to be worth it: something must have been written since the oldest segment was made.
 fn is_last_chance(sizes: &[u64], spare: u64, flush: u64) -> bool {
     let [oldest, newer @ ..] = sizes else { return false };
     let all = cost(sizes);
-    newer.iter().sum::<u64>() > oldest / 2 && all <= spare && all + 5 * flush > spare
+    // Merges take longer with more data, and this has to wait for the one that runs.
+    let soon = (5 * flush).max(all / 4);
+    newer.iter().sum::<u64>() > oldest / 8 && all <= spare && all + soon > spare
 }
 
 /// Index of the first segment to merge, up to the newest one. Merging only newer segments of
@@ -1436,6 +1447,8 @@ mod tests {
             (&[100, 64], 150, false),
             // Hardly anything is new.
             (&[1000, 64], 1300, false),
+            (&[1000, 200], 1500, true),
+            (&[1000, 200], 2000, false),
             (&[100], 150, false),
             (&[], 0, false),
         ] {
