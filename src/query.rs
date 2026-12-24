@@ -4,15 +4,16 @@ use crate::db::{Collection, Db};
 use crate::explain::Mode;
 use crate::filter::{parse_date, Filter};
 use crate::formula::Expr;
-use crate::limits::{at_most, borrow, spend, weight, HIT, POINT};
+use crate::limits::{at_most, borrow, spend, weight, Held, HIT, POINT};
 use crate::packed::View;
 pub use crate::parts::Scored;
 use crate::parts::{by_score, Blend, Candidates, Key, Order, Parts, Scope, Search, Stored, What};
-use crate::parts::{ENTRY, SCORED};
+use crate::parts::{ENTRY, SCORED, TOGETHER};
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -40,9 +41,6 @@ pub struct Shape {
     payload: Value,
     vector: Value,
 }
-
-/// So many points are looked at together.
-const TOGETHER: usize = 256;
 
 impl Shape {
     pub fn new(v: &Value, payload_default: bool) -> Shape {
@@ -205,43 +203,70 @@ fn each_example(query: &mut Value, f: &mut dyn FnMut(&mut Value) -> ApiResult<()
 pub struct Named {
     /// No level returns them.
     pub ids: HashSet<PointId>,
-    vectors: HashMap<String, HashMap<PointId, Stored>>,
+    /// By name, and how often each one is still asked for. The last one takes it away, so that it
+    /// is not in memory twice.
+    vectors: RefCell<HashMap<String, HashMap<PointId, (usize, Stored)>>>,
+    _held: Option<Held>,
 }
 
 impl Named {
     pub fn new(parts: &Parts, body: &Value) -> ApiResult<Named> {
-        fn find(body: &Value, out: &mut HashMap<String, HashSet<PointId>>) -> ApiResult<()> {
+        fn find(body: &Value, out: &mut HashMap<String, HashMap<PointId, usize>>) -> ApiResult<()> {
             let q = &body["query"];
             // Plain vectors, the usual case, name no points.
             if !q.is_array() && !q["nearest"].is_array() {
                 let from = body["lookup_from"]["vector"].as_str().or(body["using"].as_str());
-                let mut ids = HashSet::new();
+                let mut ids = Vec::new();
                 each_example(&mut q.clone(), &mut |v| {
                     ids.extend(PointId::parse(v).ok());
                     Ok(())
                 })?;
                 if !ids.is_empty() {
-                    out.entry(from.unwrap_or("").to_string()).or_default().extend(ids);
+                    let all = out.entry(from.unwrap_or("").to_string()).or_default();
+                    ids.into_iter().for_each(|id| *all.entry(id).or_default() += 1);
                 }
             }
             parts_of(body).into_iter().try_for_each(|p| find(p, out))
         }
         let mut all = HashMap::new();
         find(body, &mut all)?;
-        let mut out = Named { ids: HashSet::new(), vectors: HashMap::new() };
-        for (name, ids) in all {
-            let ids: Vec<PointId> = ids.into_iter().collect();
-            let found = parts.examples(&ids, &name);
-            out.vectors.insert(name, ids.iter().copied().zip(found).collect());
-            out.ids.extend(ids);
+        let total: usize = all.values().map(HashMap::len).sum();
+        let _held = borrow(3 * total * ENTRY);
+        let (mut names, mut vectors) = (HashSet::new(), HashMap::new());
+        for (name, uses) in all {
+            let ids: Vec<PointId> = uses.keys().copied().collect();
+            let mut own = HashMap::new();
+            for some in ids.chunks(TOGETHER) {
+                let (found, _held) = parts.examples(some, &name);
+                spend(found.iter().map(Stored::weight).sum());
+                own.extend(some.iter().zip(found).map(|(id, v)| (*id, (uses[id], v))));
+            }
+            vectors.insert(name, own);
+            names.extend(ids);
         }
-        Ok(out)
+        Ok(Named { ids: names, vectors: vectors.into(), _held })
     }
 
-    /// The vector of a point that serves as an example.
+    /// The vector of a point that serves as an example. It is counted already.
     fn vector(&self, parts: &Parts, id: PointId, name: &str) -> ApiResult<Vector> {
-        let found = self.vectors.get(name).and_then(|v| v.get(&id)).cloned();
-        parts.example(id, name, found.unwrap_or(Stored::NoPoint))
+        let known = {
+            let mut all = self.vectors.borrow_mut();
+            all.get_mut(name).and_then(|own| match own.get_mut(&id)? {
+                (left @ 2.., v) => {
+                    *left -= 1;
+                    spend(v.weight());
+                    Some(v.clone())
+                }
+                _ => own.remove(&id).map(|x| x.1),
+            })
+        };
+        // An explanation asks again, and an unusual form of a query may hide an example.
+        let found = known.unwrap_or_else(|| {
+            let v = parts.vector(id.into(), name);
+            spend(v.weight());
+            v
+        });
+        parts.example(id, name, found)
     }
 }
 
@@ -272,16 +297,25 @@ pub fn look_up<'a>(db: &Db, own: &str, body: &'a Value) -> ApiResult<Cow<'a, Val
         let other = db.get(name)?;
         body["lookup_from"] = Value::Null;
         let mut ids = Vec::new();
-        each_example(&mut body["query"], &mut |v| {
+        // The mistakes of the points before this one come first.
+        let mut wrong = each_example(&mut body["query"], &mut |v| {
             ids.push(PointId::parse(v)?);
             Ok(())
-        })?;
+        })
+        .err();
         let parts = other.read();
-        let found = parts.examples(&ids, &using);
-        let mut found = ids.into_iter().zip(found);
+        let mut left = ids.chunks(TOGETHER);
+        let (mut now, mut _held) = (Vec::new().into_iter(), None);
         each_example(&mut body["query"], &mut |v| {
-            let (id, found) = found.next().expect("the same examples as before");
-            let found = parts.example(id, &using, found)?;
+            if now.len() == 0 {
+                let Some(some) = left.next() else {
+                    return Err(wrong.take().expect("only a mistake ends the list early"));
+                };
+                let (found, held) = parts.examples(some, &using);
+                (now, _held) = (some.iter().zip(found).collect::<Vec<_>>().into_iter(), held);
+            }
+            let (id, found) = now.next().expect("a piece is never empty");
+            let found = parts.example(*id, &using, found)?;
             spend(8 * found.weight());
             *v = found.json();
             Ok(())
@@ -386,9 +420,12 @@ impl<'a> Request<'a> {
     }
 
     fn examples(&self, list: &Value) -> ApiResult<Vec<Vector>> {
-        let one = |v| {
+        let one = |v: &Value| {
+            let named = v.is_u64() || v.is_string();
             let mut v = [(self.using.clone(), self.resolve(v)?)];
-            spend(v[0].1.weight());
+            if !named {
+                spend(v[0].1.weight());
+            }
             self.parts.settings().prepare(&mut v)?;
             let [(_, v)] = v;
             Ok(v)
@@ -538,14 +575,14 @@ impl<'a> Request<'a> {
             Value::Object(o) if o.contains_key("recommend") => {
                 let r = &o["recommend"];
                 if let Some(kind @ ("best_score" | "sum_scores")) = r["strategy"].as_str() {
-                    let positive = self.examples(&r["positive"])?;
-                    let negative = self.examples(&r["negative"])?;
-                    if positive.is_empty() && negative.is_empty() {
+                    let mut examples = self.examples(&r["positive"])?;
+                    let n = examples.len();
+                    examples.extend(self.examples(&r["negative"])?);
+                    if examples.is_empty() {
                         return Err(bad("recommend needs at least one example"));
                     }
-                    let n = positive.len();
                     let blend = if kind == "best_score" { Blend::Best(n) } else { Blend::Sum(n) };
-                    return self.ranked([positive, negative].concat(), take, &scope, blend);
+                    return self.ranked(examples, take, &scope, blend);
                 }
                 if !matches!(r["strategy"].as_str(), None | Some("average_vector")) {
                     return Err(bad("unknown recommend strategy"));

@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 /// Every search visits all parts, so many of them cost much.
 const MOST: usize = 32;
 /// So many points are put together at the same time.
-const TOGETHER: usize = 256;
+pub const TOGETHER: usize = 256;
 
 /// Collections are only divided with `GRAURI_DIVIDE`, because the parts still share one log and
 /// one process, so users would gain nothing from them. 1 divides collections with a
@@ -287,6 +287,16 @@ pub enum Stored {
     NoPoint,
     NoVector,
     Here(Vector),
+}
+
+impl Stored {
+    pub fn weight(&self) -> usize {
+        if let Stored::Here(v) = self {
+            v.weight()
+        } else {
+            0
+        }
+    }
 }
 
 /// Values and how many points have them, by their text.
@@ -809,16 +819,13 @@ impl<'a> Parts<'a> {
         self.vectors(&[k], name).pop().unwrap_or(Stored::NoPoint)
     }
 
-    /// The vectors of points that a request names as examples.
-    pub fn examples(&self, ids: &[PointId], name: &str) -> Vec<Stored> {
-        let mut out = Vec::with_capacity(ids.len().min(TOGETHER));
-        for some in ids.chunks(TOGETHER) {
-            let keys: Vec<Key> = some.iter().map(|id| (*id).into()).collect();
-            let found = self.vectors(&keys, name);
-            spend(found.iter().map(|v| if let Stored::Here(v) = v { v.weight() } else { 0 }).sum());
-            out.extend(found);
-        }
-        out
+    /// The vectors of a few points that a request names as examples. They count until the second
+    /// value is dropped.
+    pub fn examples(&self, ids: &[PointId], name: &str) -> (Vec<Stored>, Option<Held>) {
+        let keys: Vec<Key> = ids.iter().map(|id| (*id).into()).collect();
+        let found = self.vectors(&keys, name);
+        let held = borrow(found.iter().map(Stored::weight).sum());
+        (found, held)
     }
 
     /// Calls `f` for every hit with the values that can name its group.
