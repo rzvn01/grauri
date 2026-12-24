@@ -259,6 +259,18 @@ impl World {
         }
     }
 
+    /// Changes the settings and takes them back, for which no change of points may be on its way.
+    pub fn settings(&self, n: u64, c: &mut dyn Client) {
+        let index = json!({"field_name": "g", "field_schema": "integer"});
+        c.send("PUT", "collections/c/index?wait=true", &index);
+        let new = json!({"metadata": {"n": n}, "hnsw_config": {"m": 8 + n % 2}});
+        c.send("PATCH", "collections/c", &new);
+        let vector = json!({"dense": {"size": 1, "distance": "Dot"}});
+        c.send("PUT", "collections/c/vectors/extra?wait=true", &vector);
+        c.send("DELETE", "collections/c/vectors/extra?wait=true", &Value::Null);
+        c.send("DELETE", "collections/c/index/g?wait=true", &Value::Null);
+    }
+
     /// Looks at points while they change. Whatever it sees has to stay true.
     pub fn watch(&self, c: &mut dyn Client) {
         let _stop = Stop(self);

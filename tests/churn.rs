@@ -186,8 +186,12 @@ struct Work {
 
 fn churn(parts: usize, in_files: bool) {
     std::env::set_var("GRAURI_DIVIDE", "1");
+    // Many writes are on their way while slots move, and logs become segments.
+    std::env::set_var("GRAURI_SYNC_DELAY_MS", "2");
+    std::env::set_var("GRAURI_FLUSH_BYTES", "4000000");
     let dir = tempfile::tempdir().unwrap();
-    let db = &*Db::open(dir.path()).unwrap();
+    let opened = Db::open(dir.path()).unwrap();
+    let db = &*opened;
     let full = &Access::Full;
     let config = json!({"vectors": {"size": 8, "distance": "Euclid"}, "shard_number": parts,
         "on_disk_payload": in_files, "hnsw_config": {"full_scan_threshold": 1, "m": 8, "ef_construct": 40}});
@@ -224,7 +228,7 @@ fn churn(parts: usize, in_files: bool) {
     }
     let start = Instant::now();
     std::thread::scope(|s| {
-        for seed in 0..2 {
+        for seed in 0..6 {
             let (end, version) = (&end, &version);
             s.spawn(move || {
                 let _stop = Stop(end);
@@ -291,6 +295,40 @@ fn churn(parts: usize, in_files: bool) {
         start.elapsed()
     );
     assert!(checked.load(SeqCst) > 10_000);
+    let seen = everything(db);
+    drop((c, opened));
+    let again = Db::open(dir.path()).unwrap();
+    let found = everything(&again);
+    assert_eq!(found.1, seen.1, "the payload index does not fit the points");
+    assert!(found.0 == seen.0, "a restart finds other points");
+}
+
+/// All points as they are answered, and how many the filters find in each group.
+fn everything(db: &Db) -> (Vec<Value>, Vec<u64>) {
+    let full = &Access::Full;
+    let (mut points, mut from) = (Vec::new(), Value::Null);
+    loop {
+        let body = json!({"limit": 1000, "offset": from, "with_payload": true, "with_vector": true});
+        let mut page = send(db, full, "POST", "collections/c/points/scroll", body).unwrap();
+        for p in all(&page["points"]) {
+            check(p, None, None, false);
+        }
+        points.extend(all(&page["points"]).iter().cloned());
+        from = page["next_page_offset"].take();
+        if from.is_null() {
+            break;
+        }
+    }
+    let groups = |g: u64| {
+        let filter = json!({"must": [{"key": "g", "match": {"value": g}}]});
+        let body = json!({"filter": filter, "exact": true});
+        let count = send(db, full, "POST", "collections/c/points/count", body).unwrap();
+        let there = points.iter().filter(|p| p["payload"]["g"] == g).count() as u64;
+        assert_eq!(count["count"], there, "group {g}");
+        there
+    };
+    let groups = (0..GROUPS).map(groups).collect();
+    (points, groups)
 }
 
 #[test]

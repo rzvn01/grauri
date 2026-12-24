@@ -1,11 +1,14 @@
 //! Many clients change the same points at the same time. Afterwards the memory of the leader, a
 //! standby and a restart agree with each other and with every answer.
+use grauri::access::Access;
+use grauri::api;
 use grauri::db::Db;
 use grauri::ha::{Ha, Settings};
-use serde_json::{json, Value};
+use grauri::types::ApiError;
+use serde_json::json;
 use std::path::Path;
-use std::sync::atomic::Ordering::SeqCst;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 mod world;
@@ -21,10 +24,7 @@ fn interrupt(world: &World, db: &Arc<Db>) {
         if world.stopped() {
             return;
         }
-        let index = json!({"field_name": "g", "field_schema": "integer"});
-        c.send("PUT", "collections/c/index", &index);
-        c.send("PATCH", "collections/c", &json!({"metadata": {"n": n}, "hnsw_config": {"m": 8 + n % 2}}));
-        c.send("DELETE", "collections/c/index/g", &Value::Null);
+        world.settings(n, &mut c);
         let before: Vec<u64> = world.fields.iter().map(|f| f.load(SeqCst)).collect();
         let mut raw = Vec::new();
         db.export(Some("c"), &mut raw).unwrap();
@@ -46,11 +46,20 @@ fn join(dir: &Path, name: &str) -> Arc<Db> {
     Db::join(dir, Arc::new(ha), name).unwrap()
 }
 
+fn prepare() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Without a slow storage, hardly any writes would meet.
+        std::env::set_var("GRAURI_SYNC_DELAY_MS", "2");
+        // New logs, segments and merges all the time.
+        std::env::set_var("GRAURI_FLUSH_BYTES", "100000");
+        std::env::set_var("GRAURI_DIVIDE", "1");
+    });
+}
+
 #[test]
 fn leader_standby_and_restart_agree_with_every_answer() {
-    // Without a slow storage, hardly any writes would meet.
-    std::env::set_var("GRAURI_SYNC_DELAY_MS", "2");
-    std::env::set_var("GRAURI_DIVIDE", "1");
+    prepare();
     // The instances go on until the process ends, so the directories stay as long.
     let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
     for (dir, (seed, parts)) in dirs.iter().zip([(1, 1), (2, 1), (3, 8)]) {
@@ -79,4 +88,70 @@ fn leader_standby_and_restart_agree_with_every_answer() {
         let again = Db::open(dir.path()).unwrap();
         assert!(Direct(again).dump() == all, "a restart finds something else");
     }
+}
+
+/// Whoever writes before the replacement is lost with the old points, whoever writes after it is
+/// in the new collection, and nothing is in between.
+#[test]
+fn a_collection_is_replaced_while_others_write_to_it() {
+    prepare();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let mut c = Direct(db.clone());
+    c.send("PUT", "collections/c", &json!({"vectors": {}}));
+    let kept: Vec<u64> = (1..=10).collect();
+    c.put(json!({}), &kept, &json!({"kept": true}), &json!({}));
+    let mut raw = Vec::new();
+    db.export(Some("c"), &mut raw).unwrap();
+    let (clock, next, stop) = (AtomicU64::new(1), AtomicU64::new(100), AtomicBool::new(false));
+    let written = Mutex::new(Vec::new());
+    let now = || clock.fetch_add(1, SeqCst);
+    let last = std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                while !stop.load(SeqCst) {
+                    let (id, start) = (next.fetch_add(1, SeqCst), now());
+                    let body = json!({"points": [{"id": id, "vector": {}, "payload": {"n": id}}]});
+                    match api::handle(&db, &Access::Full, "PUT", &["collections", "c", "points"], &[], body) {
+                        Ok(_) => written.lock().unwrap().push((id, start, now())),
+                        // It waited for the old collection.
+                        Err(ApiError::NotFound(_)) => {}
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+            });
+        }
+        let mut last = (0, 0);
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(15));
+            let start = now();
+            let done = db.import(Some("c"), true, &mut &raw[..]);
+            last = (start, now());
+            if done.is_err() {
+                stop.store(true, SeqCst);
+                done.unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, SeqCst);
+        last
+    });
+    let all = c.dump();
+    assert!(kept.iter().all(|id| all.contains_key(id)));
+    let written = written.into_inner().unwrap();
+    let (mut before, mut after) = (0, 0);
+    for (id, start, end) in &written {
+        if *end < last.0 {
+            assert!(!all.contains_key(id), "{id} belongs to a collection that was replaced");
+            before += 1;
+        } else if *start > last.1 {
+            assert!(all.contains_key(id), "{id} is lost");
+            after += 1;
+        }
+    }
+    assert!(before > 0 && after > 0, "{before} before, {after} after");
+    assert!(all.keys().filter(|id| **id >= 100).all(|id| written.iter().any(|w| w.0 == *id)));
+    drop((c, db));
+    let again = Db::open(dir.path()).unwrap();
+    assert!(Direct(again).dump() == all, "a restart finds something else");
 }

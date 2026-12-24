@@ -41,6 +41,7 @@ impl Servers<'_> {
             .env("GRAURI_ADVERTISE", "127.0.0.1")
             .env("GRAURI_TAKEOVER_SECONDS", "2")
             .env("GRAURI_SYNC_DELAY_MS", "2")
+            .env("GRAURI_FLUSH_BYTES", "100000")
             .env_remove("GRAURI_CRASH_AT")
             .stdout(Stdio::null())
             .stderr(log);
@@ -122,9 +123,9 @@ impl Client for Remote {
     }
 }
 
-/// Where a leader ends. The first ones are on the way to the lead, the others in a write; the
-/// number is how many such moments pass before.
-const CRASHES: [&str; 12] = [
+/// Where a leader ends. The first ones are on the way to the lead, the others in a write, and
+/// the last ones while a log becomes a segment or segments are merged. The number is how many such moments pass before.
+const CRASHES: [&str; 15] = [
     "manifest-before-link:1",
     "manifest-after-link:1",
     "claimed:1",
@@ -137,6 +138,9 @@ const CRASHES: [&str; 12] = [
     "handed-over:150",
     "written-before-visible:170",
     "visible-before-answer:190",
+    "files-before-commit:4",
+    "segment-half-written:5",
+    "merged-before-commit:1",
 ];
 
 #[test]
@@ -156,6 +160,18 @@ fn nothing_is_lost_or_mixed_up_when_leaders_end_at_any_step() {
             s.spawn(move || world.work(me, 7, &mut Remote::new(port, me)));
         }
         s.spawn(move || world.watch(&mut Remote::new(port, 99)));
+        // Such a request can be in front of a gate when the leader loads its data again.
+        s.spawn(move || {
+            let _stop = Stop(world);
+            let mut c = Remote::new(port, 98);
+            for n in 0.. {
+                if world.stopped() {
+                    return;
+                }
+                world.settings(n, &mut c);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
         let goes_on = |when: &str| {
             let before = world.done.load(SeqCst);
             until(when, 40, || world.stopped() || world.done.load(SeqCst) > before + 100);

@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,7 +101,11 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { flush_bytes: 64 << 20, max_segments: 8, group_bytes: 8 << 20, only_new: false }
+        // Tests make logs small, so that they see many of them.
+        static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
+        let given = GIVEN.get_or_init(|| std::env::var("GRAURI_FLUSH_BYTES").ok()?.parse().ok());
+        let flush_bytes = given.unwrap_or(64 << 20);
+        Options { flush_bytes, max_segments: 8, group_bytes: 8 << 20, only_new: false }
     }
 }
 

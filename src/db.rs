@@ -2090,6 +2090,7 @@ mod tests {
     use crate::access::Access;
     use crate::fsio;
     use crate::ha::Settings;
+    use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering::SeqCst;
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -2131,6 +2132,57 @@ mod tests {
         fn allow(&self, more: usize) {
             self.allowed.fetch_add(more, SeqCst);
         }
+    }
+
+    /// Many clients fill the disk together. Nothing is lost, and there is room again after some
+    /// points were deleted.
+    #[test]
+    fn a_full_disk_is_noticed_before_many_writers_fill_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let total = 400 << 20;
+        let most = Arc::new(AtomicU64::new(0));
+        let seen = most.clone();
+        fsio::tests::pretend_room(dir.path(), move |dir| {
+            let used = fsio::tests::size(dir);
+            seen.fetch_max(used, SeqCst);
+            (total - used.min(total), total)
+        });
+        let write = |db: &Db, id: u64| {
+            let points = json!([{"id": id, "vector": {}, "payload": {"by": id, "t": "x".repeat(1 << 20)}}]);
+            send(db, "PUT", "collections/c/points", json!({"points": points}))
+        };
+        let written = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for client in 0..16 {
+                let (db, write, written) = (&db, &write, &written);
+                s.spawn(move || {
+                    for id in (0..1000).map(|n| client * 1000 + n) {
+                        match write(db, id) {
+                            Ok(_) => written.lock().push(id),
+                            Err(ApiError::Storage(Error::Full(_))) => return,
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                    panic!("never refused");
+                });
+            }
+        });
+        let used = most.load(SeqCst);
+        assert!(used < total, "{} MB were written", used >> 20);
+        let written = written.into_inner();
+        assert!(written.len() > 60, "refused after {} MB", written.len());
+        drop(db);
+        let db = opened(dir.path());
+        let there: Vec<u64> = {
+            let c = db.find("c").unwrap();
+            let parts = c.read();
+            written.iter().copied().filter(|id| parts.settings().slot(PointId::Num(*id)).is_some()).collect()
+        };
+        assert_eq!(there, written);
+        let gone = &written[..written.len() / 10 * 9];
+        send(&db, "POST", "collections/c/points/delete", json!({"points": gone})).unwrap();
+        until("there is no room again", || write(&db, 1 << 40).is_ok());
     }
 
     /// Two collections share what is left of the memory. Each write fits, but not both.
@@ -2246,7 +2298,13 @@ mod tests {
             assert!(contents(db).is_empty(), "nothing is durable yet");
             assert!(on_the_way(db) > 21 * 100);
             storage.allow(2);
-            all.into_iter().for_each(|t| drop(t.join().unwrap().unwrap()));
+            let number = |v: Value| v["operation_id"].as_u64().unwrap();
+            let numbers: Vec<u64> = all.into_iter().map(|t| number(t.join().unwrap().unwrap())).collect();
+            for id in 0..4u64 {
+                // The numbers follow the log: the highest one has written last.
+                let last = (0..=20).filter(|n| n % 4 == id).max_by_key(|n| numbers[*n as usize]);
+                assert_eq!(by(db, id), last);
+            }
         });
         assert_eq!((storage.begun.load(SeqCst), on_the_way(&db)), (2, 0));
         let seen = contents(&db);
@@ -2303,8 +2361,9 @@ mod tests {
         }
     }
 
-    /// Ten writes share a sync that fails, and so much of them is in the file.
-    fn fails_together(part: usize, of: usize) {
+    /// Ten writes share a sync that fails, and only so many of them are in the file. With a
+    /// `hole`, those after the next one are there as well.
+    fn fails_together(part: usize, hole: bool) {
         let dir = tempfile::tempdir().unwrap();
         let db = opened(dir.path());
         let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
@@ -2324,7 +2383,13 @@ mod tests {
             *storage.fault.lock() = Some(Box::new(move || {
                 let log = std::fs::OpenOptions::new().write(true).open(log)?;
                 let added = log.metadata()?.len() - start;
-                log.set_len(start + added * part as u64 / of as u64)?;
+                // They all have the same size.
+                let at = start + added / 10 * part as u64;
+                if hole {
+                    log.write_all_at(&vec![0; added as usize / 10], at)?;
+                } else {
+                    log.set_len(at)?;
+                }
                 Err(std::io::Error::other("on purpose"))
             }));
             storage.allow(100);
@@ -2341,7 +2406,7 @@ mod tests {
         drop((c, db));
         let db = opened(dir.path());
         let there: Vec<u64> = (0..10).filter(|n| by(&db, 10 + n) == Some(*n)).collect();
-        assert_eq!(there.len(), 10 * part / of);
+        assert_eq!(there.len(), part);
         assert_eq!(by(&db, 1), Some(101));
         let last = by(&db, 0).unwrap();
         assert!(if there.is_empty() { last == 100 } else { there.contains(&last) }, "{last}: {there:?}");
@@ -2350,7 +2415,10 @@ mod tests {
     #[test]
     fn a_sync_that_fails_takes_all_of_its_writes_with_it() {
         for part in [0, 1, 4, 9, 10] {
-            fails_together(part, 10);
+            fails_together(part, false);
+        }
+        for part in [0, 1, 4, 9] {
+            fails_together(part, true);
         }
     }
 
