@@ -98,6 +98,10 @@ impl Hash for Key {
 }
 
 pub type Scored = Vec<(Key, f32)>;
+/// Bytes of one hit.
+pub const SCORED: usize = std::mem::size_of::<(Key, f32)>();
+/// Bytes of an entry in a table by key, with the room that tables keep free.
+pub const ENTRY: usize = 96;
 
 /// Whole numbers, so that the sum over all parts is exact.
 #[derive(Default, Debug, PartialEq)]
@@ -207,11 +211,57 @@ pub struct Tally {
     pub compared: usize,
 }
 
-/// Candidates for a formula, each with its score in every branch.
+/// A score that a candidate has in a branch. Most have none in most branches.
+#[derive(Clone, Copy)]
+pub struct Given {
+    candidate: u32,
+    branch: u32,
+    score: f32,
+}
+
+/// What the branches of a query found, each point once.
+#[derive(Default)]
 pub struct Candidates {
-    pub branches: usize,
     pub keys: Vec<Key>,
-    pub scores: Vec<Option<f32>>,
+    /// By candidate, then branch. Only a formula needs them.
+    scores: Vec<Given>,
+}
+
+impl Candidates {
+    pub fn new(lists: &[Scored], with_scores: bool) -> Candidates {
+        let mut out = Candidates::default();
+        let mut place: HashMap<Key, u32> = HashMap::new();
+        for (branch, list) in lists.iter().enumerate() {
+            tick(1 + list.len() / 4);
+            for (k, score) in list {
+                let candidate = *place.entry(*k).or_insert(out.keys.len() as u32);
+                if candidate as usize == out.keys.len() {
+                    out.keys.push(*k);
+                }
+                if with_scores {
+                    out.scores.push(Given { candidate, branch: branch as u32, score: *score });
+                }
+            }
+        }
+        out.scores.sort_unstable_by_key(|s| (s.candidate, s.branch));
+        out
+    }
+
+    /// The scores of one candidate.
+    fn of(&self, candidate: usize) -> &[Given] {
+        let from = self.scores.partition_point(|s| (s.candidate as usize) < candidate);
+        let all = &self.scores[from..];
+        &all[..all.partition_point(|s| s.candidate as usize == candidate)]
+    }
+
+    /// Those of one part. `at` tells where its points were.
+    fn part(&self, keys: Vec<Key>, at: &[usize]) -> Candidates {
+        let mut scores = Vec::new();
+        for (candidate, old) in at.iter().enumerate() {
+            scores.extend(self.of(*old).iter().map(|s| Given { candidate: candidate as u32, ..*s }));
+        }
+        Candidates { keys, scores }
+    }
 }
 
 pub struct Order<'a> {
@@ -262,7 +312,14 @@ pub trait Part {
     fn best(&self, s: &Search, scope: &Scope, counts: &Counts, take: usize) -> ApiResult<Scored>;
     /// Compares all points with a similarity.
     fn tally(&self, s: &Search, scope: &Scope, counts: &Counts, own: f32) -> ApiResult<Tally>;
-    fn formula(&self, f: &Expr, defaults: &Value, scope: &Scope, of: &Candidates) -> ApiResult<Scored>;
+    /// An error comes with the place of its candidate.
+    fn formula(
+        &self,
+        f: &Expr,
+        defaults: &Value,
+        scope: &Scope,
+        of: &Candidates,
+    ) -> Result<Scored, (usize, ApiError)>;
     fn vectors(&self, keys: &[Key], name: &str) -> Vec<Stored>;
     /// Values that can name a group.
     fn values(&self, keys: &[Key], path: &str) -> Vec<Vec<Value>>;
@@ -337,6 +394,7 @@ impl Part for Inner {
 
     fn ordered(&self, by: &Order, scope: &Scope, once: bool, limit: usize) -> Vec<(f64, Key, Value)> {
         let mut rows: Vec<(f64, Key, Value)> = Vec::new();
+        let mut size = Pending::default();
         let among: Option<HashSet<u32>> = scope.among.map(|a| a.iter().filter_map(|k| self.at(*k)).collect());
         let slots = self.scan(None, scope.filters);
         let slots = slots.filter(|s| among.as_ref().is_none_or(|a| a.contains(s)));
@@ -346,12 +404,15 @@ impl Part for Inner {
                 if by.from.is_none_or(|f| if by.desc { x <= f } else { x >= f }) {
                     let shown = if v.as_str().is_some() { json!((x * 1e6) as i64) } else { v.value() };
                     spend(56);
+                    // For the id, only until the best ones are known.
+                    size.add(24);
                     rows.push((x, self.key(slot), shown));
                 }
             }
         });
         rows.sort_by(|a, b| by.compare(a, b));
         if once {
+            let _held = borrow(rows.len() * ENTRY);
             let mut seen = HashSet::new();
             rows.retain(|r| seen.insert(r.1));
         }
@@ -370,6 +431,8 @@ impl Part for Inner {
 
     fn best(&self, s: &Search, scope: &Scope, counts: &Counts, take: usize) -> ApiResult<Scored> {
         let found = self.within(scope, |allowed| self.find(s, allowed, counts, take))?;
+        // The hits exist twice for a moment.
+        let _held = borrow(found.len() * (SCORED + 8));
         Ok(found.into_iter().map(|(slot, x)| (self.key(slot), x)).collect())
     }
 
@@ -399,19 +462,26 @@ impl Part for Inner {
         Ok(all.get())
     }
 
-    fn formula(&self, f: &Expr, defaults: &Value, scope: &Scope, of: &Candidates) -> ApiResult<Scored> {
+    fn formula(
+        &self,
+        f: &Expr,
+        defaults: &Value,
+        scope: &Scope,
+        of: &Candidates,
+    ) -> Result<Scored, (usize, ApiError)> {
         let mut out = Vec::new();
         for (i, k) in of.keys.iter().enumerate().filter(|(_, k)| !scope.without.contains(&k.id)) {
             let Some(slot) = self.at(*k).filter(|s| self.matches(*s, scope.filters)) else { continue };
             let raw = self.raw(slot);
-            let scores = &of.scores[i * of.branches..][..of.branches];
+            let scores = of.of(i);
+            let score = |b: usize| scores.binary_search_by_key(&b, |s| s.branch as usize).ok();
             let row = Row {
                 payload: raw.view(),
-                scores: &|b| *scores.get(b)?,
+                scores: &|b| score(b).map(|at| scores[at].score),
                 matches: &|f| self.matches(slot, Some(&[f])),
                 defaults,
             };
-            out.push((*k, f.score(&row)?));
+            out.push((*k, f.score(&row).map_err(|e| (i, e))?));
         }
         Ok(out)
     }
@@ -566,6 +636,7 @@ impl<'a> Parts<'a> {
     /// Calls `f` for each part with the candidates that are its own.
     fn scoped(&self, scope: &Scope, mut f: impl FnMut(&dyn Part, &Scope) -> ApiResult<()>) -> ApiResult<()> {
         let own = scope.among.filter(|_| !self.alone()).map(|a| self.split(a));
+        let _held = borrow(own.iter().flatten().map(|o| o.0.len() * SCORED).sum());
         for (i, part) in self.0.iter().enumerate() {
             let among = own.as_ref().map_or(scope.among, |o| Some(&o[i].0));
             f(&**part, &Scope { among, ..*scope })?;
@@ -590,13 +661,16 @@ impl<'a> Parts<'a> {
     }
 
     pub fn scan(&self, from: Option<PointId>, filters: Option<&[&Filter]>, limit: usize) -> Vec<Key> {
+        if self.alone() {
+            return Part::scan(&*self.0[0], from, filters, limit);
+        }
         let mut out = Vec::new();
         for p in self.all() {
-            out.extend(p.scan(from, filters, limit));
-            if !self.alone() {
-                out.sort_by_key(|k: &Key| k.id);
-                out.truncate(limit);
-            }
+            let found = p.scan(from, filters, limit);
+            let _held = borrow((out.len() + found.len()) * std::mem::size_of::<Key>());
+            out.extend(found);
+            out.sort_by_key(|k: &Key| k.id);
+            out.truncate(limit);
         }
         out
     }
@@ -607,6 +681,7 @@ impl<'a> Parts<'a> {
         if let [one] = &mut from[..] {
             return std::mem::take(&mut one.0);
         }
+        let _held = borrow(from.iter().map(|f| f.0.len()).sum::<usize>() * std::mem::size_of::<Key>());
         let mut random = random();
         let mut out = Vec::new();
         let mut left: usize = from.iter().map(|f| f.1).sum();
@@ -670,7 +745,7 @@ impl<'a> Parts<'a> {
                 return Ok(());
             }
             // Never more than twice of what is asked for.
-            let _held = borrow((all.len() + found.len()) * std::mem::size_of::<(Key, f32)>());
+            let _held = borrow((all.len() + found.len()) * SCORED);
             all.extend(found);
             all.sort_by(by_score);
             all.truncate(take);
@@ -708,17 +783,22 @@ impl<'a> Parts<'a> {
     }
 
     /// Scores by a formula, in no order.
-    pub fn formula(&self, f: &Expr, defaults: &Value, scope: &Scope, of: Candidates) -> ApiResult<Scored> {
+    pub fn formula(&self, f: &Expr, defaults: &Value, scope: &Scope, of: &Candidates) -> ApiResult<Scored> {
         if self.alone() {
-            return self.0[0].formula(f, defaults, scope, &of);
+            return self.0[0].formula(f, defaults, scope, of).map_err(|e| e.1);
         }
+        let _held = borrow(of.keys.len() * SCORED + of.scores.len() * std::mem::size_of::<Given>());
         let mut out = Vec::new();
+        let mut failed: Option<(usize, ApiError)> = None;
         for (part, (keys, at)) in self.all().zip(self.split(&of.keys)) {
-            let scores = at.iter().flat_map(|i| &of.scores[i * of.branches..][..of.branches]);
-            let own = Candidates { branches: of.branches, scores: scores.copied().collect(), keys };
-            out.extend(part.formula(f, defaults, scope, &own)?);
+            match part.formula(f, defaults, scope, &of.part(keys, &at)) {
+                Ok(found) => out.extend(found),
+                // The first candidate that fails is the one to name, as in a single part.
+                Err((i, e)) if failed.as_ref().is_none_or(|f| at[i] < f.0) => failed = Some((at[i], e)),
+                Err(_) => {}
+            }
         }
-        Ok(out)
+        failed.map_or(Ok(out), |f| Err(f.1))
     }
 
     fn vectors(&self, keys: &[Key], name: &str) -> Vec<Stored> {

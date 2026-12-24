@@ -85,6 +85,21 @@ impl Drop for Held {
     }
 }
 
+/// Estimated memory of a point in an answer, without its payload and vectors.
+pub const POINT: usize = 300;
+/// The same for a hit that a branch of a query found.
+pub const HIT: usize = 60;
+
+/// A limit from a request, cut to what an answer can hold if each one takes so many bytes, and
+/// one more, so that whoever counts them is stopped. Lists of points that are never returned
+/// need not be made.
+pub fn at_most(limit: usize, bytes: usize) -> usize {
+    if WORK.get().is_none() {
+        return limit;
+    }
+    limit.min(ONE / bytes + 1)
+}
+
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
 pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     if !reads {

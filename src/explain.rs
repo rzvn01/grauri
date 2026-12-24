@@ -3,9 +3,9 @@
 use crate::collection::{prepare, Inner};
 use crate::db::Db;
 use crate::filter::Filter;
-use crate::limits::{spend, tick, weight};
+use crate::limits::{borrow, spend, tick, weight};
 use crate::packed::View;
-use crate::parts::{Blend, Key, Parts, Scope, Scored, Search, Stored, Tally, What};
+use crate::parts::{Blend, Key, Parts, Scope, Scored, Search, Stored, Tally, What, SCORED};
 use crate::query::{count_of, look_up, parts_of, pool_of, Named, Request};
 use crate::types::{ApiError, ApiResult, PointId, Vector};
 use serde_json::{json, Value};
@@ -288,6 +288,7 @@ impl Level<'_> {
 
         let watch = Watch { key, seen: Cell::new(None) };
         let all = self.run(search, parts.count(None), Mode::Watch(&watch))?;
+        let _held = borrow(all.len() * SCORED);
         let excluded = self.named.ids.contains(&key.id);
         let scored = !query.is_null() && query["order_by"].is_null();
         let seen = watch.seen.get().unwrap_or_else(|| {

@@ -4,10 +4,11 @@ use crate::db::{Collection, Db};
 use crate::explain::Mode;
 use crate::filter::{parse_date, Filter};
 use crate::formula::Expr;
-use crate::limits::{spend, weight};
+use crate::limits::{at_most, borrow, spend, weight, HIT, POINT};
 use crate::packed::View;
 pub use crate::parts::Scored;
 use crate::parts::{by_score, Blend, Candidates, Key, Order, Parts, Scope, Search, Stored, What};
+use crate::parts::{ENTRY, SCORED};
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use serde_json::{json, Map, Value};
@@ -39,6 +40,9 @@ pub struct Shape {
     payload: Value,
     vector: Value,
 }
+
+/// So many points are looked at together.
+const TOGETHER: usize = 256;
 
 impl Shape {
     pub fn new(v: &Value, payload_default: bool) -> Shape {
@@ -111,7 +115,7 @@ impl Shape {
             }
             _ => Some(raw.view().map()),
         };
-        spend(300);
+        spend(POINT);
         if let Some(p) = payload {
             spend(p.iter().map(|(k, v)| 64 + k.len() + weight(v)).sum());
             out.insert("payload".into(), Value::Object(p));
@@ -140,15 +144,18 @@ impl Shape {
 
     /// None for points that are gone.
     fn scored(&self, parts: &Parts, hits: &[(Key, f32)]) -> Vec<Option<Value>> {
-        let keys: Vec<Key> = hits.iter().map(|h| h.0).collect();
-        let points = parts.points(&keys, self).into_iter().zip(hits);
         let one = |(p, (_, score)): (Option<Map<String, Value>>, &(Key, f32))| {
             let mut p = p?;
             p.insert("version".into(), json!(0));
             p.insert("score".into(), json!(score));
             Some(Value::Object(p))
         };
-        points.map(one).collect()
+        let mut out = Vec::new();
+        for some in hits.chunks(TOGETHER) {
+            let keys: Vec<Key> = some.iter().map(|h| h.0).collect();
+            out.extend(parts.points(&keys, self).into_iter().zip(some).map(one));
+        }
+        out
     }
 }
 
@@ -439,11 +446,11 @@ impl<'a> Request<'a> {
         let mut lists = Vec::new();
         for body in &branches {
             let using = body["using"].as_str().unwrap_or("").to_string();
-            let limit = count_of(body, "limit", 10)?;
+            let limit = at_most(count_of(body, "limit", 10)?, HIT);
             let branch = Request { parts, body, using, filters: filters.clone(), named, mode: Mode::Normal };
             let found = branch.run(limit)?;
-            // Kept until all of them are done, here and in two tables.
-            spend(300 + 60 * found.len());
+            // Kept until all of them are done.
+            spend(300 + HIT * found.len());
             lists.push(found);
         }
         let mut mmr = None;
@@ -456,11 +463,14 @@ impl<'a> Request<'a> {
         };
         // Fusion takes the lists as they are.
         let fuses = ["fusion", "rrf", "dbsf"].iter().any(|k| query.get(k).is_some());
-        let mut seen = HashSet::new();
-        let among: Option<Vec<Key>> = (!branches.is_empty() && !fuses)
-            .then(|| lists.iter().flatten().map(|x| x.0).filter(|k| seen.insert(*k)).collect());
+        // For the tables that are made of the lists: a map, and the candidates with their scores or
+        // the sums of the fusion.
+        let total: usize = lists.iter().map(Vec::len).sum();
+        let _tables = borrow(total * (ENTRY + 2 * SCORED));
+        let with_scores = query.get("formula").is_some();
+        let among = (!branches.is_empty() && !fuses).then(|| Candidates::new(&lists, with_scores));
         let all = (!filters.is_empty()).then_some(filters.as_slice());
-        let scope = Scope { filters: all, without: &named.ids, among: among.as_deref() };
+        let scope = Scope { filters: all, without: &named.ids, among: among.as_ref().map(|c| &c.keys[..]) };
         let corpus = Filter::parse(self.body["params"]["idf"].get("corpus"))?;
         let corpus = corpus.as_ref();
         let mut params = search_params(self.body)?;
@@ -508,13 +518,7 @@ impl<'a> Request<'a> {
                     .filter(|d| d.is_object())
                     .cloned()
                     .unwrap_or_else(crate::formula::no_defaults);
-                let Some(among) = &among else { return Err(bad("a formula needs at least one prefetch")) };
-                let place: HashMap<Key, usize> = among.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-                let mut scores = vec![None; among.len() * lists.len()];
-                for (branch, list) in lists.iter().enumerate() {
-                    list.iter().for_each(|(k, x)| scores[place[k] * lists.len() + branch] = Some(*x));
-                }
-                let of = Candidates { branches: lists.len(), keys: among.clone(), scores };
+                let Some(of) = &among else { return Err(bad("a formula needs at least one prefetch")) };
                 parts.formula(&expr, &defaults, &scope, of)?
             }
             Value::Object(o) if o.contains_key("text") && !text::is_document(query) => {
@@ -654,7 +658,8 @@ pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let parts = &c.read();
     let (limit, offset) = (count_of(body, "limit", 10)?, count_of(body, "offset", 0)?);
     let using = body["using"].as_str().unwrap_or("");
-    let found = hits(parts, body, using, limit.saturating_add(offset))?;
+    let found = hits(parts, body, using, at_most(limit, POINT).saturating_add(offset))?;
+    let _held = borrow(found.len() * SCORED);
     crate::recall::offer(&c, parts, body, limit.saturating_add(offset));
     let points = Shape::new(body, false).scored(parts, found.get(offset..).unwrap_or(&[]));
     Ok(points.into_iter().flatten().collect())
@@ -790,6 +795,8 @@ fn grouped(parts: &Parts, body: &Value) -> ApiResult<Value> {
     let mut take = (limit * size * 4).clamp(64, 1 << 20);
     loop {
         let found = hits(parts, body, using, take)?;
+        // Here and in the groups.
+        let _held = borrow(2 * found.len() * SCORED);
         let mut order: Vec<Value> = Vec::new();
         let mut members: HashMap<String, Scored> = HashMap::new();
         parts.values(&found, key, |h, values| {
@@ -854,7 +861,9 @@ pub fn scroll(c: &Collection, body: &Value) -> ApiResult<Value> {
         Value::Null => None,
         v => Some(PointId::parse(v)?),
     };
+    let limit = at_most(limit, POINT);
     let mut keys = parts.scan(from, one.as_deref(), limit.saturating_add(1));
+    let _held = borrow(keys.len() * std::mem::size_of::<Key>());
     let next = if keys.len() > limit { keys.pop() } else { None };
     let points: Vec<Value> = parts.points(&keys, &shape).into_iter().flatten().map(Value::Object).collect();
     Ok(json!({"points": points, "next_page_offset": next.map(|k| k.id.json())}))
