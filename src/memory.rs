@@ -179,6 +179,8 @@ pub struct Pages {
     start: std::ptr::NonNull<u8>,
     len: usize,
     size: usize,
+    /// Whether anything was written.
+    used: bool,
     /// All that was mapped, to get a start that suits large pages.
     whole: (std::ptr::NonNull<u8>, usize),
 }
@@ -204,15 +206,13 @@ impl Pages {
         let shift = if mapped > LARGE { whole.as_ptr().align_offset(LARGE) } else { 0 };
         // SAFETY: the shift is less than what was mapped in addition.
         let start = unsafe { whole.add(shift) };
-        Pages { start, len: 0, size, whole: (whole, mapped) }
+        Pages { start, len: 0, size, used: false, whole: (whole, mapped) }
     }
 
-    /// Full of zeros. They take no memory until something else is written.
-    pub fn zeros(size: usize, len: usize) -> Pages {
-        assert!(len <= size, "there is room for it");
-        let mut p = Pages::new(size);
-        p.len = len;
-        p
+    /// Goes on after so many bytes without contents. They are zeros and take no memory.
+    pub fn skip(&mut self, bytes: usize) {
+        assert!(bytes <= self.size - self.len, "there is room for it");
+        self.len += bytes;
     }
 
     pub fn push(&mut self, more: &[u8]) {
@@ -220,13 +220,14 @@ impl Pages {
         // SAFETY: the target is inside of the memory, as just checked, and nobody else has it.
         unsafe { self.start.as_ptr().add(self.len).copy_from_nonoverlapping(more.as_ptr(), more.len()) };
         self.len += more.len();
+        self.used = true;
     }
 
     /// Makes one large page of it, once it is full. Where the system cannot do that, or not
     /// now, nothing changes.
     pub fn join(&mut self) {
         const MADV_COLLAPSE: libc::c_int = 25;
-        if self.size > LARGE / 2 && !is_little() {
+        if self.size > LARGE / 2 && self.used && !is_little() {
             // SAFETY: the contents stay the same, and the range is inside of what was mapped.
             unsafe { libc::madvise(self.start.as_ptr().cast(), LARGE, MADV_COLLAPSE) };
         }
@@ -400,7 +401,8 @@ mod tests {
         (0..100u8).for_each(|i| p.push(&[i; 100]));
         assert!(p.len() == 10_000 && p.chunks(100).zip(0..).all(|(c, i)| c == [i; 100]));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.push(&[1]))).is_err());
-        let mut p = Pages::zeros(LARGE - 100, 5000);
+        let mut p = Pages::new(LARGE - 100);
+        p.skip(5000);
         (0..100).for_each(|_| p.push(&[7; 20_000]));
         p.join();
         assert!((p.as_ptr() as usize).is_multiple_of(LARGE) && p.len() == 2_005_000);

@@ -562,7 +562,15 @@ impl Inner {
     }
 
     fn plan_for(&self, moved: Vec<u32>) -> Result<Plan, String> {
-        let vectors = self.dense.values().map(|d| d.tidy(&moved)).collect::<Result<_, _>>()?;
+        let mut vectors = Vec::new();
+        for (name, d) in &self.dense {
+            let tidied = d.tidy(&moved)?;
+            for slot in &tidied.found {
+                let id = self.id(*slot).json();
+                eprintln!("the vector `{name}` of point {id} is damaged in the cache; write the point again or restart the server");
+            }
+            vectors.push(tidied);
+        }
         let mut indexes = HashMap::new();
         for (path, field) in &self.indexes.1 {
             let (mut index, mut failed) = (FieldIndex::new(field), None);
@@ -614,12 +622,20 @@ impl Inner {
         memory::freed();
     }
 
-    /// Bytes that the search indexes will need for points that are not in them.
+    /// Bytes that will be needed for what is not done yet: search indexes, and payloads that
+    /// move from files to memory.
     pub fn expected(&self) -> usize {
-        if self.slots.len() < INDEX_FROM {
-            return 0;
-        }
-        self.dense.values().map(Column::expected).sum()
+        let indexes = self.dense.values().filter(|_| self.slots.len() >= INDEX_FROM);
+        indexes.map(Column::expected).sum::<usize>() + self.payloads.expected()
+    }
+
+    /// Bytes for names that existing points have no vector under. Each slot needs a little.
+    pub fn names_cost(&self, dense: &BTreeMap<String, Params>, sparse: &BTreeMap<String, bool>) -> usize {
+        let new = dense.iter().filter(|(n, _)| !self.dense.contains_key(*n) && !self.multi.contains_key(*n));
+        let each = |p: &Params| if p.multi { std::mem::size_of::<Option<Rows>>() } else { 8 };
+        let sparse = sparse.keys().filter(|n| !self.sparse.contains_key(*n)).count();
+        let each_slot = new.map(|(_, p)| each(p)).sum::<usize>() + sparse * 48;
+        self.slots.len() * each_slot
     }
 
     /// None for a hidden point, as for one that does not exist.
@@ -1285,7 +1301,7 @@ impl Inner {
     /// their new form. That takes a while and can fail, but nothing changes yet. No point may
     /// change until `change_index`.
     pub fn prepare_index(&self, new: &BTreeMap<String, Params>) -> Result<Vec<(String, Column)>, String> {
-        let all = self.dense.iter().filter(|(_, d)| d.in_file());
+        let all = self.dense.iter().filter(|(_, d)| d.is_unsure());
         let all = all.filter_map(|(n, d)| Some((n, d, new.get(n).filter(|p| p.bits != d.params.bits)?)));
         all.map(|(n, d, p)| {
             Ok((n.clone(), d.changed(Params { cache: d.params.cache.clone(), ..p.clone() })?))
@@ -1296,17 +1312,19 @@ impl Inner {
     /// Memory for these settings of vectors and payloads: how much more it is in the end, and
     /// how much on the way.
     pub fn index_cost(&self, new: &BTreeMap<String, Params>, payloads_here: bool) -> (usize, usize) {
-        let slots = self.slots.len();
-        let moves = if payloads_here { self.payloads.in_files() } else { 0 };
+        // Those that are on their way are expected already.
+        let moves = if payloads_here { self.payloads.in_files() - self.payloads.expected() } else { 0 };
         let (mut more, mut meanwhile) = (moves, moves);
         for (name, d) in &self.dense {
             let Some(p) = new.get(name) else { continue };
-            let graph = |m: usize| if m == 0 || slots < INDEX_FROM { 0 } else { Hnsw::estimate(m, slots) };
+            let slots = d.used_slots(0);
+            let small = self.slots.len() < INDEX_FROM;
+            let graph = |m: usize| if m == 0 || small { 0 } else { Hnsw::estimate(m, slots) };
             more += graph(p.m).saturating_sub(graph(d.params.m));
             if p.bits != d.params.bits {
                 let (old, new) = (Column::cost(&d.params) * slots, Column::cost(p) * slots);
                 more += new.saturating_sub(old);
-                meanwhile += if d.in_file() { new } else { new.saturating_sub(old) };
+                meanwhile += if d.is_unsure() { new } else { new.saturating_sub(old) };
             }
         }
         (more, meanwhile.max(more))
@@ -1356,6 +1374,15 @@ impl Inner {
     }
 
     pub fn graph_is_stored(&mut self, name: &str) {
+        self.graph_is_left(name);
+        // The new file took the place of an outdated one.
+        if let Some(d) = self.dense.get_mut(name).filter(|d| d.indexed > 0) {
+            d.outdated = false;
+        }
+    }
+
+    /// It could not be stored. That is tried again when it has grown further.
+    pub fn graph_is_left(&mut self, name: &str) {
         if let Some(d) = self.dense.get_mut(name) {
             d.stored = d.indexed;
         }
@@ -2279,6 +2306,79 @@ mod tests {
             assert_eq!(found(&c, vector(77, 32), 1, raw), [PointId::Num(77)]);
             build(&mut c);
         }
+    }
+
+    /// A restart would read it again, but until then one bad row must not cost the memory of
+    /// all deleted points.
+    #[test]
+    fn a_damaged_vector_moves_with_the_others() {
+        let cache = tempfile::tempdir().unwrap();
+        let params = Params { bits: 8, cache: cache.path().into(), ..plain(32) };
+        let mut c = put_all(params, 0..9000, |i| Some(vector(i, 32)));
+        build(&mut c);
+        let file = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
+        let mut raw = std::fs::read(&file).unwrap();
+        raw[33 * 4 * 4000 + 5] ^= 1;
+        std::fs::write(&file, raw).unwrap();
+        // The second time, there is no file any more that could tell.
+        for left in [3000..9000, 3900..4100] {
+            let gone: Vec<u64> =
+                (0..9000).filter(|i| !left.contains(i) && c.slot(PointId::Num(*i)).is_some()).collect();
+            gone.into_iter().for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
+            let plan = c.plan(true).unwrap();
+            assert!(plan.is_ok(), "{:?}", plan.err());
+            c.leave_out(plan);
+            for i in left {
+                let slot = c.slot(PointId::Num(i)).unwrap();
+                let own = c.dense[""].try_at(slot).ok().map(|v| v.to_vec());
+                let mut right = vector(i, 32);
+                Distance::Cosine.prepare(&mut right);
+                assert_eq!(own, (i != 4000).then_some(right), "{i}");
+            }
+            let raw = SearchParams { raw_codes: true, ..Default::default() };
+            assert_eq!(found(&c, vector(4000, 32), 1, raw), [PointId::Num(4000)]);
+        }
+        // Writing the point repairs it.
+        let vectors = vec![(String::new(), Vector::Dense(vec![1.0; 32]))];
+        c.apply(Change::Put(Point { id: PointId::Num(4000), payload: Default::default(), vectors }));
+        let slot = c.slot(PointId::Num(4000)).unwrap();
+        assert_eq!(c.vector(slot, ""), Some(Vector::Dense(vec![1.0; 32])));
+    }
+
+    /// The new file of an index must not be removed for what was wrong with the last one.
+    #[test]
+    fn a_new_stored_index_is_not_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = filled(12_000, 16, vector);
+        delete(&mut c, (0..12_000).filter(|i| i % 10 > 2));
+        assert!(c.any_outdated());
+        build(&mut c);
+        let mut c = store(c, dir.path());
+        c.graph_is_stored("");
+        assert!(!c.any_outdated());
+    }
+
+    /// Payloads that still have to move from files to memory will need it.
+    #[test]
+    fn payloads_on_their_way_to_memory_are_expected() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+        c.keep_payloads(Some(cache.path().into()));
+        for i in 0..100 {
+            let payload = serde_json::from_value(json!({"t": "x".repeat(10_000)})).unwrap();
+            c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors: vec![] }));
+        }
+        assert_eq!(c.expected(), 0);
+        let (more, _) = c.index_cost(&BTreeMap::new(), true);
+        assert!(more > 900_000);
+        c.keep_payloads(None);
+        assert!(c.expected() > 900_000, "{}", c.expected());
+        // They are not counted twice if the setting is stored again.
+        assert_eq!(c.index_cost(&BTreeMap::new(), true), (0, 0));
+        while let Some(job) = c.payload_job() {
+            c.payloads_moved(job.run());
+        }
+        assert_eq!(c.expected(), 0);
     }
 
     /// Slots without this vector must not hide that most nodes lost their links.

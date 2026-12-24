@@ -56,6 +56,31 @@ pub struct Column {
     cache_failed: bool,
     /// The graph was given up, so its file is of no use either.
     pub outdated: bool,
+    /// Slots whose original is lost until the point is written again. Only codes are left.
+    damaged: HashSet<u32>,
+}
+
+/// Why an original cannot be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Broken {
+    /// It is not what was written.
+    Row,
+    Read(String),
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Broken::Row => f.write_str("the vector cache is damaged; a restart fills it again"),
+            Broken::Read(e) => write!(f, "the vector cache cannot be read: {e}"),
+        }
+    }
+}
+
+impl From<Broken> for String {
+    fn from(b: Broken) -> String {
+        b.to_string()
+    }
 }
 
 struct Cache {
@@ -70,7 +95,12 @@ impl Drop for Cache {
 }
 
 /// Originals of a column after deleted ones were left out.
-pub struct Tidied(Left);
+pub struct Tidied {
+    left: Left,
+    /// New slots of originals that are lost, and old ones of those that nobody knew of.
+    damaged: HashSet<u32>,
+    pub found: Vec<u32>,
+}
 
 enum Left {
     /// With their new cache, and whether that could not be written any more.
@@ -134,38 +164,123 @@ fn read_if_there(file: &File, out: &mut [f32], at: usize) -> std::io::Result<boo
 }
 
 /// The vector in a row of the file. Its checksum is at the end.
-fn checked(row: &[f32]) -> Result<&[f32], String> {
+fn checked(row: &[f32]) -> Result<&[f32], Broken> {
     match row.split_last() {
         Some((sum, v)) if crc32fast::hash(bytes_of(v)) == sum.to_bits() => Ok(v),
-        _ => Err("the vector cache is damaged; a restart fills it again".into()),
+        _ => Err(Broken::Row),
     }
 }
 
 /// Leaves out rows that are gone. One chunk at a time is copied, so that this needs hardly
-/// any memory.
-fn squeeze<T: Copy + Default>(chunks: Vec<Vec<T>>, width: usize, moved: &[u32], none: &[T]) -> Vec<Vec<T>> {
-    let mut out: Vec<Vec<T>> = Vec::new();
-    for (chunk, moved) in chunks.into_iter().zip(moved.chunks(CHUNK)) {
-        for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
-            if (*new as usize).is_multiple_of(CHUNK) {
-                out.push(Vec::with_capacity(CHUNK * width));
+/// any memory. Chunks without a vector are empty.
+fn squeeze<T: Copy>(
+    chunks: Vec<Vec<T>>,
+    width: usize,
+    moved: &[u32],
+    present: &[bool],
+    zero: T,
+) -> Vec<Vec<T>> {
+    let left = moved.iter().filter(|new| **new != u32::MAX).count();
+    let mut out: Vec<Vec<T>> = (0..left.div_ceil(CHUNK)).map(|_| Vec::new()).collect();
+    for ((chunk, moved), present) in chunks.into_iter().zip(moved.chunks(CHUNK)).zip(present.chunks(CHUNK)) {
+        for (i, new) in moved.iter().enumerate().filter(|(i, new)| **new != u32::MAX && present[*i]) {
+            let (to, at) = (&mut out[*new as usize / CHUNK], *new as usize % CHUNK);
+            if to.is_empty() {
+                to.reserve_exact(CHUNK * width);
             }
-            let row = if chunk.is_empty() { none } else { &chunk[i * width..][..width] };
-            out.last_mut().expect("the first one opens a chunk").extend_from_slice(row);
+            to.resize(at * width, zero);
+            to.extend_from_slice(&chunk[i * width..][..width]);
         }
+    }
+    for (n, to) in out.iter_mut().enumerate().filter(|(_, to)| !to.is_empty()) {
+        to.resize((left - n * CHUNK).min(CHUNK) * width, zero);
     }
     out
 }
 
-/// Appends the code of a slot.
-fn add_code(codes: &mut Vec<Pages>, per: usize, slot: usize, code: &[u8]) {
+/// Appends the code of a slot, or room for none.
+fn add_code(codes: &mut Vec<Pages>, per: usize, slot: usize, width: usize, code: Option<&[u8]>) {
     if slot.is_multiple_of(per) {
-        codes.push(Pages::new(per * code.len()));
+        codes.push(Pages::new(per * width));
     }
     let last = codes.last_mut().expect("the first one opens a chunk");
-    last.push(code);
+    match code {
+        Some(code) => last.push(code),
+        None => last.skip(width),
+    }
     if (slot + 1).is_multiple_of(per) {
         last.join();
+    }
+}
+
+/// Room for a chunk that has zeros up to some place.
+fn begun<T: Copy>(size: usize, at: usize, zero: T) -> Vec<T> {
+    let mut v = Vec::with_capacity(CHUNK * size);
+    v.resize(at * size, zero);
+    v
+}
+
+/// Originals on their way to new slots.
+struct Packer<'a> {
+    from: &'a Column,
+    /// Number of slots in the end.
+    left: usize,
+    to: Vec<Rows>,
+    /// The chunk after these. Empty as long as it has no vector.
+    now: Vec<f32>,
+    cache: Option<Cache>,
+    /// The cache cannot be written.
+    full: bool,
+    /// Nothing has to be copied, see `Left`.
+    here: bool,
+}
+
+impl Packer<'_> {
+    fn close(&mut self) -> Result<(), String> {
+        let (size, at) = (self.from.params.size, self.to.len());
+        if self.now.is_empty() {
+            self.to.push(Rows::Absent);
+            return Ok(());
+        }
+        let rows = self.left - at * CHUNK;
+        self.now.resize(rows.min(CHUNK) * size, 0.0);
+        if rows > CHUNK && !self.full {
+            match Cache::write(&mut self.cache, &self.from.params, at, &self.now) {
+                Ok(()) => {
+                    self.to.push(Rows::Cached);
+                    self.now.clear();
+                    return Ok(());
+                }
+                Err(_) if !self.from.in_file() => {
+                    self.here = true;
+                    return Ok(());
+                }
+                Err(e) if memory::short(rows * size * 4).is_some() => {
+                    return Err(format!("the vector cache cannot be written, and memory is short: {e}"));
+                }
+                Err(e) => eprintln!("vector cache: {e}; keeping original vectors in memory"),
+            }
+            self.full = true;
+        }
+        self.to.push(Rows::Memory(std::mem::take(&mut self.now)));
+        Ok(())
+    }
+
+    /// Adds a vector, or zeros for one that is lost.
+    fn add(&mut self, slot: usize, row: Option<&[f32]>) -> Result<(), String> {
+        while slot / CHUNK > self.to.len() && !self.here {
+            self.close()?;
+        }
+        let size = self.from.params.size;
+        if self.now.capacity() == 0 {
+            self.now.reserve_exact(CHUNK * size);
+        }
+        self.now.resize(slot % CHUNK * size, 0.0);
+        match row {
+            Some(row) => self.now.extend_from_slice(row),
+            None => self.now.resize((slot % CHUNK + 1) * size, 0.0),
+        }
+        Ok(())
     }
 }
 
@@ -191,6 +306,7 @@ impl Column {
             cache: None,
             cache_failed: false,
             outdated: false,
+            damaged: HashSet::new(),
         }
     }
 
@@ -220,42 +336,54 @@ impl Column {
         self.rows.iter().any(|r| matches!(r, Rows::Cached))
     }
 
+    /// Whether some originals cannot be read, or perhaps not.
+    pub fn is_unsure(&self) -> bool {
+        self.in_file() || !self.damaged.is_empty()
+    }
+
+    /// Slots from this one on, without chunks that have no vector. Those need no memory.
+    pub fn used_slots(&self, from: usize) -> usize {
+        let chunks = self.rows.iter().skip(from / CHUNK).filter(|r| !matches!(r, Rows::Absent));
+        (chunks.count() * CHUNK).min(self.present.len() - from)
+    }
+
     /// Bytes that the search index will need for vectors that are not in it.
     pub fn expected(&self) -> usize {
         match self.params.m {
             0 => 0,
-            m => Hnsw::estimate(m, self.present.len().saturating_sub(self.graph.len())),
+            m => Hnsw::estimate(m, self.used_slots(self.indexed)),
         }
     }
 
     pub fn push(&mut self, v: Option<&[f32]>) {
-        let size = self.params.size;
-        if self.present.len().is_multiple_of(CHUNK) {
+        let (size, at) = (self.params.size, self.present.len() % CHUNK);
+        if at == 0 {
             self.move_to_cache();
-            self.rows.push(match self.params.kind {
-                Type::Half if self.coder.is_none() => Rows::Half(Vec::with_capacity(CHUNK * size)),
-                Type::Bytes if self.coder.is_none() => Rows::Bytes(Vec::with_capacity(CHUNK * size)),
-                _ => Rows::Memory(Vec::with_capacity(CHUNK * size)),
-            });
+            self.rows.push(Rows::Absent);
         }
-        let zeros;
-        let row = match v {
-            Some(v) => v,
-            None => {
-                zeros = vec![0.0; size];
-                &zeros
-            }
-        };
-        match self.rows.last_mut() {
-            Some(Rows::Memory(last)) => last.extend_from_slice(row),
-            Some(Rows::Half(last)) => last.extend(row.iter().map(|x| half::f16::from_f32(*x))),
-            Some(Rows::Bytes(last)) => last.extend(row.iter().map(|x| *x as u8)),
+        let last = self.rows.last_mut().expect("the first one opens a chunk");
+        if let (Some(_), Rows::Absent) = (v, &*last) {
+            *last = match self.params.kind {
+                Type::Half if self.coder.is_none() => Rows::Half(begun(size, at, half::f16::ZERO)),
+                Type::Bytes if self.coder.is_none() => Rows::Bytes(begun(size, at, 0)),
+                _ => Rows::Memory(begun(size, at, 0.0)),
+            };
+        }
+        let end = (at + 1) * size;
+        match (last, v) {
+            (Rows::Memory(last), Some(row)) => last.extend_from_slice(row),
+            (Rows::Half(last), Some(row)) => last.extend(row.iter().map(|x| half::f16::from_f32(*x))),
+            (Rows::Bytes(last), Some(row)) => last.extend(row.iter().map(|x| *x as u8)),
+            (Rows::Memory(last), None) => last.resize(end, 0.0),
+            (Rows::Half(last), None) => last.resize(end, half::f16::ZERO),
+            (Rows::Bytes(last), None) => last.resize(end, 0),
             _ => {}
         }
         if let Some(c) = &self.coder {
             self.row.clear();
-            c.store(row, &mut self.row);
-            add_code(&mut self.codes, self.per, self.present.len(), &self.row);
+            v.into_iter().for_each(|row| c.store(row, &mut self.row));
+            let code = v.map(|_| &self.row[..]);
+            add_code(&mut self.codes, self.per, self.present.len(), c.row(), code);
         }
         self.present.push(v.is_some());
     }
@@ -263,24 +391,20 @@ impl Column {
     /// A column for points that have no such vector so far.
     pub fn absent(params: Params, slots: usize) -> Column {
         let mut c = Column::new(params);
-        let whole = slots / CHUNK * CHUNK;
-        c.rows.resize_with(slots / CHUNK, || Rows::Absent);
-        if let Some(coder) = &c.coder {
-            let row = coder.row();
-            let chunk = |from: usize| Pages::zeros(c.per * row, c.per.min(whole - from) * row);
-            c.codes = (0..whole).step_by(c.per).map(chunk).collect();
-        }
-        c.present.resize(whole, false);
-        (0..slots % CHUNK).for_each(|_| c.push(None));
+        (0..slots).for_each(|_| c.push(None));
         c
     }
 
-    /// The same vectors under other settings. Fails if one of them cannot be read.
+    /// The same vectors under other settings. Fails if one of them cannot be read, or if they
+    /// would have to stay in memory because the cache cannot be written.
     pub fn changed(&self, params: Params) -> Result<Column, String> {
         let mut c = Column::new(params);
         for slot in 0..self.present.len() {
             let row = self.present[slot].then(|| self.try_at(slot as u32)).transpose()?;
             c.push(row.as_deref());
+            if c.cache_failed && !self.cache_failed {
+                return Err("the vector cache cannot be written, see the log".into());
+            }
         }
         Ok(c)
     }
@@ -322,13 +446,20 @@ impl Column {
     }
 
     /// Reads rows with their checksums.
-    fn read(&self, slot: usize, rows: usize, out: &mut Vec<f32>) -> Result<(), String> {
+    fn read(&self, slot: usize, rows: usize, out: &mut Vec<f32>) -> Result<(), Broken> {
         let start = Instant::now();
         out.resize(rows * (self.params.size + 1), 0.0);
-        let cache = self.cache.as_ref().ok_or("the vector cache has no file")?;
+        let cache = self.cache.as_ref().ok_or_else(|| Broken::Read("there is no file".into()))?;
         let done = cache.file.read_exact_at(bytes_of_mut(out), (slot * self.width()) as u64);
         tick(1 + start.elapsed().as_nanos() as usize / 100);
-        done.map_err(|e| format!("the vector cache cannot be read: {e}"))
+        done.map_err(|e| Broken::Read(e.to_string()))
+    }
+
+    fn row_of<'a>(&self, slot: u32, row: &'a [f32]) -> Result<&'a [f32], Broken> {
+        if self.damaged.contains(&slot) {
+            return Err(Broken::Row);
+        }
+        checked(row)
     }
 
     fn is_cached(&self, slot: u32) -> bool {
@@ -336,7 +467,10 @@ impl Column {
     }
 
     /// The original vector, or why it cannot be read.
-    pub fn try_at(&self, slot: u32) -> Result<Cow<'_, [f32]>, String> {
+    pub fn try_at(&self, slot: u32) -> Result<Cow<'_, [f32]>, Broken> {
+        if self.damaged.contains(&slot) {
+            return Err(Broken::Row);
+        }
         let (slot, size) = (slot as usize, self.params.size);
         Ok(match &self.rows[slot / CHUNK] {
             Rows::Memory(rows) => Cow::Borrowed(&rows[slot % CHUNK * size..][..size]),
@@ -383,7 +517,7 @@ impl Column {
         let (mut raw, one) = (Vec::new(), self.params.size + 1);
         let mut give = |g: &[u32], raw: &[f32]| {
             for s in g {
-                let row = checked(&raw[(*s - g[0]) as usize * one..][..one]);
+                let row = self.row_of(*s, &raw[(*s - g[0]) as usize * one..][..one]);
                 f(*s, row.unwrap_or_else(|e| panic!("{e}")));
             }
         };
@@ -425,7 +559,7 @@ impl Column {
     }
 
     /// The same, but goes on after vectors that cannot be read.
-    pub fn try_each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, Result<&[f32], String>)) {
+    pub fn try_each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, Result<&[f32], Broken>)) {
         let mut slots = slots.peekable();
         let (mut raw, one) = (Vec::new(), self.params.size + 1);
         // Rows that are read together. Their number divides a chunk.
@@ -449,7 +583,8 @@ impl Column {
             held = held.or_else(|| borrow(many * self.width()));
             let done = self.read(part * many, many, &mut raw);
             for s in group {
-                let row = done.clone().and_then(|()| checked(&raw[s as usize % many * one..][..one]));
+                let row = done.clone();
+                let row = row.and_then(|()| self.row_of(s, &raw[s as usize % many * one..][..one]));
                 f(s, row);
             }
         }
@@ -457,61 +592,42 @@ impl Column {
 
     /// The first step to leave out slots: a new file without them. `moved` has the new number
     /// of every slot. Nothing has changed yet, so this may fail. Where the cache cannot be
-    /// written, vectors stay in memory, if there is enough.
+    /// written, vectors stay in memory, if there is enough. A damaged one stays damaged.
     pub fn tidy(&self, moved: &[u32]) -> Result<Tidied, String> {
+        let new = |old: &u32| Some(moved[*old as usize]).filter(|new| *new != u32::MAX);
+        let mut damaged: HashSet<u32> = self.damaged.iter().filter_map(new).collect();
+        let mut found = Vec::new();
         if self.coder.is_none() {
-            return Ok(Tidied(Left::Here));
+            return Ok(Tidied { left: Left::Here, damaged, found });
         }
-        let size = self.params.size;
-        let (mut to, mut cache, mut full) = (Vec::new(), None, false);
-        let mut now: Vec<f32> = Vec::with_capacity(CHUNK * size);
-        let (mut failed, mut here) = (None, false);
         let left = moved.iter().filter(|new| **new != u32::MAX).count();
-        let live = moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX);
-        self.try_each(live.map(|(old, _)| old as u32), |_, row| {
-            if failed.is_some() || here {
+        let (to, now, cache) = (Vec::new(), Vec::new(), None);
+        let mut p = Packer { from: self, left, to, now, cache, full: false, here: false };
+        let mut done = Ok(());
+        let some = (0..moved.len() as u32).filter(|old| self.present[*old as usize] && new(old).is_some());
+        self.try_each(some, |old, row| {
+            if done.is_err() || p.here {
                 return;
             }
-            if now.len() == CHUNK * size {
-                let written =
-                    if full { Ok(()) } else { Cache::write(&mut cache, &self.params, to.len(), &now) };
-                if let Err(e) = written {
-                    full = true;
-                    if !self.in_file() {
-                        // Nothing has to be copied.
-                        here = true;
-                        return;
+            let slot = moved[old as usize];
+            let row = match row {
+                Ok(row) => Some(row),
+                Err(Broken::Row) => {
+                    if damaged.insert(slot) {
+                        found.push(old);
                     }
-                    let need = (left - to.len() * CHUNK) * size * 4;
-                    if memory::short(need).is_some() {
-                        failed =
-                            Some(format!("the vector cache cannot be written, and memory is short: {e}"));
-                        return;
-                    }
-                    eprintln!("vector cache: {e}; keeping original vectors in memory");
+                    None
                 }
-                if full {
-                    to.push(Rows::Memory(std::mem::replace(&mut now, Vec::with_capacity(CHUNK * size))));
-                } else {
-                    to.push(Rows::Cached);
-                    now.clear();
-                }
-            }
-            match row {
-                Ok(row) => now.extend_from_slice(row),
-                Err(e) => failed = Some(e),
-            }
+                Err(e) => return done = Err(e.into()),
+            };
+            done = p.add(slot as usize, row);
         });
-        if let Some(e) = failed {
-            return Err(e);
+        done?;
+        while p.to.len() < left.div_ceil(CHUNK) && !p.here {
+            p.close()?;
         }
-        if here {
-            return Ok(Tidied(Left::Here));
-        }
-        if !now.is_empty() {
-            to.push(Rows::Memory(now));
-        }
-        Ok(Tidied(Left::New(to, cache, full)))
+        let left = if p.here { Left::Here } else { Left::New(p.to, p.cache, p.full) };
+        Ok(Tidied { left, damaged, found })
     }
 
     /// The second step, which cannot fail.
@@ -519,13 +635,16 @@ impl Column {
         let size = self.params.size;
         if let Some(c) = &self.coder {
             let row = c.row();
-            for (chunk, moved) in std::mem::take(&mut self.codes).into_iter().zip(moved.chunks(self.per)) {
+            let all = moved.chunks(self.per).zip(self.present.chunks(self.per));
+            for (chunk, (moved, present)) in std::mem::take(&mut self.codes).into_iter().zip(all) {
                 for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
-                    add_code(&mut self.codes, self.per, *new as usize, &chunk[i * row..][..row]);
+                    let code = present[i].then(|| &chunk[i * row..][..row]);
+                    add_code(&mut self.codes, self.per, *new as usize, row, code);
                 }
             }
         }
-        if let Tidied(Left::New(rows, cache, full)) = tidied {
+        self.damaged = tidied.damaged;
+        if let Left::New(rows, cache, full) = tidied.left {
             (self.rows, self.cache, self.cache_failed) = (rows, cache, full);
         } else {
             self.cache_failed = self.coder.is_some();
@@ -533,7 +652,8 @@ impl Column {
                 ($kind:ident, $zero:expr) => {{
                     let all = std::mem::take(&mut self.rows).into_iter();
                     let all = all.map(|r| if let Rows::$kind(r) = r { r } else { Vec::new() }).collect();
-                    squeeze(all, size, moved, &vec![$zero; size]).into_iter().map(Rows::$kind).collect()
+                    let all = squeeze(all, size, moved, &self.present, $zero).into_iter();
+                    all.map(|r| if r.is_empty() { Rows::Absent } else { Rows::$kind(r) }).collect()
                 }};
             }
             self.rows = match self.params.kind {
@@ -748,6 +868,63 @@ mod tests {
         }
     }
 
+    /// Many points can be without a vector that was added later.
+    #[test]
+    fn slots_without_a_vector_take_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = |c: &Column| c.rows.iter().filter(|r| matches!(r, Rows::Absent)).count();
+        for kind in [Type::Full, Type::Half, Type::Bytes] {
+            for bits in [0, 8] {
+                let new = |bits| params(bits, kind, dir.path().to_path_buf());
+                let mut c = Column::absent(new(bits), 3000);
+                (0..6000).for_each(|_| c.push(None));
+                let mut right: Vec<Option<u32>> = vec![None; 9000];
+                // Chunks 8 and 9 have some, the first one not from its start.
+                for i in 0..1100 {
+                    c.push(Some(&row(i)));
+                    right.push(Some(i));
+                }
+                (0..4000).for_each(|_| c.push(None));
+                right.resize(14_100, None);
+                assert_eq!((c.rows.len(), none(&c)), (14, 12), "{kind:?} {bits}");
+                check(&c, &right);
+                let moved: Vec<u32> =
+                    (0..14_100).map(|s| if s % 2 == 0 { s / 2 } else { u32::MAX }).collect();
+                let tidied = c.tidy(&moved).unwrap();
+                c.renumber(&moved, tidied);
+                right = right.into_iter().step_by(2).collect();
+                assert_eq!((c.rows.len(), none(&c)), (7, 6), "{kind:?} {bits}");
+                check(&c, &right);
+                let next = new(if bits == 0 { 8 } else { 0 });
+                if c.in_file() {
+                    c = c.changed(next).unwrap();
+                } else {
+                    c.change(next);
+                }
+                assert_eq!((c.rows.len(), none(&c)), (7, 6), "{kind:?} {bits}");
+                check(&c, &right);
+                (0..700).for_each(|i| {
+                    c.push(Some(&row(i)));
+                    right.push(Some(i));
+                });
+                check(&c, &right);
+            }
+        }
+    }
+
+    /// Nobody checked whether there is memory for all originals.
+    #[test]
+    fn other_codes_need_a_cache_that_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let mut c = Column::new(params(8, Type::Full, path.clone()));
+        (0..5000).for_each(|i| c.push(Some(&row(i))));
+        std::fs::rename(&path, dir.path().join("away")).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(c.changed(params(4, Type::Full, path.clone())).is_err());
+        assert!(c.changed(params(0, Type::Full, path)).is_ok(), "without codes, there is no file");
+    }
+
     /// With wide vectors, a few hundred of them need more memory than a request may have.
     #[test]
     fn reading_many_vectors_counts_as_memory() {
@@ -786,9 +963,9 @@ mod tests {
         let mut bad = Vec::new();
         c.try_each(0..3000, |s, row| bad.extend(row.is_err().then_some(s)));
         assert_eq!(bad, [77]);
-        // Nothing is moved from there, and the index gets the vector from its code.
+        // It moves as a damaged one, and the index gets the vector from its code.
         let moved: Vec<u32> = (0..3000).collect();
-        assert!(c.tidy(&moved).is_err());
+        assert_eq!(c.tidy(&moved).unwrap().found, [77]);
         c.graph.grow(3000);
         (0..3000).for_each(|s| c.insert(s));
         assert!(!c.graph.node(77).1[0].is_empty());

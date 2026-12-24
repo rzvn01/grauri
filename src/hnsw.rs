@@ -43,6 +43,7 @@ pub struct Hnsw {
     row: usize,
     per: usize,
     /// The lowest layer: for each node the number of links, and room for all it may have.
+    /// Blocks are empty until one of their nodes gets a link.
     blocks: Vec<RwLock<Box<[u8]>>>,
     upper: Upper,
     entry: RwLock<Option<(u32, usize)>>,
@@ -97,9 +98,7 @@ impl Hnsw {
     }
 
     fn add_blocks(&mut self) {
-        let (row, per) = (self.row, self.per);
-        let block = || RwLock::new(vec![0; row * per].into_boxed_slice());
-        self.blocks.resize_with(self.len.div_ceil(per), block);
+        self.blocks.resize_with(self.len.div_ceil(self.per), RwLock::default);
     }
 
     /// Makes room for nodes up to `len`. They are unreachable until inserted.
@@ -151,7 +150,9 @@ impl Hnsw {
         }
         let id = id as usize;
         let block = self.blocks[id / self.per].read();
-        read(&block[id % self.per * self.row..][..self.row], self.width, f);
+        if !block.is_empty() {
+            read(&block[id % self.per * self.row..][..self.row], self.width, f);
+        }
     }
 
     fn links(&self, id: u32, layer: usize) -> Vec<u32> {
@@ -173,12 +174,20 @@ impl Hnsw {
         }
         let id = id as usize;
         let mut block = self.blocks[id / self.per].write();
-        let own = &mut block[id % self.per * self.row..][..self.row];
+        let own = id % self.per * self.row..(id % self.per + 1) * self.row;
         let mut links = Vec::with_capacity(self.cap(0) + 1);
-        read(own, self.width, |n| links.push(n));
+        if !block.is_empty() {
+            read(&block[own.clone()], self.width, |n| links.push(n));
+        }
         f(&mut links);
         links.truncate(self.cap(0));
-        write(own, self.width, &links);
+        if block.is_empty() {
+            if links.is_empty() {
+                return;
+            }
+            *block = vec![0; self.row * self.per].into_boxed_slice();
+        }
+        write(&mut block[own], self.width, &links);
     }
 
     /// Level and links of a node, for a file.
@@ -249,7 +258,12 @@ impl Hnsw {
         self.blocks.shrink_to_fit();
         // The room after the last node belongs to nobody.
         if let Some(last) = self.blocks.last_mut().filter(|_| len % per > 0) {
-            last.get_mut()[len % per * row..].fill(0);
+            last.get_mut().iter_mut().skip(len % per * row).for_each(|b| *b = 0);
+        }
+        for block in self.blocks.iter_mut().map(RwLock::get_mut) {
+            if block.chunks(row).all(|node| node[..2] == [0, 0]) {
+                *block = Box::default();
+            }
         }
         weak
     }
@@ -479,6 +493,20 @@ mod tests {
     fn insert(g: &Hnsw, all: &[[f32; 6]], id: u32) {
         let near = |a: u32, b: u32| sim(&all[a as usize], &all[b as usize]);
         g.insert(id, &|s| near(id, s), &near);
+    }
+
+    #[test]
+    fn nodes_that_are_not_there_take_no_room() {
+        let all = points(3000);
+        let mut g = Hnsw::new(8, 60);
+        g.grow(3000);
+        (1000..1500).for_each(|i| insert(&g, &all, i));
+        let used = |g: &Hnsw| g.blocks.iter().filter(|b| !b.read().is_empty()).count() * g.per;
+        assert!((500..600).contains(&used(&g)), "{}", used(&g));
+        let moved: Vec<u32> = (0..3000).map(|i| if i % 5 > 0 { i - i / 5 - 1 } else { u32::MAX }).collect();
+        g.renumber(&moved);
+        assert!(used(&g) < 600, "{}", used(&g));
+        assert!(!g.node(moved[1201] as usize).1[0].is_empty());
     }
 
     #[test]

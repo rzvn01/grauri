@@ -71,7 +71,7 @@ These values vary by about 10 % from one start to the next.
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
-A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else. Each has a checksum there: a damaged one makes the request fail, and a restart fills the cache again. A standby that needs a damaged one to carry out a change loads its data again by itself.
+A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else. Each has a checksum there: a damaged one makes the request fail, and a restart fills the cache again. A standby that needs a damaged one to carry out a change loads its data again by itself. When deleted points are left out, a damaged vector stays as it is and the log names its point; writing the point again repairs it.
 
 What a point needs besides its payload, with the default `m` of 16:
 
@@ -146,7 +146,7 @@ Grauri knows how much memory it may use: `GRAURI_MEMORY_MB`, or the limit of the
 2. The room of deleted points is used again earlier, see above.
 3. New data that would need the reserve is refused with status 507 (`RESOURCE_EXHAUSTED` over gRPC) and the reason. The memory that the search index will need for points that it does not have yet counts as used.
 
-Searches, deletions, requests that make points smaller, restarts and a change of the leader go on. Writes start again as soon as there is room. Creating a payload index is refused as well, and so are settings that would need more memory, for example turning `on_disk` off, and answers that would not fit. A single request that alone needs more than there is gets the same status, with the advice to send it in parts. A limit below 256 MB leaves little for data. Up to a limit of 1 GB, the process does without memory pages of 2 MB, which saves room and makes searches slightly slower.
+Searches, deletions, requests that make points smaller, restarts and a change of the leader go on. Writes start again as soon as there is room. Creating a payload index is refused as well, and so are settings that would need more memory, for example turning `on_disk` off or adding a vector name to very many points, and answers that would not fit. A single request that alone needs more than there is gets the same status, with the advice to send it in parts. A limit below 256 MB leaves little for data. Up to a limit of 1 GB, the process does without memory pages of 2 MB, which saves room and makes searches slightly slower.
 
 **Standbys** must take over everything that the leader has acknowledged, so they never refuse a change, and use their reserve for it. The leader decides by its own memory and does not know that of the others. Give all instances the same limit: a standby with less can be ended by the system although the leader still accepts data. It then starts again and reads everything, and the leader goes on. A standby with less than its reserve says so in its log. If it takes the lead, it refuses new data itself.
 
@@ -168,6 +168,8 @@ Measured on Kubernetes with NFS storage, 4 CPU cores, one million points of 384 
 Loading took about two minutes. The index was complete after 7 to 11 minutes; until then, searches are complete but slower. The process was ready 27 seconds after its pod was deleted.
 
 After a start, the first searches of a quantized collection are slower, because original vectors are read from the cache directory for the first time. A local disk for `GRAURI_CACHE` helps.
+
+Many searches with `exact` at the same time in quantized collections with long vectors can be refused with status 400: they read the originals from the cache directory, and all readers together may use 256 MB for that and for large answers. Try again in a moment, or send fewer at a time.
 
 Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. An index only suggests candidates; each is checked against the stored payload.
 
