@@ -150,7 +150,7 @@ Searches, deletions, requests that make points smaller, restarts and a change of
 
 **Standbys** must take over everything that the leader has acknowledged, so they never refuse a change, and use their reserve for it. The leader decides by its own memory and does not know that of the others. Give all instances the same limit: a standby with less can be ended by the system although the leader still accepts data. It then starts again and reads everything, and the leader goes on. A standby with less than its reserve says so in its log. If it takes the lead, it refuses new data itself.
 
-Watch `grauri_memory_used_bytes`, which leaves out files that the system can drop, together with `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`.
+Watch `grauri_memory_used_bytes`, which leaves out files that the system can drop, together with `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`. They are missing if there is no limit (`GRAURI_MEMORY_MB=0`).
 
 ## Speed
 

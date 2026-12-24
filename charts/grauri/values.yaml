@@ -98,6 +98,7 @@ resources:
     memory: 1Gi
   # New data is refused before a pod reaches its limit, so give all pods the same.
   # Every pod holds all data: one million vectors with 384 dimensions need a limit of about 2.5 GB, or 1 GB quantized.
+  # Vectors and payloads in files need less, see "Vectors on disk" there.
   limits:
     cpu: "2"
     memory: 2Gi
