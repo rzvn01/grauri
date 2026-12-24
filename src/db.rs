@@ -8,7 +8,7 @@ use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
 use crate::fsio::crash_point;
-use crate::gate::{Entry, Gate, Quiet};
+use crate::gate::{Entry, Gate, Quiet, Ready};
 use crate::ha::Ha;
 use crate::index::{Field, FieldIndex};
 use crate::memory;
@@ -45,7 +45,7 @@ pub struct Collection {
     /// `on_disk` has the present meaning, see `parse_params`.
     pub small: AtomicBool,
     /// The order of the changes. It is closed once the collection is deleted.
-    gate: Gate,
+    gate: Gate<Durable>,
     operations: AtomicU64,
     /// `Inner::expected` when it was looked at last.
     expected: AtomicUsize,
@@ -146,7 +146,7 @@ pub struct Db {
     /// Held while somebody looks whether his points fit, and adds them to the next number.
     admitting: Mutex<()>,
     /// Memory for points that were handed over to the log and are not visible yet.
-    on_the_way: AtomicUsize,
+    on_the_way: Arc<AtomicUsize>,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
     /// Bytes of points that were written since then, maybe in place of older ones.
@@ -192,30 +192,40 @@ const MOMENT: Duration = Duration::from_secs(5);
 const LOOK_AGAIN: u64 = 16 << 20;
 
 /// A write that was handed over to the log.
-struct Sent<'a> {
+struct Sent {
     pending: Pending,
-    kept: Kept<'a>,
+    kept: Kept,
 }
 
 /// To be kept until a write is visible: the engine cannot end before, and the memory counts as
 /// used. Otherwise this instance could follow another leader already, and the late change would
 /// meet contents that are newer.
 #[must_use = "the change has to become visible first"]
-struct Kept<'a> {
+struct Kept {
     _engine: Arc<Engine>,
-    memory: OnTheWay<'a>,
+    memory: OnTheWay,
 }
 
-struct OnTheWay<'a>(&'a AtomicUsize, usize);
+struct OnTheWay(Arc<AtomicUsize>, usize);
 
-impl<'a> OnTheWay<'a> {
-    fn new(sum: &'a AtomicUsize, bytes: usize) -> OnTheWay<'a> {
+impl OnTheWay {
+    fn new(sum: &Arc<AtomicUsize>, bytes: usize) -> OnTheWay {
         sum.fetch_add(bytes, Ordering::SeqCst);
-        OnTheWay(sum, bytes)
+        OnTheWay(sum.clone(), bytes)
     }
 }
 
-impl Drop for OnTheWay<'_> {
+/// Changes that are in the log, for each part its own. Their memory counts until they are
+/// visible.
+struct Durable {
+    changes: Vec<Vec<Change>>,
+    _memory: OnTheWay,
+}
+
+/// Searches wait while changes become visible, so not many more points than this at once.
+const AT_ONCE: usize = 2000;
+
+impl Drop for OnTheWay {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::SeqCst);
     }
@@ -406,6 +416,19 @@ impl Collection {
         let mut held: Vec<_> = own.map(|(p, c)| (p.write(), c)).collect();
         for (inner, changes) in &mut held {
             std::mem::take(changes).into_iter().for_each(|x| inner.apply(x));
+        }
+    }
+
+    /// The same for durable changes that follow each other. While this waits for the locks behind
+    /// a long search, more of them can get ready, so it looks what there is after that.
+    fn show(&self, ready: &mut Ready<Durable>) {
+        let (mut held, mut points) = (self.write(), 0);
+        while points < AT_ONCE {
+            let Some(one) = ready.next() else { return };
+            for (inner, changes) in held.iter_mut().zip(one.changes) {
+                points += changes.len();
+                changes.into_iter().for_each(|x| inner.apply(x));
+            }
         }
     }
 
@@ -826,7 +849,7 @@ impl Db {
             turn: Mutex::default(),
             promised: AtomicUsize::new(0),
             admitting: Mutex::default(),
-            on_the_way: AtomicUsize::new(0),
+            on_the_way: Arc::default(),
             untidy: AtomicBool::new(true),
             aged: AtomicUsize::new(0),
             early: Mutex::default(),
@@ -1127,7 +1150,7 @@ impl Db {
         data: usize,
         more: usize,
         settle: &dyn Fn(),
-    ) -> ApiResult<OnTheWay<'_>> {
+    ) -> ApiResult<OnTheWay> {
         let all: Vec<_> = self.collections.read().values().cloned().collect();
         let short = |on_the_way: usize| {
             let promised = self.promised.load(Ordering::SeqCst) + on_the_way;
@@ -1192,13 +1215,13 @@ impl Db {
     }
 
     /// Returns once it is durable. The caller changes the memory after that.
-    fn write(&self, ops: Vec<Op>) -> ApiResult<Kept<'_>> {
+    fn write(&self, ops: Vec<Op>) -> ApiResult<Kept> {
         self.write_with(ops, Some(0))
     }
 
     /// `more` is memory that will be needed besides the data itself, None if the data gets
     /// smaller.
-    fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<Kept<'_>> {
+    fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<Kept> {
         let sent = self.hand_over(ops, more, &|| {})?;
         sent.pending.wait()?;
         crash_point("written-before-visible");
@@ -1207,7 +1230,7 @@ impl Db {
 
     /// The first half of `write_with`. After an error, nothing was written. `settle` waits for
     /// what the caller has handed over before.
-    fn hand_over(&self, ops: Vec<Op>, more: Option<usize>, settle: &dyn Fn()) -> ApiResult<Sent<'_>> {
+    fn hand_over(&self, ops: Vec<Op>, more: Option<usize>, settle: &dyn Fn()) -> ApiResult<Sent> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         // Settings and accounts are small and may be needed to make room.
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
@@ -1860,7 +1883,7 @@ impl Db {
     }
 
     /// The right to hand over the next change of points.
-    fn enter<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Entry<'a>> {
+    fn enter<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Entry<'a, Durable>> {
         let entry = c.gate.enter();
         if c.gate.is_closed() {
             return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")));
@@ -1869,7 +1892,7 @@ impl Db {
     }
 
     /// The collection for one change alone. All changes before are visible.
-    fn lock<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Quiet<'a>> {
+    fn lock<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Quiet<'a, Durable>> {
         Ok(self.enter(c, name)?.quiet())
     }
 
@@ -1917,23 +1940,23 @@ impl Db {
             c.compact(true, false);
         }
         let sent = self.hand_over(ops, grows.then_some(0), &|| entry.settle())?;
+        // The numbers follow the log.
+        let number = number();
         let ticket = entry.leave();
         crash_point("handed-over");
         let written = sent.pending.wait();
         crash_point("written-before-visible");
-        // Taken after a failure as well: the ones behind it wait for this one.
-        let turn = ticket.turn();
+        let Kept { _engine, memory } = sent.kept;
+        let change = written.is_ok().then_some(Durable { changes, _memory: memory });
+        // After a failure as well: the ones behind it wait for this one.
+        ticket.finish(change, |ready| {
+            c.show(ready);
+            c.compact(memory::short(0).is_some(), false);
+        });
         written.map_err(|e| match e {
             Error::Io(why) if again && self.ha.is_some() => Error::Stopped(why),
             e => e,
         })?;
-        c.apply(changes);
-        c.compact(memory::short(0).is_some(), false);
-        // Before the next one has its turn: the numbers follow the log, and whoever waits for
-        // this change does not count its memory any more.
-        let number = number();
-        drop(sent.kept.memory);
-        drop(turn);
         crash_point("visible-before-answer");
         Ok(number)
     }

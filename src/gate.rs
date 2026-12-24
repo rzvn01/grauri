@@ -4,6 +4,8 @@
 //! that happens one after the other. Then many of them wait for the log together, so that they
 //! share a sync. Those that are durable become visible in the order in which they were handed
 //! over, which is their order in the log: every change gets a number, and waits for its turn.
+//! The first one makes all visible that are ready. Then they need the lock of the contents only
+//! once; otherwise each of them would wait for the searches that run.
 //!
 //! Until then, whoever reads the collection does not see it. So a change that depends on what
 //! is stored has to `settle` first: it keeps others out and waits until all changes before it
@@ -14,11 +16,13 @@
 //! Whoever holds the list of collections or of aliases never waits here: a change that has its
 //! turn may need them.
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 const PLACES: usize = 64;
 
-pub struct Gate {
+/// `T` is what a change does to the contents.
+pub struct Gate<T> {
     /// How many changes were handed over.
     entry: Mutex<u64>,
     /// How many of them are done: visible, or failed.
@@ -28,28 +32,31 @@ pub struct Gate {
     places: [Condvar; PLACES],
     /// The newest change that knows its result.
     known: AtomicU64,
+    /// Changes that know their result and are not done, None if they failed.
+    ready: Mutex<BTreeMap<u64, Option<T>>>,
     closed: AtomicBool,
 }
 
-impl Default for Gate {
-    fn default() -> Gate {
+impl<T> Default for Gate<T> {
+    fn default() -> Gate<T> {
         Gate {
             entry: Mutex::new(0),
             line: Mutex::new(0),
             places: [const { Condvar::new() }; PLACES],
             known: AtomicU64::new(0),
+            ready: Mutex::default(),
             closed: AtomicBool::new(false),
         }
     }
 }
 
-impl Gate {
-    pub fn enter(&self) -> Entry<'_> {
+impl<T> Gate<T> {
+    pub fn enter(&self) -> Entry<'_, T> {
         Entry { gate: self, handed: self.entry.lock() }
     }
 
     /// Nobody changes the collection while this exists, and no change is on its way.
-    pub fn quiet(&self) -> Quiet<'_> {
+    pub fn quiet(&self) -> Quiet<'_, T> {
         self.enter().quiet()
     }
 
@@ -80,80 +87,116 @@ impl Gate {
 }
 
 /// The right to hand over the next change.
-pub struct Entry<'a> {
-    gate: &'a Gate,
+pub struct Entry<'a, T> {
+    gate: &'a Gate<T>,
     handed: MutexGuard<'a, u64>,
 }
 
-impl<'a> Entry<'a> {
+impl<'a, T> Entry<'a, T> {
     /// Waits until all changes before are visible.
     pub fn settle(&self) {
         drop(self.gate.reached(*self.handed));
     }
 
-    pub fn quiet(self) -> Quiet<'a> {
+    pub fn quiet(self) -> Quiet<'a, T> {
         let line = self.gate.reached(*self.handed);
         Quiet { entry: self, _line: line }
     }
 
     /// The change was handed over. Lets the next one in.
-    pub fn leave(mut self) -> Ticket<'a> {
+    pub fn leave(mut self) -> Ticket<'a, T> {
         *self.handed += 1;
         Ticket { gate: self.gate, number: *self.handed, used: false }
     }
 }
 
-pub struct Quiet<'a> {
-    entry: Entry<'a>,
+pub struct Quiet<'a, T> {
+    entry: Entry<'a, T>,
     _line: MutexGuard<'a, u64>,
 }
 
-impl Quiet<'_> {
+impl<T> Quiet<'_, T> {
     /// The collection is gone, for all who come later.
     pub fn close(&self) {
         self.entry.gate.closed.store(true, SeqCst);
     }
 }
 
-/// The number of a change that is on its way. It has to know its result before its turn.
-pub struct Ticket<'a> {
-    gate: &'a Gate,
+/// The number of a change that is on its way.
+pub struct Ticket<'a, T> {
+    gate: &'a Gate<T>,
     number: u64,
     used: bool,
 }
 
-impl<'a> Ticket<'a> {
-    /// Waits until all changes before are done. This one is done when the turn is dropped,
-    /// also if it failed.
-    pub fn turn(mut self) -> Turn<'a> {
+impl<T> Ticket<'_, T> {
+    /// Returns once this change is done: `change` is visible, or it is None because it failed.
+    /// The first one calls `apply` with all changes that are ready, its own and those behind it.
+    /// `apply` takes as many as it wants, one at least.
+    pub fn finish(mut self, change: Option<T>, apply: impl Fn(&mut Ready<T>)) {
         self.used = true;
-        self.take()
-    }
-
-    fn take(&self) -> Turn<'a> {
-        self.gate.known.fetch_max(self.number, SeqCst);
-        Turn { gate: self.gate, line: self.gate.reached(self.number - 1) }
-    }
-}
-
-impl Drop for Ticket<'_> {
-    fn drop(&mut self) {
-        // After a panic. The later ones would wait for ever.
-        if !self.used {
-            drop(self.take());
+        let gate = self.gate;
+        gate.ready.lock().insert(self.number, change);
+        gate.known.fetch_max(self.number, SeqCst);
+        let mut ready = Ready { gate, line: gate.line.lock() };
+        while *ready.line < self.number {
+            if gate.ready.lock().contains_key(&(*ready.line + 1)) {
+                apply(&mut ready);
+            } else {
+                gate.places[self.number as usize % PLACES].wait(&mut ready.line);
+            }
         }
     }
 }
 
-pub struct Turn<'a> {
-    gate: &'a Gate,
+impl<T> Drop for Ticket<'_, T> {
+    fn drop(&mut self) {
+        // After a panic. The later ones would wait for ever.
+        if !self.used {
+            self.gate.ready.lock().insert(self.number, None);
+            self.gate.known.fetch_max(self.number, SeqCst);
+            drop(Ready { gate: self.gate, line: self.gate.line.lock() });
+        }
+    }
+}
+
+/// Changes that become visible now, in their order. Failed ones are left out.
+pub struct Ready<'a, T> {
+    gate: &'a Gate<T>,
     line: MutexGuard<'a, u64>,
 }
 
-impl Drop for Turn<'_> {
+impl<T> Ready<'_, T> {
+    /// The next one is done if it is ready, and gives what it had.
+    fn count(&mut self) -> Option<Option<T>> {
+        let next = *self.line + 1;
+        let change = self.gate.ready.lock().remove(&next)?;
+        *self.line = next;
+        self.gate.places[next as usize % PLACES].notify_all();
+        Some(change)
+    }
+}
+
+impl<T> Iterator for Ready<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        loop {
+            if let Some(change) = self.count()? {
+                return Some(change);
+            }
+        }
+    }
+}
+
+impl<T> Drop for Ready<'_, T> {
     fn drop(&mut self) {
-        *self.line += 1;
-        self.gate.places[*self.line as usize % PLACES].notify_all();
+        // Nobody may be there any more for those that failed.
+        while matches!(self.gate.ready.lock().get(&(*self.line + 1)), Some(None)) {
+            self.count();
+        }
+        // The next one goes on if this one did not take all.
+        self.gate.places[(*self.line + 1) as usize % PLACES].notify_all();
     }
 }
 
@@ -169,48 +212,70 @@ mod tests {
     #[test]
     fn changes_take_their_turn_whoever_is_ready_first() {
         let (gate, seen) = (Gate::default(), Mutex::new(Vec::new()));
+        let show = |ready: &mut Ready<i32>| seen.lock().extend(ready.take(7));
         std::thread::scope(|s| {
             // More than there are places to wait.
             let all: Vec<_> = (0..200).map(|n| (n, gate.enter().leave())).collect();
             for (n, ticket) in all.into_iter().rev() {
-                let seen = &seen;
-                s.spawn(move || {
-                    let _turn = ticket.turn();
-                    seen.lock().push(n);
-                });
+                let show = &show;
+                s.spawn(move || ticket.finish((n % 10 > 0).then_some(n), show));
             }
         });
-        assert_eq!(*seen.lock(), (0..200).collect::<Vec<_>>());
+        assert_eq!(*seen.lock(), (0..200).filter(|n| n % 10 > 0).collect::<Vec<_>>());
         gate.enter().settle();
     }
 
     #[test]
     fn a_change_that_panics_or_fails_does_not_hold_up_the_others() {
-        let gate = Gate::default();
+        let (gate, seen) = (Gate::default(), Mutex::new(Vec::new()));
         let (first, second, third) = (gate.enter().leave(), gate.enter().leave(), gate.enter().leave());
         std::thread::scope(|s| {
-            let last = s.spawn(move || drop(third.turn()));
+            let last = s.spawn(|| third.finish(Some(3), |ready| seen.lock().extend(ready)));
             let broken = s.spawn(move || {
-                catch_unwind(AssertUnwindSafe(move || {
-                    let _ticket = second;
-                    panic!("on purpose");
-                }))
-            });
-            std::thread::sleep(MOMENT);
-            assert!(!last.is_finished() && !broken.is_finished(), "they come after the first one");
-            let one = catch_unwind(AssertUnwindSafe(move || {
-                let _turn = first.turn();
+                let _ticket = second;
                 panic!("on purpose");
+            });
+            assert!(broken.join().is_err());
+            std::thread::sleep(MOMENT);
+            assert!(!last.is_finished(), "it comes after the first one");
+            let one = catch_unwind(AssertUnwindSafe(|| {
+                first.finish(Some(1), |ready| {
+                    ready.next();
+                    panic!("on purpose");
+                })
             }));
-            assert!(one.is_err() && broken.join().unwrap().is_err());
+            assert!(one.is_err());
             last.join().unwrap();
         });
-        assert_eq!(*gate.quiet()._line, 3);
+        assert_eq!((*gate.quiet()._line, &seen.lock()[..]), (3, &[3][..]));
+    }
+
+    /// The one that takes some leaves the others to those that wait behind it.
+    #[test]
+    fn changes_that_are_ready_become_visible_together() {
+        let (gate, seen) = (Gate::default(), Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..30).map(|_| gate.enter().leave()).collect();
+            let hold = gate.hold();
+            for (n, ticket) in all.into_iter().enumerate() {
+                let seen = &seen;
+                s.spawn(move || {
+                    ticket.finish(Some(n), |ready| seen.lock().push(ready.take(10).collect::<Vec<_>>()))
+                });
+            }
+            while gate.ready.lock().len() < 30 {
+                std::thread::yield_now();
+            }
+            drop(hold);
+        });
+        let seen = seen.into_inner();
+        assert_eq!(seen.iter().map(Vec::len).collect::<Vec<_>>(), [10, 10, 10]);
+        assert_eq!(seen.concat(), (0..30).collect::<Vec<_>>());
     }
 
     #[test]
     fn whoever_wants_quiet_waits_for_all_and_keeps_others_out() {
-        let gate = Gate::default();
+        let gate = Gate::<()>::default();
         let ticket = gate.enter().leave();
         let (tell, told) = channel();
         std::thread::scope(|s| {
@@ -229,24 +294,24 @@ mod tests {
                 second.send("entered").unwrap();
             });
             assert!(told.recv_timeout(MOMENT).is_err());
-            drop(ticket.turn());
+            ticket.finish(None, |ready| ready.for_each(drop));
             assert_eq!(told.iter().take(3).collect::<Vec<_>>(), ["quiet", "closed", "entered"]);
         });
     }
 
     #[test]
     fn work_in_the_background_lets_durable_changes_go_first() {
-        let gate = Gate::default();
+        let gate = Gate::<()>::default();
         let (first, second, third) = (gate.enter().leave(), gate.enter().leave(), gate.enter().leave());
         std::thread::scope(|s| {
-            let ready = s.spawn(move || drop(second.turn()));
+            let ready = s.spawn(move || second.finish(None, |ready| ready.for_each(drop)));
             while gate.known.load(SeqCst) < 2 {
                 std::thread::yield_now();
             }
             let work = s.spawn(|| *gate.hold());
             std::thread::sleep(MOMENT);
             assert!(!work.is_finished());
-            drop(first.turn());
+            first.finish(None, |ready| ready.for_each(drop));
             ready.join().unwrap();
             // It does not wait for the third one, whose result nobody knows.
             assert_eq!(work.join().unwrap(), 2);
