@@ -259,7 +259,6 @@ impl Hnsw {
     /// `near` compares the new node with others, `sim` any two nodes.
     pub fn insert(&self, id: u32, near: &impl Fn(u32) -> f32, sim: &(impl Fn(u32, u32) -> f32 + Sync)) {
         let level = self.top(id);
-        (0..=level).for_each(|l| self.change(id, l, Vec::clear));
         let (at, top) = {
             let mut entry = self.entry.write();
             match *entry {
@@ -270,6 +269,10 @@ impl Hnsw {
                 Some(e) => e,
             }
         };
+        if at != id {
+            // Searches that begin here need the links that are left.
+            (0..=level).for_each(|l| self.change(id, l, Vec::clear));
+        }
         let fit = |own: u32, layer: usize, list: &mut Vec<u32>| {
             if list.len() > self.cap(layer) {
                 let mut all: Vec<Hit> = list.iter().map(|&n| Hit(sim(own, n), n)).collect();
@@ -470,6 +473,19 @@ mod tests {
     fn insert(g: &Hnsw, all: &[[f32; 6]], id: u32) {
         let near = |a: u32, b: u32| sim(&all[a as usize], &all[b as usize]);
         g.insert(id, &|s| near(id, s), &near);
+    }
+
+    #[test]
+    fn the_node_where_searches_begin_can_be_inserted_again() {
+        let all = points(2000);
+        let mut g = Hnsw::new(8, 60);
+        g.grow(2000);
+        (0..2000).for_each(|i| insert(&g, &all, i));
+        for _ in 0..3 {
+            let (entry, _) = g.entry.read().unwrap();
+            insert(&g, &all, entry);
+            assert!(recall(&g, &all) > 0.97);
+        }
     }
 
     #[test]
