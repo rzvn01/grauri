@@ -25,6 +25,18 @@ pub fn crash_point(name: &str) {
     }
 }
 
+/// Syncs a log. For tests, `GRAURI_SYNC_DELAY_MS` makes that as slow as on a remote storage.
+pub fn sync_log(log: &File) -> io::Result<()> {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    let wanted = || Some(Duration::from_millis(std::env::var("GRAURI_SYNC_DELAY_MS").ok()?.parse().ok()?));
+    if let Some(delay) = DELAY.get_or_init(wanted) {
+        std::thread::sleep(*delay);
+    }
+    log.sync_data()
+}
+
 /// Free bytes for this process, and the size of the file system.
 pub fn room(dir: &Path) -> io::Result<(u64, u64)> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))?;

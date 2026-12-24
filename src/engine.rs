@@ -771,7 +771,7 @@ impl Writer {
         crash_point("log-half-written");
         self.log.write_all(&buf[half..])?;
         crash_point("log-before-sync");
-        self.log.sync_data()?;
+        fsio::sync_log(&self.log)?;
         crash_point("log-after-sync");
         self.check_owner()?;
         self.log_len += buf.len() as u64;
