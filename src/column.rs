@@ -7,9 +7,10 @@ use crate::collection::{Params, Type};
 use crate::distance::Distance;
 use crate::hnsw::Hnsw;
 use crate::ids::keep;
-use crate::limits::tick;
-use crate::memory::{Pages, LARGE};
+use crate::limits::{borrow, tick};
+use crate::memory::{self, Pages, LARGE};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -19,6 +20,9 @@ use std::time::Instant;
 const CHUNK: usize = 1024;
 /// Vectors in the file that are at most this far apart are read together.
 const GAP: usize = 16 << 10;
+/// Most bytes that are read or written together, unless a single vector has more.
+const TOGETHER: usize = 1 << 20;
+const MANY: usize = 4 << 20;
 
 enum Rows {
     Memory(Vec<f32>),
@@ -50,6 +54,8 @@ pub struct Column {
     cache: Option<Cache>,
     /// The cache could not be written; originals stay in memory from then on.
     cache_failed: bool,
+    /// The graph was given up, so its file is of no use either.
+    pub outdated: bool,
 }
 
 struct Cache {
@@ -63,8 +69,15 @@ impl Drop for Cache {
     }
 }
 
-/// Originals of a column in a new cache, after deleted ones were left out.
-pub struct Tidied(Vec<Rows>, Option<Cache>);
+/// Originals of a column after deleted ones were left out.
+pub struct Tidied(Left);
+
+enum Left {
+    /// With their new cache, and whether that could not be written any more.
+    New(Vec<Rows>, Option<Cache>, bool),
+    /// They are all in memory and stay there.
+    Here,
+}
 
 impl Cache {
     /// Writes a full chunk of vectors.
@@ -75,13 +88,19 @@ impl Cache {
             let file = File::options().read(true).write(true).create_new(true).open(&path)?;
             *cache = Some(Cache { file, path });
         }
-        let mut raw = Vec::with_capacity(CHUNK * (params.size + 1));
-        for row in rows.chunks_exact(params.size) {
-            raw.extend_from_slice(row);
-            raw.push(f32::from_bits(crc32fast::hash(bytes_of(row))));
-        }
         let cache = cache.as_ref().expect("cache was just opened");
-        cache.file.write_all_at(bytes_of(&raw), (chunk * CHUNK * (params.size + 1) * 4) as u64)
+        let width = (params.size + 1) * 4;
+        let many = (MANY / width).clamp(1, CHUNK);
+        let mut raw = Vec::with_capacity(many * (params.size + 1));
+        for (i, part) in rows.chunks(many * params.size).enumerate() {
+            raw.clear();
+            for row in part.chunks_exact(params.size) {
+                raw.extend_from_slice(row);
+                raw.push(f32::from_bits(crc32fast::hash(bytes_of(row))));
+            }
+            cache.file.write_all_at(bytes_of(&raw), ((chunk * CHUNK + i * many) * width) as u64)?;
+        }
+        Ok(())
     }
 }
 
@@ -171,7 +190,34 @@ impl Column {
             stored: 0,
             cache: None,
             cache_failed: false,
+            outdated: false,
         }
+    }
+
+    /// Bytes in memory for each vector under these settings, without the search index.
+    pub fn cost(params: &Params) -> usize {
+        if params.bits > 0 {
+            let middle = if params.kind == Type::Bytes { 1.0 } else { 0.0 };
+            return Coder::new(params.size, params.bits, middle, params.distance == Distance::Cosine).row();
+        }
+        params.size
+            * match params.kind {
+                Type::Full => 4,
+                Type::Half => 2,
+                Type::Bytes => 1,
+            }
+    }
+
+    /// Gives the graph up. Searches compare everything until there is a new one.
+    pub fn forget_graph(&mut self) {
+        self.graph = Hnsw::new(self.params.m, self.params.ef_construct);
+        (self.indexed, self.stored, self.outdated) = (0, 0, true);
+        self.open.clear();
+    }
+
+    /// Whether originals are in a file, so that reading them can fail.
+    pub fn in_file(&self) -> bool {
+        self.rows.iter().any(|r| matches!(r, Rows::Cached))
     }
 
     /// Bytes that the search index will need for vectors that are not in it.
@@ -229,18 +275,25 @@ impl Column {
         c
     }
 
-    /// Goes on with the same vectors under other settings.
+    /// The same vectors under other settings. Fails if one of them cannot be read.
+    pub fn changed(&self, params: Params) -> Result<Column, String> {
+        let mut c = Column::new(params);
+        for slot in 0..self.present.len() {
+            let row = self.present[slot].then(|| self.try_at(slot as u32)).transpose()?;
+            c.push(row.as_deref());
+        }
+        Ok(c)
+    }
+
+    /// The same for vectors that are all in memory, which cannot fail. Memory for both forms
+    /// is not needed at any time.
     pub fn change(&mut self, params: Params) {
         let mut c = Column::new(params);
-        self.graph = Hnsw::new(self.params.m, self.params.ef_construct);
-        self.indexed = 0;
-        self.open.clear();
+        self.forget_graph();
         for slot in 0..self.present.len() {
             let row = self.present[slot].then(|| self.at(slot as u32));
             c.push(row.as_deref());
-            // Memory for both forms is not needed at any time. A file can be unreadable, so
-            // what is there stays until the end.
-            if (slot + 1).is_multiple_of(CHUNK) && self.coder.is_none() {
+            if (slot + 1).is_multiple_of(CHUNK) {
                 self.rows[slot / CHUNK] = Rows::Absent;
             }
         }
@@ -317,7 +370,15 @@ impl Column {
         cached.sort_unstable();
         let width = self.width();
         let near = |a: &u32, b: &u32| (b - a) as usize * width <= GAP;
-        let groups: Vec<&[u32]> = cached.chunk_by(near).collect();
+        let mut groups: Vec<&[u32]> = Vec::new();
+        for mut run in cached.chunk_by(near) {
+            while let Some(first) = run.first() {
+                let fits = run.partition_point(|s| (s - first + 1) as usize * width <= TOGETHER).max(1);
+                let (group, others) = run.split_at(fits);
+                groups.push(group);
+                run = others;
+            }
+        }
         let range = |g: &[u32]| (g[0] as usize, (g[g.len() - 1] - g[0]) as usize + 1);
         let (mut raw, one) = (Vec::new(), self.params.size + 1);
         let mut give = |g: &[u32], raw: &[f32]| {
@@ -367,13 +428,16 @@ impl Column {
     pub fn try_each(&self, slots: impl Iterator<Item = u32>, mut f: impl FnMut(u32, Result<&[f32], String>)) {
         let mut slots = slots.peekable();
         let (mut raw, one) = (Vec::new(), self.params.size + 1);
+        // Rows that are read together. Their number divides a chunk.
+        let many = (MANY / self.width()).clamp(1, CHUNK).next_power_of_two().min(CHUNK);
+        let mut held = None;
         while let Some(first) = slots.next() {
-            let chunk = first as usize / CHUNK;
+            let part = first as usize / many;
             let mut group = vec![first];
-            while let Some(s) = slots.next_if(|s| *s as usize / CHUNK == chunk) {
+            while let Some(s) = slots.next_if(|s| *s as usize / many == part) {
                 group.push(s);
             }
-            if !self.is_cached(first) || group.len() < 32 {
+            if !self.is_cached(first) || group.len() < many.min(32) {
                 for s in group {
                     match self.try_at(s) {
                         Ok(row) => f(s, Ok(&row)),
@@ -382,45 +446,72 @@ impl Column {
                 }
                 continue;
             }
-            let done = self.read(chunk * CHUNK, CHUNK, &mut raw);
+            held = held.or_else(|| borrow(many * self.width()));
+            let done = self.read(part * many, many, &mut raw);
             for s in group {
-                let row = done.clone().and_then(|()| checked(&raw[s as usize % CHUNK * one..][..one]));
+                let row = done.clone().and_then(|()| checked(&raw[s as usize % many * one..][..one]));
                 f(s, row);
             }
         }
     }
 
     /// The first step to leave out slots: a new file without them. `moved` has the new number
-    /// of every slot. Nothing has changed yet, so this may fail.
+    /// of every slot. Nothing has changed yet, so this may fail. Where the cache cannot be
+    /// written, vectors stay in memory, if there is enough.
     pub fn tidy(&self, moved: &[u32]) -> Result<Tidied, String> {
-        let mut to = Tidied(Vec::new(), None);
         if self.coder.is_none() {
-            return Ok(to);
+            return Ok(Tidied(Left::Here));
         }
         let size = self.params.size;
+        let (mut to, mut cache, mut full) = (Vec::new(), None, false);
         let mut now: Vec<f32> = Vec::with_capacity(CHUNK * size);
-        let mut failed = None;
+        let (mut failed, mut here) = (None, false);
+        let left = moved.iter().filter(|new| **new != u32::MAX).count();
         let live = moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX);
         self.try_each(live.map(|(old, _)| old as u32), |_, row| {
-            if failed.is_some() {
+            if failed.is_some() || here {
                 return;
             }
             if now.len() == CHUNK * size {
-                match Cache::write(&mut to.1, &self.params, to.0.len(), &now) {
-                    Ok(()) => to.0.push(Rows::Cached),
-                    Err(e) => failed = Some(format!("the vector cache cannot be written: {e}")),
+                let written =
+                    if full { Ok(()) } else { Cache::write(&mut cache, &self.params, to.len(), &now) };
+                if let Err(e) = written {
+                    full = true;
+                    if !self.in_file() {
+                        // Nothing has to be copied.
+                        here = true;
+                        return;
+                    }
+                    let need = (left - to.len() * CHUNK) * size * 4;
+                    if memory::short(need).is_some() {
+                        failed =
+                            Some(format!("the vector cache cannot be written, and memory is short: {e}"));
+                        return;
+                    }
+                    eprintln!("vector cache: {e}; keeping original vectors in memory");
                 }
-                now.clear();
+                if full {
+                    to.push(Rows::Memory(std::mem::replace(&mut now, Vec::with_capacity(CHUNK * size))));
+                } else {
+                    to.push(Rows::Cached);
+                    now.clear();
+                }
             }
             match row {
                 Ok(row) => now.extend_from_slice(row),
                 Err(e) => failed = Some(e),
             }
         });
-        if !now.is_empty() {
-            to.0.push(Rows::Memory(now));
+        if let Some(e) = failed {
+            return Err(e);
         }
-        failed.map_or(Ok(to), Err)
+        if here {
+            return Ok(Tidied(Left::Here));
+        }
+        if !now.is_empty() {
+            to.push(Rows::Memory(now));
+        }
+        Ok(Tidied(Left::New(to, cache, full)))
     }
 
     /// The second step, which cannot fail.
@@ -433,9 +524,11 @@ impl Column {
                     add_code(&mut self.codes, self.per, *new as usize, &chunk[i * row..][..row]);
                 }
             }
-            let Tidied(rows, cache) = tidied;
-            (self.rows, self.cache, self.cache_failed) = (rows, cache, false);
+        }
+        if let Tidied(Left::New(rows, cache, full)) = tidied {
+            (self.rows, self.cache, self.cache_failed) = (rows, cache, full);
         } else {
+            self.cache_failed = self.coder.is_some();
             macro_rules! squeezed {
                 ($kind:ident, $zero:expr) => {{
                     let all = std::mem::take(&mut self.rows).into_iter();
@@ -444,9 +537,9 @@ impl Column {
                 }};
             }
             self.rows = match self.params.kind {
-                Type::Full => squeezed!(Memory, 0.0),
-                Type::Half => squeezed!(Half, half::f16::ZERO),
-                Type::Bytes => squeezed!(Bytes, 0),
+                Type::Half if self.coder.is_none() => squeezed!(Half, half::f16::ZERO),
+                Type::Bytes if self.coder.is_none() => squeezed!(Bytes, 0),
+                _ => squeezed!(Memory, 0.0),
             };
         }
         keep(&mut self.present, moved);
@@ -455,18 +548,19 @@ impl Column {
         self.stored = self.stored.min(self.indexed);
         let open = std::mem::take(&mut self.open);
         self.open = open.into_iter().filter_map(|(s, missing)| Some((new(s)?, missing))).collect();
-        let known: std::collections::HashSet<u32> = self.open.iter().map(|o| o.0).collect();
+        let known: HashSet<u32> = self.open.iter().map(|o| o.0).collect();
+        // Only vectors that should be in the graph count. Other slots have no links either.
+        let inside = |s: &u32| (*s as usize) < self.indexed && self.present[*s as usize];
         let weak = self.graph.renumber(moved);
-        if weak.len() * 4 > self.indexed {
-            // Searches could miss too much until all of these are inserted again. Without an
-            // index, they compare everything meanwhile.
-            self.graph = Hnsw::new(self.params.m, self.params.ef_construct);
-            (self.indexed, self.stored) = (0, 0);
-            self.open.clear();
-            return;
+        let weak: Vec<u32> = weak.into_iter().filter(|s| inside(s) && !known.contains(s)).collect();
+        self.open.extend(weak.into_iter().map(|s| (s, false)));
+        let missing = self.open.iter().filter(|o| o.1 && inside(&o.0)).count();
+        let nodes = (0..self.indexed as u32).filter(inside).count() - missing;
+        let weak = self.open.iter().filter(|o| !o.1).map(|o| o.0).collect();
+        if !self.graph.restored(&weak, nodes) && self.indexed > 0 {
+            // Searches could miss too much until all of these are inserted again.
+            self.forget_graph();
         }
-        let weak = weak.into_iter().filter(|s| (*s as usize) < self.indexed && !known.contains(s));
-        self.open.extend(weak.map(|s| (s, false)));
     }
 
     fn code<'a>(&'a self, c: &Coder, slot: u32) -> Code<'a> {
@@ -611,13 +705,72 @@ mod tests {
                 }
                 check(&c, &right);
                 for bits in [8, 4, 0, 2] {
-                    c.change(new(bits));
+                    if c.in_file() {
+                        c = c.changed(new(bits)).unwrap();
+                    } else {
+                        c.change(new(bits));
+                    }
                     check(&c, &right);
                     assert_eq!((c.indexed, c.graph.len()), (0, 0));
                 }
             }
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no file is left behind");
+    }
+
+    #[test]
+    fn deleted_vectors_go_even_if_the_cache_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, away) = (dir.path().join("cache"), dir.path().join("away"));
+        // The originals are in the file, or already in memory for the same reason.
+        for blocked in [false, true] {
+            if blocked {
+                std::fs::write(&path, "").unwrap();
+            }
+            let mut c = Column::new(params(8, Type::Full, path.clone()));
+            (0..12_000).for_each(|i| c.push(Some(&row(i))));
+            if !blocked {
+                std::fs::rename(&path, &away).unwrap();
+                std::fs::write(&path, "").unwrap();
+            }
+            let moved: Vec<u32> = (0..12_000).map(|s| if s % 2 == 0 { s / 2 } else { u32::MAX }).collect();
+            let tidied = c.tidy(&moved).expect("they stay in memory");
+            c.renumber(&moved, tidied);
+            let mut right: Vec<Option<u32>> = (0..6000).map(|s| Some(s * 2)).collect();
+            check(&c, &right);
+            assert!(c.cache_failed);
+            for i in 0..4000 {
+                c.push(Some(&row(i)));
+                right.push(Some(i));
+            }
+            check(&c, &right);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// With wide vectors, a few hundred of them need more memory than a request may have.
+    #[test]
+    fn reading_many_vectors_counts_as_memory() {
+        use crate::limits::{borrow, run, ALONE};
+        let _alone = ALONE.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let wide = Params { size: 4096, ..params(1, Type::Full, dir.path().to_path_buf()) };
+        let mut c = Column::new(wide);
+        (0..1030).for_each(|i| c.push(Some(&vec![i as f32; 4096])));
+        let read = || {
+            run(true, || {
+                let mut n = 0;
+                c.each(0..1030, |s, row| n += u32::from(row[9] == s as f32));
+                Ok(n)
+            })
+            .0
+        };
+        assert_eq!(read().unwrap(), 1030);
+        let (busy, _held) = run(true, || {
+            let _kept = (borrow(200 << 20), borrow(100 << 20));
+            Ok(std::thread::scope(|s| s.spawn(read).join().unwrap()))
+        });
+        assert!(busy.unwrap().is_err(), "all the memory for readers is in use");
     }
 
     #[test]
@@ -639,5 +792,8 @@ mod tests {
         c.graph.grow(3000);
         (0..3000).for_each(|s| c.insert(s));
         assert!(!c.graph.node(77).1[0].is_empty());
+        let other = |bits| params(bits, Type::Full, dir.path().to_path_buf());
+        assert!(c.changed(other(1)).is_err() && c.changed(other(0)).is_err());
+        assert!(c.present.len() == 3000 && *c.at(76) == row(76));
     }
 }

@@ -295,7 +295,12 @@ impl Payloads {
 
     /// Whether there are so many that reading all of them takes a while.
     pub fn many_in_files(&self) -> bool {
-        self.parts.iter().flatten().map(|p| p.written).sum::<usize>() > PIECE * 16
+        self.in_files() > PIECE * 16
+    }
+
+    /// Bytes in files.
+    pub fn in_files(&self) -> usize {
+        self.parts.iter().flatten().map(|p| p.written).sum()
     }
 
     pub fn moment(&self) -> Moment {

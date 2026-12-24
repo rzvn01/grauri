@@ -881,8 +881,9 @@ impl Db {
         Ok(engine.write(ops)?)
     }
 
-    /// Applies changes that the leader has written.
-    pub(crate) fn absorb(&self, batches: Vec<Vec<Op>>) {
+    /// Applies changes that the leader has written. After an error, everything has to be
+    /// loaded again.
+    pub(crate) fn absorb(&self, batches: Vec<Vec<Op>>) -> Result<(), Error> {
         for ops in batches {
             // Neighbouring changes of one collection become visible together.
             let mut group: Option<(u64, Vec<Change>)> = None;
@@ -913,13 +914,16 @@ impl Db {
                     group.get_or_insert((number, Vec::new())).1.extend(change);
                 } else {
                     self.absorb_points(group.take());
-                    if let Err(e) = self.absorb_settings(&k, v) {
-                        eprintln!("standby: {e}");
+                    match self.absorb_settings(&k, v) {
+                        Err(e @ Error::Behind) => return Err(e),
+                        Err(e) => eprintln!("standby: {e}"),
+                        Ok(()) => {}
                     }
                 }
             }
             self.absorb_points(group.take());
         }
+        Ok(())
     }
 
     /// The next collection gets a higher number.
@@ -974,12 +978,17 @@ impl Db {
         };
         let _changes = c.dropped.lock();
         let (dense, sparse) = self.names_in(&meta["config"], is_small(&meta)).map_err(|_| damaged(k))?;
+        // The leader has stored the setting already. Loading fills the cache again.
+        let ready = c.inner.read().prepare_index(&dense).map_err(|e| {
+            eprintln!("standby: {e}");
+            Error::Behind
+        })?;
         c.small.store(is_small(&meta), Ordering::Relaxed);
         *c.config.write() = meta["config"].clone();
         *c.versions.write() = versions_of(&meta);
         let mut inner = c.inner.write();
         inner.change_names(&dense, &sparse);
-        inner.change_index(&dense);
+        inner.change_index(&dense, ready);
         inner.keep_payloads(payload_cache(&meta["config"], &self.cache));
         let new = meta["schema"].as_object().cloned().unwrap_or_default();
         let gone: Vec<String> = inner.schema().keys().filter(|k| !new.contains_key(*k)).cloned().collect();
@@ -1053,7 +1062,8 @@ impl Db {
         Ok(())
     }
 
-    /// Stores new settings. Searches wait while vectors get other codes. The index is built again if they concern it.
+    /// Stores new settings, unless they cannot be carried out. The index is built again if they
+    /// concern it.
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         check_payload_settings(new)?;
@@ -1087,6 +1097,16 @@ impl Db {
         let small = was || new["vectors"].as_object().is_some_and(|o| o.values().any(set));
         let (dense, _) = parse_config(&config, small)?;
         let cache = payload_cache(&config, &self.cache);
+        // Once they are stored, every start needs the memory for them.
+        let (more, meanwhile) = c.inner.read().index_cost(&dense, cache.is_none());
+        if more > 0 {
+            let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+            self.check_memory(&engine, meanwhile)?;
+        } else if memory::lacks(meanwhile) {
+            return Err(Error::Memory(memory::used(), memory::limit().unwrap_or(0)).into());
+        }
+        // Searches go on meanwhile. Changes wait for the lock above.
+        let ready = c.inner.read().prepare_index(&dense).map_err(ApiError::Outside)?;
         *c.config.write() = config;
         c.small.store(small, Ordering::Relaxed);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -1096,7 +1116,7 @@ impl Db {
             return Err(e);
         }
         let mut inner = c.inner.write();
-        inner.change_index(&dense);
+        inner.change_index(&dense, ready);
         // The payloads that exist follow in the background.
         inner.keep_payloads(cache);
         Ok(())
@@ -1554,10 +1574,19 @@ fn index_loop(db: Weak<Db>) {
         let dir = strong.dir.clone();
         drop(strong);
         for c in all {
-            let (wanted, generation) = {
+            let (wanted, generation, outdated) = {
                 let inner = c.inner.read();
-                (inner.graphs_wanted(), inner.generation)
+                (inner.graphs_wanted(), inner.generation, inner.any_outdated())
             };
+            // The lock is only taken for a moment. If somebody has it, there is a next time.
+            if let Some(mut inner) = c.inner.try_write().filter(|_| outdated) {
+                let names = inner.graphs_outdated();
+                drop(inner);
+                // Standbys read the files of the leader and leave them alone.
+                if db.upgrade().is_some_and(|db| db.leads_now() && db.still_leads()) {
+                    names.iter().for_each(|name| stored::remove(&dir, c.number, name));
+                }
+            }
             for name in wanted {
                 if tried.insert((c.number, generation, name.clone())) {
                     let start = std::time::Instant::now();

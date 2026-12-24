@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use ring::digest;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 const HEAD: u64 = 0x4752_4150_0001;
@@ -59,6 +59,21 @@ pub fn clean(dir: &Path, known: &dyn Fn(u64) -> bool) {
             let _ = fs::remove_file(f.path());
         }
     }
+}
+
+/// Removes the file of a graph that was given up.
+pub fn remove(dir: &Path, number: u64, name: &str) {
+    let _ = fs::remove_file(file(dir, number, name));
+}
+
+/// What is known about the vector of a slot.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sum {
+    /// There is none, or no point.
+    Absent,
+    /// There is one, but it cannot be read.
+    Unknown,
+    Of(u32),
 }
 
 pub fn checksum(v: &[f32]) -> u32 {
@@ -172,16 +187,25 @@ pub fn save(
     done
 }
 
-/// Reads the graph of one vector name and fits it to the present points.
+#[cfg(test)]
+thread_local! {
+    /// What happens after a file was read for the first time.
+    pub static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads the graph of one vector name and fits it to the present points. None if there is
+/// none, if it cannot be read, or if too little of it is left to be of use.
 pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -> Option<(Graph, u64)> {
     let (head, mut graph, generation, end) = {
         let inner = inner.read();
         (inner.graph_settings(name)?, inner.graph_empty(name)?, inner.generation, inner.slots())
     };
-    // Read twice, so that the memory for all nodes is not needed next to the graph.
-    let path = file(dir, number, name);
-    let read = |each: &mut dyn FnMut(Node)| -> Option<()> {
-        let mut f = BufReader::with_capacity(1 << 20, fs::File::open(&path).ok()?);
+    // Read twice, so that the memory for all nodes is not needed next to the graph. It has to
+    // be the same file: the leader can put a newer one in its place at any time.
+    let file = fs::File::open(file(dir, number, name)).ok()?;
+    let read = |each: &mut dyn FnMut(Vec<Node>) -> Option<()>| -> Option<()> {
+        (&file).rewind().ok()?;
+        let mut f = BufReader::with_capacity(1 << 20, &file);
         let (kind, first) = frame::read(&mut f).ok()??;
         let found: Value = serde_json::from_slice(&first).ok()?;
         if kind != HEAD || head.as_object()?.iter().any(|(k, v)| found[k] != *v) {
@@ -193,7 +217,7 @@ pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -
                 (NODES, raw) => {
                     let nodes = decode(&raw)?;
                     count += nodes.len() as u64;
-                    nodes.into_iter().for_each(&mut *each);
+                    each(nodes)?;
                 }
                 (END, raw) => return (raw == count.to_le_bytes()).then_some(()),
                 _ => return None,
@@ -201,7 +225,12 @@ pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -
         }
     };
     let mut old: Vec<(u32, PointId, u32)> = Vec::new();
-    read(&mut |n| old.push((n.slot, n.id, n.sum)))?;
+    read(&mut |nodes| {
+        old.extend(nodes.into_iter().map(|n| (n.slot, n.id, n.sum)));
+        Some(())
+    })?;
+    #[cfg(test)]
+    BETWEEN.take().into_iter().for_each(|f| f());
     // Checksums of the present vectors, a part at a time.
     let mut sums = Vec::with_capacity(end);
     for from in (0..end).step_by(PART) {
@@ -219,34 +248,51 @@ pub(crate) fn load(dir: &Path, number: u64, inner: &RwLock<Inner>, name: &str) -
     {
         let inner = inner.read();
         for (slot, id, sum) in old {
-            if let Some(new) = inner.slot(id).filter(|s| sums.get(*s as usize) == Some(&Some(sum))) {
+            if let Some(new) = inner.slot(id).filter(|s| sums.get(*s as usize) == Some(&Sum::Of(sum))) {
+                if std::mem::replace(&mut there[new as usize], true) {
+                    return None;
+                }
                 now[slot as usize] = new;
-                there[new as usize] = true;
                 usable += 1;
             }
         }
     }
-    let present = sums.iter().filter(|s| s.is_some()).count();
+    let present = sums.iter().filter(|s| **s != Sum::Absent).count();
     if (usable as f64) < present as f64 * ENOUGH {
         return None;
     }
     graph.grow(end);
-    let mut open = Vec::new();
-    read(&mut |n| {
-        let Some(slot) = now.get(n.slot as usize).copied().filter(|s| *s != u32::MAX) else { return };
-        let had = n.links.first().map_or(0, Vec::len);
-        let fit = |layer: Vec<u32>| {
-            let links = layer.into_iter().filter_map(|l| now.get(l as usize).copied());
-            links.filter(|l| *l != u32::MAX).collect::<Vec<u32>>()
-        };
-        let links: Vec<Vec<u32>> = n.links.into_iter().map(fit).collect();
-        if links.first().map_or(0, Vec::len) * 2 < had {
-            open.push((slot, false));
+    let (mut open, mut restored) = (Vec::new(), 0);
+    read(&mut |nodes| {
+        let inner = inner.read();
+        if inner.generation != generation {
+            return None;
         }
-        graph.restore(slot, n.level, links);
+        for n in nodes {
+            let Some(slot) = now.get(n.slot as usize).copied().filter(|s| *s != u32::MAX) else { continue };
+            // On a network file system, even an open file can have other contents now.
+            if inner.id(slot) != n.id || sums[slot as usize] != Sum::Of(n.sum) {
+                return None;
+            }
+            let had = n.links.first().map_or(0, Vec::len);
+            let fit = |layer: Vec<u32>| {
+                let links = layer.into_iter().filter_map(|l| now.get(l as usize).copied());
+                links.filter(|l| *l != u32::MAX).collect::<Vec<u32>>()
+            };
+            let links: Vec<Vec<u32>> = n.links.into_iter().map(fit).collect();
+            if Hnsw::is_weak(had, links.first().map_or(0, Vec::len)) {
+                open.push((slot, false));
+            }
+            graph.restore(slot, n.level, links);
+            restored += 1;
+        }
+        Some(())
     })?;
-    graph.restored(&open.iter().map(|o| o.0).collect());
-    let missing = sums.iter().zip(&there).enumerate().filter(|(_, (sum, there))| sum.is_some() && !**there);
+    if restored != usable || !graph.restored(&open.iter().map(|o| o.0).collect(), usable) {
+        return None;
+    }
+    let missing = sums.iter().zip(&there).enumerate();
+    let missing = missing.filter(|(_, (sum, there))| **sum != Sum::Absent && !**there);
     open.extend(missing.map(|(i, _)| (i as u32, true)));
     Some((Graph { slots: end, graph, open }, generation))
 }

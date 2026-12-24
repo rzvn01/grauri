@@ -202,12 +202,13 @@ impl Ha {
                 }
             }
             let released = beat.as_ref().is_some_and(|b| b.released);
-            match f.poll(beat.as_ref().map_or(0, |b| b.version)) {
+            let done = match f.poll(beat.as_ref().map_or(0, |b| b.version)) {
                 Ok(batches) => db.absorb(batches),
-                Err(e) => {
-                    eprintln!("standby: {e}; loading again");
-                    return Next::Reload;
-                }
+                Err(e) => Err(e),
+            }
+            .map_err(|e| eprintln!("standby: {e}; loading again"));
+            if done.is_err() {
+                return Next::Reload;
             }
             {
                 let mut s = self.state.lock();
@@ -224,7 +225,11 @@ impl Ha {
                 self.state.lock().leader = None;
                 match f.take_over() {
                     Ok(Takeover::Done(engine, rest)) => {
-                        db.absorb(rest);
+                        if let Err(e) = db.absorb(rest) {
+                            // Dropping the engine gives the lead up again.
+                            eprintln!("could not take over: {e}");
+                            return Next::Reload;
+                        }
                         println!("took over as leader after {:.1?} of silence", heard.elapsed());
                         return Next::Lead(engine);
                     }

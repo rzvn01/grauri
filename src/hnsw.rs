@@ -204,17 +204,24 @@ impl Hnsw {
     }
 
     /// Chooses where searches begin, once all nodes are there. `weak` ones are inserted again
-    /// and are no place to start from.
-    pub fn restored(&mut self, weak: &HashSet<u32>) {
+    /// and are no place to start from. False if the graph is of no use: a quarter of its
+    /// `nodes` or more lost their links, or there is no place to begin.
+    pub fn restored(&mut self, weak: &HashSet<u32>, nodes: usize) -> bool {
         let mut all: Vec<(u32, usize)> = self.upper.keys().map(|id| (*id, self.top(*id))).collect();
         all.sort_unstable_by_key(|(id, level)| (Reverse(*level), *id));
         let mut all = all.into_iter().chain((0..self.len as u32).map(|id| (id, 0)));
         let entry = all.find(|(id, _)| !weak.contains(id) && !self.links(*id, 0).is_empty());
         self.entry = RwLock::new(entry);
+        nodes == 0 || entry.is_some() && weak.len() * 4 <= nodes
+    }
+
+    /// Whether a node has to be inserted again, by the number of its links before and now.
+    pub fn is_weak(had: usize, left: usize) -> bool {
+        left == 0 || left * 2 < had
     }
 
     /// Nodes move down to new numbers, `moved` gives them. The others are taken out. Returns
-    /// the nodes that lost most of their links; they have to be inserted again.
+    /// the nodes with few links, also those that were never inserted. `restored` has to follow.
     pub fn renumber(&mut self, moved: &[u32]) -> Vec<u32> {
         let new = |id: u32| moved.get(id as usize).copied().filter(|n| *n != u32::MAX);
         let (mut weak, mut len) = (Vec::new(), 0);
@@ -223,7 +230,7 @@ impl Hnsw {
             let links = self.links(old, 0);
             let had = links.len();
             let left: Vec<u32> = links.into_iter().filter_map(new).collect();
-            if left.len() * 2 < had {
+            if Hnsw::is_weak(had, left.len()) {
                 weak.push(id);
             }
             // The one that was here has moved already.
@@ -244,7 +251,6 @@ impl Hnsw {
         if let Some(last) = self.blocks.last_mut().filter(|_| len % per > 0) {
             last.get_mut()[len % per * row..].fill(0);
         }
-        self.restored(&weak.iter().copied().collect());
         weak
     }
 
@@ -511,7 +517,7 @@ mod tests {
             let (level, links) = g.node(i);
             copy.restore(i as u32, level, links);
         });
-        copy.restored(&HashSet::new());
+        assert!(copy.restored(&HashSet::new(), 4000));
         assert!((0..4000).all(|i| g.node(i) == copy.node(i)));
         assert!(recall(&copy, &all) > 0.97);
 
@@ -520,6 +526,7 @@ mod tests {
         let left: Vec<[f32; 6]> = (0..4000).step_by(3).map(|i| all[i]).collect();
         (0..4000).step_by(3).enumerate().for_each(|(new, old)| moved[old] = new as u32);
         let weak = g.renumber(&moved);
+        g.restored(&weak.iter().copied().collect(), left.len());
         assert_eq!(g.len(), left.len());
         assert!(g.blocks.len() == left.len().div_ceil(g.per));
         weak.iter().for_each(|i| insert(&g, &left, *i));
@@ -527,6 +534,7 @@ mod tests {
         g.grow(left.len() + 10);
         assert!((left.len()..left.len() + 10).all(|i| g.node(i).1[0].is_empty()), "nothing is left there");
         assert!(g.renumber(&vec![u32::MAX; left.len() + 10]).is_empty());
+        assert!(g.restored(&HashSet::new(), 0) && !g.restored(&HashSet::new(), 1));
         assert!(g.search(10, &|_| 0.0, &|_| true, None).is_empty());
     }
 }

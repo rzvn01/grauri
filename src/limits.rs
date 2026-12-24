@@ -293,6 +293,10 @@ pub fn fields(raw: &[u8], most: usize) -> (usize, usize) {
     (n.min(most), floats)
 }
 
+/// For tests that use up the memory for all readers.
+#[cfg(test)]
+pub static ALONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +329,7 @@ mod tests {
 
     #[test]
     fn a_large_answer_stops_and_gives_its_share_back() {
+        let _alone = ALONE.lock();
         let (r, held) = run(true, || {
             (0..1000).for_each(|_| spend(1 << 20));
             Ok(())

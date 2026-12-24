@@ -10,6 +10,7 @@ use crate::memory;
 use crate::packed::{pack, View};
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::rights;
+use crate::stored::Sum;
 use crate::text::Use;
 use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use parking_lot::RwLock;
@@ -374,8 +375,19 @@ impl Inner {
     /// Whether these are the vectors of a point. A vector that cannot be read counts as
     /// another one: whoever asks has the right one and stores it again.
     fn has_vectors(&self, slot: u32, vectors: &[(String, Vector)]) -> bool {
-        self.dense.values().all(|d| !d.present[slot as usize] || d.try_at(slot).is_ok())
-            && self.vectors(slot) == vectors
+        let mut left = vectors.len();
+        let dense = self.dense.iter().filter(|(_, d)| d.present[slot as usize]).all(|(name, d)| {
+            left = left.wrapping_sub(1);
+            let given = vectors.iter().find(|(n, _)| n == name);
+            matches!((given, d.try_at(slot)), (Some((_, Vector::Dense(v))), Ok(own)) if v[..] == own[..])
+        });
+        let others = self.sparse.keys().chain(self.multi.keys());
+        dense
+            && others.filter_map(|n| Some((n, self.vector(slot, n)?))).all(|(name, own)| {
+                left = left.wrapping_sub(1);
+                vectors.iter().any(|(n, v)| n == name && *v == own)
+            })
+            && left == 0
     }
 
     fn index(&mut self, slot: u32, payload: View) {
@@ -1117,7 +1129,12 @@ impl Inner {
                     self.compare_again(d, &q, first, &mut best, &mut off);
                     let off = (off / first.len().max(1) as f64).sqrt() as f32;
                     let least = best.heap.peek().map_or(f32::NEG_INFINITY, |h| h.0 .0);
-                    let near = others.partition_point(|h| h.0 + UNSURE * off >= least);
+                    // Numbers near the largest possible ones say nothing about the others.
+                    let near = if off.is_finite() && least.is_finite() {
+                        others.partition_point(|h| h.0 + UNSURE * off >= least)
+                    } else {
+                        others.len()
+                    };
                     self.compare_again(d, &q, &others[..near], &mut best, &mut 0.0);
                     hits = best.finish();
                 }
@@ -1264,12 +1281,46 @@ impl Inner {
         }
     }
 
-    /// Builds the index again where its settings changed.
-    pub fn change_index(&mut self, new: &BTreeMap<String, Params>) {
+    /// The first step to other settings of vectors: those whose originals are in a file get
+    /// their new form. That takes a while and can fail, but nothing changes yet. No point may
+    /// change until `change_index`.
+    pub fn prepare_index(&self, new: &BTreeMap<String, Params>) -> Result<Vec<(String, Column)>, String> {
+        let all = self.dense.iter().filter(|(_, d)| d.in_file());
+        let all = all.filter_map(|(n, d)| Some((n, d, new.get(n).filter(|p| p.bits != d.params.bits)?)));
+        all.map(|(n, d, p)| {
+            Ok((n.clone(), d.changed(Params { cache: d.params.cache.clone(), ..p.clone() })?))
+        })
+        .collect()
+    }
+
+    /// Memory for these settings of vectors and payloads: how much more it is in the end, and
+    /// how much on the way.
+    pub fn index_cost(&self, new: &BTreeMap<String, Params>, payloads_here: bool) -> (usize, usize) {
+        let slots = self.slots.len();
+        let moves = if payloads_here { self.payloads.in_files() } else { 0 };
+        let (mut more, mut meanwhile) = (moves, moves);
+        for (name, d) in &self.dense {
+            let Some(p) = new.get(name) else { continue };
+            let graph = |m: usize| if m == 0 || slots < INDEX_FROM { 0 } else { Hnsw::estimate(m, slots) };
+            more += graph(p.m).saturating_sub(graph(d.params.m));
+            if p.bits != d.params.bits {
+                let (old, new) = (Column::cost(&d.params) * slots, Column::cost(p) * slots);
+                more += new.saturating_sub(old);
+                meanwhile += if d.in_file() { new } else { new.saturating_sub(old) };
+            }
+        }
+        (more, meanwhile.max(more))
+    }
+
+    /// The second step. Builds the index again where its settings changed.
+    pub fn change_index(&mut self, new: &BTreeMap<String, Params>, ready: Vec<(String, Column)>) {
+        let mut ready: HashMap<String, Column> = ready.into_iter().collect();
         for (name, d) in &mut self.dense {
             let Some(p) = new.get(name) else { continue };
             (d.params.full_scan, d.params.small) = (p.full_scan, p.small);
-            if p.bits != d.params.bits {
+            if let Some(column) = ready.remove(name) {
+                *d = column;
+            } else if p.bits != d.params.bits {
                 d.change(Params { cache: d.params.cache.clone(), ..p.clone() });
             } else if (p.m, p.ef_construct) != (d.params.m, d.params.ef_construct) {
                 (d.params.m, d.params.ef_construct) = (p.m, p.ef_construct);
@@ -1340,16 +1391,27 @@ impl Inner {
         out
     }
 
-    /// Appends the checksums of vectors; None where there is none.
-    pub fn graph_sums(&self, name: &str, slots: std::ops::Range<usize>, out: &mut Vec<Option<u32>>) {
+    /// Appends the checksums of vectors.
+    pub fn graph_sums(&self, name: &str, slots: std::ops::Range<usize>, out: &mut Vec<Sum>) {
         let start = slots.start;
-        out.resize(slots.end, None);
+        out.resize(slots.end, Sum::Absent);
         let Some(d) = self.dense.get(name) else { return };
         let live = slots.filter(|s| d.present[*s] && self.live(*s as u32));
         d.try_each(live.map(|s| s as u32), |slot, v| {
-            out[slot as usize] = v.ok().map(crate::stored::checksum)
+            out[slot as usize] = v.map_or(Sum::Unknown, |v| Sum::Of(crate::stored::checksum(v)))
         });
         debug_assert!(out.len() >= start);
+    }
+
+    pub fn any_outdated(&self) -> bool {
+        self.dense.values().any(|d| d.outdated)
+    }
+
+    /// Names of vectors whose graph was given up. The files are of no use any more.
+    pub fn graphs_outdated(&mut self) -> Vec<String> {
+        let all =
+            self.dense.iter_mut().filter_map(|(n, d)| std::mem::take(&mut d.outdated).then(|| n.clone()));
+        all.collect()
     }
 
     /// Takes over a graph from a file, unless something changed meanwhile.
@@ -1784,7 +1846,13 @@ mod tests {
     }
 
     fn filled(points: u64, size: usize, vector: impl Fn(u64, usize) -> Vec<f32>) -> Inner {
-        let params = Params {
+        let mut c = put_some(plain(size), points, 0..points, |i| Some(vector(i, size)));
+        build(&mut c);
+        c
+    }
+
+    fn plain(size: usize) -> Params {
+        Params {
             size,
             distance: Distance::Cosine,
             m: 16,
@@ -1795,20 +1863,39 @@ mod tests {
             small: false,
             kind: Type::Full,
             cache: PathBuf::new(),
-        };
+        }
+    }
+
+    /// The index is not begun.
+    fn put_all(
+        params: Params,
+        ids: impl Iterator<Item = u64>,
+        vector: impl Fn(u64) -> Option<Vec<f32>>,
+    ) -> Inner {
+        put_some(params, 6000, ids, vector)
+    }
+
+    fn put_some(
+        params: Params,
+        points: u64,
+        ids: impl Iterator<Item = u64>,
+        vector: impl Fn(u64) -> Option<Vec<f32>>,
+    ) -> Inner {
+        let distance = params.distance;
         let mut c = Inner::new(&[(String::new(), params)].into(), &BTreeMap::new());
         for (f, kind) in [("tenth", "integer"), ("area", "integer"), ("time", "float")] {
             c.set_schema(f, Some(Field::new(&json!(kind)).unwrap()));
         }
-        for i in 0..points {
-            let mut v = vector(i, size);
-            Distance::Cosine.prepare(&mut v);
+        for i in ids {
+            let v = vector(i).map(|mut v| {
+                distance.prepare(&mut v);
+                (String::new(), Vector::Dense(v))
+            });
             let payload = json!({ "tenth": i.wrapping_mul(7919) / 7 % 10, "area": i % 500 / 50, "time": i.wrapping_mul(7919) % points, "text": "some words" });
-            let vectors = vec![(String::new(), Vector::Dense(v))];
+            let vectors = v.into_iter().collect();
             let payload = serde_json::from_value(payload).unwrap();
             c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors }));
         }
-        build(&mut c);
         c
     }
 
@@ -2041,7 +2128,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut c = filled(12_000, 32, vector);
             let p = c.dense[""].params.clone();
-            c.change_index(&[(String::new(), Params { bits, cache: dir.path().into(), ..p })].into());
+            let new = [(String::new(), Params { bits, cache: dir.path().into(), ..p })].into();
+            c.change_index(&new, Vec::new());
             build(&mut c);
             let none = HashSet::new();
             let recall = |c: &Inner| {
@@ -2077,6 +2165,203 @@ mod tests {
                 assert_eq!(c.vector(c.slot(PointId::Num(i)).unwrap(), ""), Some(Vector::Dense(v)));
             }
         }
+    }
+
+    fn delete(c: &mut Inner, ids: impl Iterator<Item = u64>) {
+        ids.for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
+        let plan = c.plan(true).expect("enough points are deleted");
+        c.leave_out(plan);
+    }
+
+    fn found(c: &Inner, q: Vec<f32>, k: usize, p: SearchParams) -> Vec<PointId> {
+        let none = HashSet::new();
+        let hits = c.search("", &Vector::Dense(q), k, &c.allowed(None, &none, None), p).unwrap();
+        hits.into_iter().map(|h| c.id(h.0)).collect()
+    }
+
+    /// The share of the ten nearest that searches find.
+    fn recall(c: &Inner, vector: impl Fn(u64) -> Vec<f32>) -> f64 {
+        let exact = SearchParams { exact: true, ..Default::default() };
+        let one = |q: u64| {
+            let right = found(c, vector(20_000 + q * 7), 10, exact);
+            found(c, vector(20_000 + q * 7), 10, Default::default())
+                .iter()
+                .filter(|i| right.contains(i))
+                .count()
+        };
+        (0..100).map(one).sum::<usize>() as f64 / 1000.0
+    }
+
+    fn store(c: Inner, dir: &std::path::Path) -> Inner {
+        let lock = RwLock::new(c);
+        assert!(crate::stored::save(dir, 1, &lock, "", &|| true).unwrap());
+        lock.into_inner()
+    }
+
+    /// Reads the graph from the file as after a start. False if it was not used.
+    fn restore(c: &mut Inner, dir: &std::path::Path) -> bool {
+        let lock = RwLock::new(std::mem::replace(c, Inner::new(&BTreeMap::new(), &BTreeMap::new())));
+        let read = crate::stored::load(dir, 1, &lock, "");
+        *c = lock.into_inner();
+        read.is_some_and(|(g, generation)| c.graph_restore("", g, generation))
+    }
+
+    #[test]
+    fn a_stored_index_that_lost_too_much_is_not_used() {
+        for (left, used) in [(8, true), (3, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = store(filled(12_000, 32, vector), dir.path());
+            let stays = |i: &u64| i.wrapping_mul(7919) / 5 % 10 < left;
+            delete(&mut c, (0..12_000).filter(|i| !stays(i)));
+            assert_eq!(c.dense[""].indexed > 0, used);
+            if !used {
+                assert!(!restore(&mut c, dir.path()), "the same graph came back from the file");
+            }
+            // After a restart, only what is left is there.
+            let mut c = put_all(plain(32), (0..12_000).filter(stays), |i| Some(vector(i, 32)));
+            assert_eq!(restore(&mut c, dir.path()), used, "{left} of 10 are left");
+            assert!(recall(&c, |i| vector(i, 32)) > 0.97);
+            build(&mut c);
+            assert!(recall(&c, |i| vector(i, 32)) > 0.97);
+        }
+    }
+
+    /// The leader may store a newer graph while a standby reads the old one.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_gives_no_wrong_links() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(filled(5000, 16, vector), dir.path());
+        let mut turned = put_all(plain(16), (0..5000).rev(), |i| Some(vector(i, 16)));
+        build(&mut turned);
+        store(turned, other.path());
+        let one = |dir: &std::path::Path| {
+            let mut all = std::fs::read_dir(crate::stored::folder(dir)).unwrap();
+            all.next().unwrap().unwrap().path()
+        };
+        let (file, newer) = (one(dir.path()), one(other.path()));
+        let first = std::fs::read(&file).unwrap();
+        for in_place in [false, true] {
+            std::fs::write(&file, &first).unwrap();
+            let mut right = put_all(plain(16), 0..5000, |i| Some(vector(i, 16)));
+            assert!(restore(&mut right, dir.path()));
+            let (from, to) = (newer.clone(), file.clone());
+            crate::stored::BETWEEN.set(Some(Box::new(move || {
+                let new = std::fs::read(from).unwrap();
+                if in_place {
+                    return std::fs::write(to, new).unwrap();
+                }
+                std::fs::write(to.with_extension("new"), new).unwrap();
+                std::fs::rename(to.with_extension("new"), to).unwrap();
+            })));
+            let mut c = put_all(plain(16), 0..5000, |i| Some(vector(i, 16)));
+            let used = restore(&mut c, dir.path());
+            assert!(crate::stored::BETWEEN.take().is_none(), "the file was not replaced");
+            let same = |s: usize| c.dense[""].graph.node(s) == right.dense[""].graph.node(s);
+            assert!(!used || (0..5000).all(same), "links were given to the wrong points");
+            assert_eq!(used, !in_place);
+        }
+    }
+
+    #[test]
+    fn a_vector_that_cannot_be_read_is_found_by_its_code() {
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        store(filled(5000, 32, vector), dir.path());
+        let params = Params { bits: 8, cache: cache.path().into(), ..plain(32) };
+        let mut c = put_all(params, 0..5000, |i| Some(vector(i, 32)));
+        let file = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
+        let mut raw = std::fs::read(&file).unwrap();
+        raw[33 * 4 * 77 + 5] ^= 1;
+        std::fs::write(&file, raw).unwrap();
+        assert!(restore(&mut c, dir.path()));
+        assert_eq!(c.dense[""].open, [(77, true)]);
+        let raw = SearchParams { raw_codes: true, ..Default::default() };
+        for _ in 0..2 {
+            assert_eq!(found(&c, vector(77, 32), 1, raw), [PointId::Num(77)]);
+            build(&mut c);
+        }
+    }
+
+    /// Slots without this vector must not hide that most nodes lost their links.
+    #[test]
+    fn points_without_the_vector_do_not_count() {
+        let some = |i: u64| i.is_multiple_of(4).then(|| vector(i, 32));
+        let mut c = put_all(plain(32), 0..12_000, some);
+        build(&mut c);
+        delete(&mut c, (0..12_000).filter(|i| i % 8 == 0));
+        assert_eq!(c.dense[""].indexed, 0);
+        assert!(recall(&c, |i| vector(i, 32)) > 0.97);
+    }
+
+    #[test]
+    fn a_single_vector_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let some = |i: u64| (i == 5).then(|| vector(i, 32));
+        let mut c = put_all(plain(32), 0..5000, some);
+        build(&mut c);
+        let mut c = store(c, dir.path());
+        let there =
+            |c: &Inner| assert_eq!(found(c, vector(9, 32), 10, Default::default()), [PointId::Num(5)]);
+        there(&c);
+        delete(&mut c, 3000..5000);
+        there(&c);
+        build(&mut c);
+        there(&c);
+        let mut c = put_all(plain(32), 0..5000, some);
+        restore(&mut c, dir.path());
+        there(&c);
+    }
+
+    /// With such numbers, neither its code nor the product with the query is finite.
+    #[test]
+    fn a_huge_vector_does_not_spoil_other_searches() {
+        let hard = |i: u64| {
+            let (mut a, mut b) =
+                ((i % 3 + 1) * 0x9e37_79b9_7f4a_7c15, (i + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            (0..128).map(|_| random(&mut a) + random(&mut b)).collect::<Vec<f32>>()
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let params = Params {
+            bits: 2,
+            small: true,
+            distance: Distance::Dot,
+            cache: cache.path().into(),
+            ..plain(128)
+        };
+        let mut c = put_all(params, 0..6000, |i| Some(hard(i)));
+        build(&mut c);
+        let huge = PointId::Num(100_000);
+        // How many of the ten nearest other points are found.
+        let others = |c: &Inner| {
+            let ten = |q: u64, exact| {
+                let q = hard(20_000 + q * 7).into_iter().map(|x| x * -1000.0).collect();
+                let mut ids = found(c, q, 11, SearchParams { exact, ..Default::default() });
+                ids.retain(|i| *i != huge);
+                ids.truncate(10);
+                ids
+            };
+            let one = |q| ten(q, false).iter().filter(|i| ten(q, true).contains(i)).count();
+            (0..100).map(one).sum::<usize>()
+        };
+        let before = others(&c);
+        for x in [1e30, 1e35, 1e36, 3e38] {
+            let vectors = vec![(String::new(), Vector::Dense(vec![x; 128]))];
+            c.apply(Change::Put(Point { id: huge, payload: Default::default(), vectors }));
+            let after = others(&c);
+            assert!(after + 10 > before, "{x:e}: {after} instead of {before} of 1000");
+        }
+    }
+
+    /// What a change of settings needs is known before it is stored.
+    #[test]
+    fn settings_have_a_price() {
+        let cache = tempfile::tempdir().unwrap();
+        let with = |bits, m| Params { bits, m, cache: cache.path().into(), ..plain(100) };
+        let c = put_all(with(8, 0), 0..3000, |i| Some(vector(i, 100)));
+        let price = |bits, m| c.index_cost(&[(String::new(), with(bits, m))].into(), false);
+        assert_eq!(price(8, 0), (0, 0));
+        assert_eq!(price(0, 0), (3000 * (400 - 104), 3000 * 400));
+        assert_eq!(price(4, 0), (0, 3000 * 54));
+        assert_eq!(price(8, 16).0, Hnsw::estimate(16, 3000));
     }
 
     /// Everything around the query is rejected, and what may be found is far away.
