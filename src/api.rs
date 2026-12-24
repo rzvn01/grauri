@@ -305,7 +305,7 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
                 update_of(k, v)
             };
             let updates: Vec<Update> = list.iter().map(parse).collect::<ApiResult<_>>()?;
-            Value::Array(updates.into_iter().map(|u| Ok(done(db.update(c, u)?))).collect::<ApiResult<_>>()?)
+            Value::Array(db.update_all(c, updates)?.into_iter().map(done).collect())
         }
         ("POST", ["collections", c, "points"]) => {
             let ids = body["ids"].as_array().ok_or_else(|| bad("`ids` is required"))?;

@@ -649,6 +649,33 @@ impl Update {
         matches!(self, Update::Upsert { mode: Mode::Upsert, only: None, .. })
     }
 
+    /// Whether it may be carried out a second time, if nobody knows whether the first time was
+    /// stored. Others can have changed the points in between, but the result has to be one that
+    /// is possible if it was carried out once, before or after them.
+    ///
+    /// That holds if the request names its points: the second time does the same to them. With a
+    /// filter, the first time can change which points pass, so the two times together can change
+    /// points that no single one would have changed.
+    pub fn repeats(&self) -> bool {
+        match self {
+            Update::Upsert { only, .. } | Update::SetVectors(_, only) => only.is_none(),
+            Update::Delete(to)
+            | Update::SetPayload { to, .. }
+            | Update::DeletePayload(_, to)
+            | Update::ClearPayload(to)
+            | Update::DeleteVectors(_, to) => matches!(to, Selector::Ids(_)),
+        }
+    }
+
+    /// The same for several that belong together. If one of them depends on what is stored, it
+    /// would find what the later ones have left behind.
+    pub fn all_repeat(all: &[Update]) -> bool {
+        match all {
+            [one] => one.repeats(),
+            _ => all.iter().all(|u| u.is_plain() || matches!(u, Update::Delete(Selector::Ids(_)))),
+        }
+    }
+
     /// Takes the points out of the update and gives them to their parts. What is left says what
     /// to do with them.
     pub fn split(&mut self, parts: usize) -> Vec<Own> {
@@ -1812,6 +1839,13 @@ impl Db {
     /// Durable first, visible second. Searches are not blocked while syncing, and other changes
     /// of the collection can join the same sync, see `gate`.
     pub fn update(&self, name: &str, update: Update) -> ApiResult<u64> {
+        let again = update.repeats();
+        self.update_or_ask_again(name, update, again)
+    }
+
+    /// If the write fails with standbys and may be repeated (`again`), the error lets the relay
+    /// do that at the next leader. Otherwise the client has to look whether it was carried out.
+    fn update_or_ask_again(&self, name: &str, update: Update, again: bool) -> ApiResult<u64> {
         let c = self.get(name)?;
         let entry = self.enter(&c, name)?;
         if !update.is_plain() {
@@ -1849,13 +1883,39 @@ impl Db {
             crash_point("written-before-visible");
             // Taken after a failure as well: the ones behind it wait for this one.
             let turn = ticket.turn();
-            written?;
+            written.map_err(|e| match e {
+                Error::Io(why) if again && self.ha.is_some() => Error::Stopped(why),
+                e => e,
+            })?;
             c.apply(changes);
             c.compact(memory::short(0).is_some(), false);
             drop(turn);
             crash_point("visible-before-answer");
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Db {
+    /// Carries out several updates, one after the other.
+    pub fn update_all(&self, name: &str, all: Vec<Update>) -> ApiResult<Vec<u64>> {
+        let (again, total) = (Update::all_repeat(&all), all.len());
+        let mut done = Vec::new();
+        for update in all {
+            let one = self.update_or_ask_again(name, update, again);
+            done.push(one.map_err(|e| match e {
+                // The relay would begin with the first one again.
+                ApiError::Standby | ApiError::Storage(Error::Fenced | Error::Stopped(_))
+                    if !again && !done.is_empty() && self.ha.is_some() =>
+                {
+                    let n = done.len();
+                    let why = format!("the leader changed after {n} of {total} operations were carried out");
+                    ApiError::Storage(Error::Io(why))
+                }
+                e => e,
+            })?);
+        }
+        Ok(done)
     }
 }
 
@@ -2220,6 +2280,64 @@ mod tests {
         let next = next.lock().take().unwrap().unwrap();
         let there = |id| next.get(&point_key(c.number, PointId::Num(id))).is_some();
         assert_eq!([0, 10, 11, 12, 13, 14].map(there), [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn only_what_does_the_same_again_is_repeated() {
+        let filter = || Filter::parse(Some(&json!({"must": [{"key": "a", "match": {"value": 1}}]}))).unwrap();
+        let (some, few) = (|| Selector::Filter(filter().unwrap()), || Selector::Ids(vec![PointId::Num(1)]));
+        let put = |mode, only| Update::Upsert { points: Vec::new(), mode, only };
+        let set = |to| Update::SetPayload { payload: Map::new(), at: None, replace: false, to };
+        for (update, again) in [
+            (put(Mode::Upsert, None), true),
+            (put(Mode::InsertOnly, None), true),
+            (put(Mode::UpdateOnly, None), true),
+            (put(Mode::Upsert, filter()), false),
+            (Update::Delete(few()), true),
+            (Update::Delete(some()), false),
+            (set(few()), true),
+            (set(some()), false),
+            (Update::DeletePayload(Vec::new(), few()), true),
+            (Update::ClearPayload(some()), false),
+            (Update::SetVectors(Vec::new(), None), true),
+            (Update::SetVectors(Vec::new(), filter()), false),
+            (Update::DeleteVectors(Vec::new(), some()), false),
+        ] {
+            assert_eq!(update.repeats(), again);
+            assert_eq!(Update::all_repeat(&[update]), again);
+        }
+        assert!(Update::all_repeat(&[put(Mode::Upsert, None), Update::Delete(few())]));
+        assert!(!Update::all_repeat(&[set(few()), put(Mode::InsertOnly, None)]));
+    }
+
+    /// With standbys, the relay repeats what fails with `Stopped`. Nothing is called a success.
+    #[test]
+    fn a_failed_sync_is_repeated_only_where_that_is_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let (address, grpc) = ("a:1".to_string(), "a:2".to_string());
+        let ha = Arc::new(Ha::new(Settings { address, grpc, timeout: Duration::from_secs(1) }));
+        let db = Db::join(dir.path(), ha, "a").unwrap();
+        until("it does not lead", || db.leads_now());
+        db.create("c", json!({"vectors": {}})).unwrap();
+        put(&db, &[1], 1).unwrap();
+        let storage = Storage::of(&db);
+        storage.allow(1000);
+        let body = json!({"filter": {"must": [{"key": "by", "match": {"value": 1}}]}, "payload": {"x": 1}});
+        for repeats in [true, false] {
+            *storage.fault.lock() = Some(Box::new(|| Err(std::io::Error::other("on purpose"))));
+            let failed = if repeats {
+                put(&db, &[2], 2)
+            } else {
+                send(&db, "POST", "collections/c/points/payload", body.clone())
+            };
+            let error = failed.unwrap_err();
+            let maybe = matches!(error, ApiError::Storage(Error::Stopped(_)));
+            assert!(maybe == repeats && (maybe || matches!(error, ApiError::Storage(Error::Io(_)))), "{error:?}");
+            // It reads the data again and leads again.
+            until("it goes on leading", || !db.still_leads());
+            until("it does not lead again", || db.still_leads() && put(&db, &[2], 2).is_ok());
+        }
+        assert_eq!((by(&db, 1), by(&db, 2)), (Some(1), Some(2)));
     }
 
     /// It reads the list of collections when it is its turn, while the old contents go.

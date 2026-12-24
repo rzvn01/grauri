@@ -431,10 +431,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         Ok(Err(ApiError::Storage(e))) => {
             eprintln!("write failed: {e}");
-            (
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!("{e}. Reads still work; restart after fixing the storage"),
-            )
+            let what_now = match app.db.ha {
+                Some(_) => "It is unknown whether the request was carried out",
+                None => "Reads still work; restart after fixing the storage",
+            };
+            (StatusCode::INSUFFICIENT_STORAGE, format!("{e}. {what_now}"))
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
     };

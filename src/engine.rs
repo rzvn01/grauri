@@ -780,6 +780,10 @@ impl Writer {
             r = Err(Error::Fenced);
         }
         if let Err(e) = &r {
+            // The writes only learn that they failed, and with standbys not even that.
+            if !matches!(e, Error::Fenced) {
+                eprintln!("writing has ended: {e}");
+            }
             self.failed = Some(e.clone());
             self.status.failed.store(true, Ordering::SeqCst);
         }

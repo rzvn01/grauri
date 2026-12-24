@@ -35,7 +35,7 @@ Reads on a standby can be slightly behind. After a write, the instance that pass
 
 When a pod or its node fails without warning, new connections through a Kubernetes service can still be sent to the address that is gone. Linux tries again after 1, 3, 7, 15, 31 and 63 seconds, so single connections hang although another pod answers. This is the same for every service. Give clients a connection timeout of a few seconds and let them try again. Upgrades and planned stops are not affected.
 
-While the lead changes, writes wait for up to 20 seconds and are sent again. Requests that create, change or delete collections, aliases, indexes, snapshots or backups are not repeated if the connection broke in between; the client gets an error and has to check.
+While the lead changes, writes wait for up to 20 seconds and are sent again. If writing to the storage failed, it is unknown whether a write is in the log. It is sent again if it names its points; with a filter, or in a batch whose operations depend on each other, a second time could change other points, so the client gets an error and has to check. Requests that create, change or delete collections, aliases, indexes, snapshots or backups are not repeated if the connection broke in between; the client gets an error and has to check.
 
 Measured on Kubernetes with NFS storage and clients that wrote and searched all the time:
 
