@@ -5,7 +5,7 @@ use crate::db::Db;
 use crate::filter::Filter;
 use crate::limits::{borrow, spend, tick, weight};
 use crate::packed::View;
-use crate::parts::{Blend, Key, Parts, Scope, Scored, Search, Stored, Tally, What, SCORED};
+use crate::parts::{Blend, Key, Parts, Scope, Scored, Search, Tally, What, SCORED};
 use crate::query::{count_of, look_up, parts_of, pool_of, Named, Request};
 use crate::types::{ApiError, ApiResult, PointId, Vector};
 use serde_json::{json, Value};
@@ -225,7 +225,7 @@ impl Level<'_> {
     fn run(&self, body: &Value, take: usize, mode: Mode) -> ApiResult<Scored> {
         let using = body["using"].as_str().unwrap_or("").to_string();
         let (parts, named, filters) = (self.parts, self.named, self.filters.clone());
-        Request { parts, body, using, filters, named, mode }.run(take)
+        Request { parts, body, using, filters, named, mode, skip: 0 }.run(take)
     }
 
     fn place(&self, found: &[(Key, f32)]) -> Option<usize> {
@@ -289,7 +289,7 @@ impl Level<'_> {
         let watch = Watch { key, seen: Cell::new(None) };
         let all = self.run(search, parts.count(None), Mode::Watch(&watch))?;
         let _held = borrow(all.len() * SCORED);
-        let excluded = self.named.ids.contains(&key.id);
+        let excluded = self.named.ids.contains(&parts.id(key));
         let scored = !query.is_null() && query["order_by"].is_null();
         let seen = watch.seen.get().unwrap_or_else(|| {
             // Everything that this level could return, in its order.
@@ -346,7 +346,7 @@ impl Level<'_> {
             (_, Some(_), Some(r)) => Some(self.missed(search, want, mmr.is_some(), r + ties)?),
             _ if watch.seen.get().is_some()
                 && parts.settings().has_vector_name(using)
-                && matches!(parts.vector(key, using), Stored::NoVector) =>
+                && parts.vector(key, using).is_none() =>
             {
                 Some(("no_vector", format!("it has no vector `{using}`")))
             }
@@ -393,17 +393,17 @@ pub fn explain(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     let body = &*look_up(db, name, body)?;
     let _prepared = prepare(&c.parts, body, true)?;
     let parts = &c.read();
-    if matches!(parts.vector(id.into(), ""), Stored::NoPoint) {
+    let Some(key) = parts.find(&[id]).pop().flatten() else {
         let message = "there is no point with this id";
         return Ok(
             json!({"id": id.json(), "exists": false, "returned": false, "reason": "missing", "message": message}),
         );
-    }
-    let named = Named::new(parts, body)?;
+    };
+    let named = Named::new(body)?;
     let offset = count_of(body, "offset", 0)?;
     let level = Level {
         parts,
-        key: id.into(),
+        key,
         named: &named,
         body,
         at: String::new(),

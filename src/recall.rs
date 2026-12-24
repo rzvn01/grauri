@@ -4,7 +4,7 @@ use crate::collection::{Allowed, Inner, SearchParams};
 use crate::db::Collection;
 use crate::filter::Filter;
 use crate::limits::weight;
-use crate::parts::{by_score, part_of, Key, Parts, Scope, Scored, Search, Stored, What};
+use crate::parts::{Key, Parts, Scope, Scored, Search, Stored, What};
 use crate::query::{count_of, parts_of, search_params};
 use crate::types::{ApiResult, PointId, Vector};
 use serde_json::Value;
@@ -109,7 +109,7 @@ fn leaf<'a>(all: &Parts, body: &'a Value, take: usize, filters: &mut Vec<&'a Val
     }
     let without = if q.is_array() { None } else { PointId::parse(q).ok() };
     let query = match without {
-        Some(id) => match all.vector(id.into(), using) {
+        Some(id) => match all.examples(&[id], using).pop()? {
             Stored::Here(v) => v,
             _ => return None,
         },
@@ -162,10 +162,10 @@ fn check(s: &Sample, busy: &mut Duration) -> Option<()> {
         *busy += start.elapsed();
         q
     };
-    let exact = |inner: &Inner, slots: Vec<u32>, k: usize| -> ApiResult<Scored> {
+    let exact = |i: usize, inner: &Inner, slots: Vec<u32>, k: usize| -> ApiResult<Scored> {
         let one = std::slice::from_ref(&exact[0].1);
         let found = inner.rank(&s.using, one, k, &Allowed::Few(slots), |x| x[0])?;
-        Ok(found.into_iter().map(|(slot, x)| (inner.key(slot), x)).collect())
+        Ok(found.into_iter().map(|(slot, x)| (Key::new(i, slot), x)).collect())
     };
 
     // In small parts: while somebody waits for a change, new searches wait too.
@@ -184,9 +184,9 @@ fn check(s: &Sample, busy: &mut Duration) -> Option<()> {
             let part = at as u32..end as u32;
             let own: HashSet<u32> = without.iter().filter_map(|id| inner.slot(*id)).collect();
             let slots = part.filter(|x| !own.contains(x) && inner.matches(*x, filters)).collect();
-            best.extend(exact(&inner, slots, s.take).ok()?);
+            best.extend(exact(i, &inner, slots, s.take).ok()?);
             drop(inner);
-            best.sort_by(by_score);
+            best.sort_by(|a, b| b.1.total_cmp(&a.1));
             best.truncate(s.take);
             let time = start.elapsed();
             *busy += time;
@@ -211,22 +211,21 @@ fn check(s: &Sample, busy: &mut Duration) -> Option<()> {
     found.extend(parts.best(&what, None, &scope, s.take).ok()?);
     // Those that were written since the first search were not compared.
     let still = |k: &Key| {
-        let i = part_of(k.id, states.len());
-        let inner = parts.each().nth(i).expect("every id has a part");
-        inner.at(*k).filter(|x| (*x as usize) < states[i].1 && inner.matches(*x, filters)).map(|x| (i, x))
+        let inner = parts.each().nth(k.part()).expect("every point has a part");
+        (k.slot() as usize) < states[k.part()].1 && inner.matches(k.slot(), filters)
     };
-    best.retain(|h| still(&h.0).is_some());
+    best.retain(|h| still(&h.0));
     let mut own = vec![Vec::new(); states.len()];
-    for (i, slot) in found.iter().filter_map(|h| still(&h.0)).collect::<HashSet<_>>() {
-        own[i].push(slot);
+    for k in found.iter().map(|h| h.0).filter(still).collect::<HashSet<Key>>() {
+        own[k.part()].push(k.slot());
     }
     // Another point at the same distance is as good.
     let edge = best.last()?.1;
     let mut good = 0;
-    for (inner, mut slots) in parts.each().zip(own) {
+    for (i, (inner, mut slots)) in parts.each().zip(own).enumerate() {
         slots.sort_unstable();
         let n = slots.len();
-        good += exact(inner, slots, n).ok()?.iter().filter(|h| h.1 >= edge).count();
+        good += exact(i, inner, slots, n).ok()?.iter().filter(|h| h.1 >= edge).count();
     }
     *busy += start.elapsed();
     c.recall.checks.fetch_add(1, Relaxed);

@@ -5,7 +5,6 @@ use crate::collection::{ignored_settings, FULL_SCAN_KB};
 use crate::db::{payloads_on_disk, Collection, Db, Mode, Selector, Update};
 use crate::explain;
 use crate::filter::Filter;
-use crate::parts::Key;
 use crate::query::{self, Shape};
 use crate::rights;
 use crate::snapshot;
@@ -310,10 +309,11 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         }
         ("POST", ["collections", c, "points"]) => {
             let ids = body["ids"].as_array().ok_or_else(|| bad("`ids` is required"))?;
-            let ids: Vec<Key> =
-                ids.iter().map(|v| Ok(PointId::parse(v)?.into())).collect::<ApiResult<_>>()?;
+            let ids: Vec<PointId> = ids.iter().map(PointId::parse).collect::<ApiResult<_>>()?;
             let (c, shape) = (db.get(c)?, Shape::new(&body, true));
-            let found = c.read().points(&ids, &shape);
+            let parts = c.read();
+            let keys: Vec<_> = parts.find(&ids).into_iter().flatten().collect();
+            let found = parts.points(&keys, &shape);
             Value::Array(found.into_iter().flatten().map(Value::Object).collect())
         }
         ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&*db.get(c)?, &body)?,
@@ -366,7 +366,8 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             let v = id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n));
             let (c, id) = (db.get(c)?, PointId::parse(&v)?);
             let shape = Shape::new(&json!({"with_vector": true}), true);
-            let found = c.read().points(&[id.into()], &shape).pop().flatten();
+            let parts = c.read();
+            let found = parts.find(&[id]).pop().flatten().and_then(|k| parts.points(&[k], &shape).pop()?);
             Value::Object(found.ok_or_else(|| {
                 ApiError::NotFound(format!("Not found: Point with id {v} does not exists!"))
             })?)

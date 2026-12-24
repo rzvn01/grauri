@@ -8,7 +8,7 @@ use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
 use crate::limits::tick;
 use crate::memory;
 use crate::packed::{pack, View};
-use crate::parts::{Counts, Key};
+use crate::parts::Counts;
 use crate::payloads::{Job, Moved, Payloads, Place, Raw as Packed, Read};
 use crate::rights;
 use crate::stored::Sum;
@@ -700,18 +700,6 @@ impl Inner {
         self.ids.of(slot)
     }
 
-    pub fn key(&self, slot: u32) -> Key {
-        Key::new(self.id(slot), slot)
-    }
-
-    /// The slot of a point, also of a hidden one.
-    pub fn at(&self, k: Key) -> Option<u32> {
-        match k.hint() {
-            s if self.live(s) && self.id(s) == k.id => Some(s),
-            _ => self.ids.get(k.id),
-        }
-    }
-
     fn place(&self, slot: u32) -> Place {
         debug_assert!(self.live(slot));
         self.slots[slot as usize]
@@ -1257,6 +1245,12 @@ impl Inner {
     fn scans(&self, d: &Column, k: usize, p: SearchParams) -> bool {
         let small = self.slots.len().max(p.slots) * d.params.size * 4 <= d.params.full_scan;
         p.exact || small || k >= d.indexed / 4
+    }
+
+    /// Numbers in a row of a vector, and whether points can have several rows. None for sparse ones.
+    pub fn row(&self, name: &str) -> Option<(usize, bool)> {
+        let dense = self.dense.get(name).map(|d| (d.params.size, false));
+        dense.or(self.multi.get(name).map(|x| (x.params.size, true)))
     }
 
     /// Whether searches compare short codes first.
@@ -1869,16 +1863,34 @@ fn unknown(name: &str) -> ApiError {
     ApiError::BadRequest(format!("Wrong input: Not existing vector name error: {name}"))
 }
 
+/// The sum of some vectors, and how many there are.
+#[derive(Default)]
+pub struct Total(Vec<f32>, usize);
+
+impl Total {
+    pub fn add(&mut self, v: &[f32]) {
+        // The neutral value, also for a negative zero.
+        self.0.resize(v.len(), -0.0);
+        self.0.iter_mut().zip(v).for_each(|(sum, x)| *sum += x);
+        self.1 += 1;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.1 == 0
+    }
+
+    fn mean(self) -> Vec<f32> {
+        self.0.into_iter().map(|x| x / self.1 as f32).collect()
+    }
+}
+
 /// Combined query for the `average_vector` recommendation strategy.
-pub fn average(positive: &[Vec<f32>], negative: &[Vec<f32>]) -> Vec<f32> {
-    let mean = |list: &[Vec<f32>]| -> Vec<f32> {
-        (0..list[0].len()).map(|i| list.iter().map(|v| v[i]).sum::<f32>() / list.len() as f32).collect()
-    };
-    let p = mean(positive);
+pub fn average(positive: Total, negative: Total) -> Vec<f32> {
+    let p = positive.mean();
     if negative.is_empty() {
         return p;
     }
-    p.iter().zip(mean(negative)).map(|(p, n)| p + p - n).collect()
+    p.iter().zip(negative.mean()).map(|(p, n)| p + p - n).collect()
 }
 
 /// Vectors with fewer dimensions keep more bits for `on_disk`: a code needs a certain length

@@ -1,5 +1,5 @@
 //! Read requests: search, hybrid queries, scrolling, groups and facets.
-use crate::collection::{average, prepare, Inner, SearchParams};
+use crate::collection::{average, prepare, Inner, SearchParams, Total};
 use crate::db::{Collection, Db};
 use crate::explain::Mode;
 use crate::filter::{parse_date, Filter};
@@ -7,13 +7,11 @@ use crate::formula::Expr;
 use crate::limits::{at_most, borrow, spend, weight, Held, HIT, POINT};
 use crate::packed::View;
 pub use crate::parts::Scored;
-use crate::parts::{by_score, Blend, Candidates, Key, Order, Parts, Scope, Search, Stored, What};
-use crate::parts::{ENTRY, SCORED, TOGETHER};
+use crate::parts::{Blend, Candidates, Key, Order, Parts, Pending, Scope, Search, What, SCORED, TOGETHER};
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -199,76 +197,33 @@ fn each_example(query: &mut Value, f: &mut dyn FnMut(&mut Value) -> ApiResult<()
     all.into_iter().filter(|v| v.is_u64() || v.is_string()).try_for_each(f)
 }
 
-/// Points with how often each one is still asked for.
-type Uses = HashMap<PointId, (usize, Stored)>;
+fn is_id(v: &Value) -> bool {
+    v.is_u64() || v.is_string()
+}
 
-/// The points that serve as examples anywhere in a request, fetched before anything else.
+/// The points that serve as examples anywhere in a request. No level returns them.
 pub struct Named {
-    /// No level returns them.
     pub ids: HashSet<PointId>,
-    /// By vector name. The last use takes a vector away, so that it is not in memory twice.
-    vectors: RefCell<HashMap<String, Uses>>,
     _held: Option<Held>,
 }
 
 impl Named {
-    pub fn new(parts: &Parts, body: &Value) -> ApiResult<Named> {
-        fn find(body: &Value, out: &mut HashMap<String, HashMap<PointId, usize>>) -> ApiResult<()> {
+    pub fn new(body: &Value) -> ApiResult<Named> {
+        fn find(body: &Value, out: &mut HashSet<PointId>) -> ApiResult<()> {
             let q = &body["query"];
             // Plain vectors, the usual case, name no points.
             if !q.is_array() && !q["nearest"].is_array() {
-                let from = body["lookup_from"]["vector"].as_str().or(body["using"].as_str());
-                let mut ids = Vec::new();
                 each_example(&mut q.clone(), &mut |v| {
-                    ids.extend(PointId::parse(v).ok());
+                    out.extend(PointId::parse(v).ok());
                     Ok(())
                 })?;
-                if !ids.is_empty() {
-                    let all = out.entry(from.unwrap_or("").to_string()).or_default();
-                    ids.into_iter().for_each(|id| *all.entry(id).or_default() += 1);
-                }
             }
             parts_of(body).into_iter().try_for_each(|p| find(p, out))
         }
-        let mut all = HashMap::new();
-        find(body, &mut all)?;
-        let total: usize = all.values().map(HashMap::len).sum();
-        let _held = borrow(3 * total * ENTRY);
-        let (mut names, mut vectors) = (HashSet::new(), HashMap::new());
-        for (name, uses) in all {
-            let ids: Vec<PointId> = uses.keys().copied().collect();
-            let mut own = HashMap::new();
-            for some in ids.chunks(TOGETHER) {
-                let (found, _held) = parts.examples(some, &name);
-                spend(found.iter().map(Stored::weight).sum());
-                own.extend(some.iter().zip(found).map(|(id, v)| (*id, (uses[id], v))));
-            }
-            vectors.insert(name, own);
-            names.extend(ids);
-        }
-        Ok(Named { ids: names, vectors: vectors.into(), _held })
-    }
-
-    /// The vector of a point that serves as an example. It is counted already.
-    fn vector(&self, parts: &Parts, id: PointId, name: &str) -> ApiResult<Vector> {
-        let known = {
-            let mut all = self.vectors.borrow_mut();
-            all.get_mut(name).and_then(|own| match own.get_mut(&id)? {
-                (left @ 2.., v) => {
-                    *left -= 1;
-                    spend(v.weight());
-                    Some(v.clone())
-                }
-                _ => own.remove(&id).map(|x| x.1),
-            })
-        };
-        // An explanation asks again, and an unusual form of a query may hide an example.
-        let found = known.unwrap_or_else(|| {
-            let v = parts.vector(id.into(), name);
-            spend(v.weight());
-            v
-        });
-        parts.example(id, name, found)
+        let mut ids = HashSet::new();
+        find(body, &mut ids)?;
+        let _held = borrow(ids.capacity() * std::mem::size_of::<PointId>());
+        Ok(Named { ids, _held })
     }
 }
 
@@ -306,15 +261,15 @@ pub fn look_up<'a>(db: &Db, own: &str, body: &'a Value) -> ApiResult<Cow<'a, Val
         })
         .err();
         let parts = other.read();
-        let mut left = ids.chunks(TOGETHER);
-        let (mut now, mut _held) = (Vec::new().into_iter(), None);
+        let mut left = ids.chunks(parts.piece(&using));
+        let mut now = Vec::new().into_iter();
         each_example(&mut body["query"], &mut |v| {
             if now.len() == 0 {
                 let Some(some) = left.next() else {
                     return Err(wrong.take().expect("only a mistake ends the list early"));
                 };
-                let (found, held) = parts.examples(some, &using);
-                (now, _held) = (some.iter().zip(found).collect::<Vec<_>>().into_iter(), held);
+                let found = parts.examples(some, &using);
+                now = some.iter().zip(found).collect::<Vec<_>>().into_iter();
             }
             let (id, found) = now.next().expect("a piece is never empty");
             let found = parts.example(*id, &using, found)?;
@@ -340,6 +295,8 @@ pub struct Request<'a> {
     /// Points named as examples at any level.
     pub named: &'a Named,
     pub mode: Mode<'a>,
+    /// So many of the first results are not needed. Only for a query without anything to compare.
+    pub skip: usize,
 }
 
 pub fn parts_of(body: &Value) -> Vec<&Value> {
@@ -408,31 +365,60 @@ pub fn pool_of(mmr: &Value, take: usize) -> ApiResult<usize> {
 }
 
 impl<'a> Request<'a> {
-    /// Accepts a vector, or the id of a point whose vector is used.
-    fn resolve(&self, v: &Value) -> ApiResult<Vector> {
-        let q = if v.is_u64() || v.is_string() {
-            let from = self.body["lookup_from"]["vector"].as_str().unwrap_or(&self.using);
-            self.named.vector(self.parts, PointId::parse(v)?, from)?
-        } else if text::is_document(v) {
-            text::embed(v, true)?
-        } else {
-            Vector::parse(v)?
-        };
-        self.parts.settings().fit(&self.using, q)
+    /// Calls `f` with the vectors of examples: given ones, or those of points. Only a few are
+    /// fetched at a time, and the first mistake ends it.
+    fn each_vector(&self, all: &[&Value], mut f: impl FnMut(Vector) -> ApiResult<()>) -> ApiResult<()> {
+        let (parts, using) = (self.parts, &self.using);
+        let from = self.body["lookup_from"]["vector"].as_str().unwrap_or(using);
+        for some in all.chunks(parts.piece(from)) {
+            let (mut ids, mut wrong) = (Vec::new(), None);
+            for v in some.iter().filter(|v| is_id(v)) {
+                match PointId::parse(v) {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        wrong = Some(e);
+                        break;
+                    }
+                }
+            }
+            let mut found = ids.iter().zip(parts.examples(&ids, from));
+            for v in some {
+                let q = if is_id(v) {
+                    let Some((id, v)) = found.next() else {
+                        return Err(wrong.take().expect("only a mistake ends the list early"));
+                    };
+                    parts.example(*id, from, v)?
+                } else if text::is_document(v) {
+                    text::embed(v, true)?
+                } else {
+                    Vector::parse(v)?
+                };
+                f(parts.settings().fit(using, q)?)?;
+            }
+        }
+        Ok(())
     }
 
-    fn examples(&self, list: &Value) -> ApiResult<Vec<Vector>> {
-        let one = |v: &Value| {
-            let named = v.is_u64() || v.is_string();
-            let mut v = [(self.using.clone(), self.resolve(v)?)];
-            if !named {
-                spend(v[0].1.weight());
-            }
+    fn resolve(&self, v: &Value) -> ApiResult<Vector> {
+        let mut out = None;
+        self.each_vector(&[v], |v| {
+            out = Some(v);
+            Ok(())
+        })?;
+        Ok(out.expect("one example has one vector"))
+    }
+
+    fn examples(&self, all: &[&Value]) -> ApiResult<Vec<Vector>> {
+        let mut out = Vec::new();
+        self.each_vector(all, |v| {
+            let mut v = [(self.using.clone(), v)];
+            spend(v[0].1.weight());
             self.parts.settings().prepare(&mut v)?;
             let [(_, v)] = v;
-            Ok(v)
-        };
-        list.as_array().into_iter().flatten().map(one).collect()
+            out.push(v);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn search(&self, what: What, corpus: Option<&Filter>, scope: &Scope, take: usize) -> ApiResult<Scored> {
@@ -485,10 +471,10 @@ impl<'a> Request<'a> {
         let mut lists = Vec::new();
         for body in &branches {
             let using = body["using"].as_str().unwrap_or("").to_string();
-            let limit = at_most(count_of(body, "limit", 10)?, HIT);
-            let branch = Request { parts, body, using, filters: filters.clone(), named, mode: Mode::Normal };
-            let found = branch.run(limit)?;
-            // Kept until all of them are done.
+            let (limit, mode) = most(count_of(body, "limit", 10)?, HIT);
+            let filters = filters.clone();
+            let found = Request { parts, body, using, filters, named, mode, skip: 0 }.run(limit)?;
+            // Kept until all of them are done, here and in the tables that are made of them.
             spend(300 + HIT * found.len());
             lists.push(found);
         }
@@ -502,10 +488,6 @@ impl<'a> Request<'a> {
         };
         // Fusion takes the lists as they are.
         let fuses = ["fusion", "rrf", "dbsf"].iter().any(|k| query.get(k).is_some());
-        // For the tables that are made of the lists: a map, and the candidates with their scores or
-        // the sums of the fusion.
-        let total: usize = lists.iter().map(Vec::len).sum();
-        let _tables = borrow(total * (ENTRY + 2 * SCORED));
         let with_scores = query.get("formula").is_some();
         let among = (!branches.is_empty() && !fuses).then(|| Candidates::new(&lists, with_scores));
         let all = (!filters.is_empty()).then_some(filters.as_slice());
@@ -517,7 +499,7 @@ impl<'a> Request<'a> {
         let nearest = |q: &Vector| self.search(What::Nearest(q, params), corpus, &scope, take);
         let mut hits = match query {
             Value::Null => match lists.len() {
-                0 => parts.scan(None, all, take).into_iter().map(|k| (k, 0.0)).collect(),
+                0 => parts.scan(None, all, self.skip, take).into_iter().map(|k| (k, 0.0)).collect(),
                 _ => return Err(bad("a query is required to combine the results of `prefetch`")),
             },
             Value::Object(o) if fuses => {
@@ -577,9 +559,10 @@ impl<'a> Request<'a> {
             Value::Object(o) if o.contains_key("recommend") => {
                 let r = &o["recommend"];
                 if let Some(kind @ ("best_score" | "sum_scores")) = r["strategy"].as_str() {
-                    let mut examples = self.examples(&r["positive"])?;
+                    let list = |k: &str| r[k].as_array().into_iter().flatten().collect::<Vec<_>>();
+                    let mut examples = self.examples(&list("positive"))?;
                     let n = examples.len();
-                    examples.extend(self.examples(&r["negative"])?);
+                    examples.extend(self.examples(&list("negative"))?);
                     if examples.is_empty() {
                         return Err(bad("recommend needs at least one example"));
                     }
@@ -589,33 +572,38 @@ impl<'a> Request<'a> {
                 if !matches!(r["strategy"].as_str(), None | Some("average_vector")) {
                     return Err(bad("unknown recommend strategy"));
                 }
-                let read = |k: &str| -> ApiResult<Vec<Vec<f32>>> {
-                    let one = |v| match self.resolve(v)? {
+                let read = |k: &str| -> ApiResult<Total> {
+                    let mut sum = Total::default();
+                    let list: Vec<&Value> = r[k].as_array().into_iter().flatten().collect();
+                    self.each_vector(&list, |v| match v {
                         // Example vectors are averaged as given, without normalising.
-                        Vector::Dense(v) => parts.settings().check_size(&self.using, &v).map(|()| v),
+                        Vector::Dense(v) => {
+                            parts.settings().check_size(&self.using, &v)?;
+                            sum.add(&v);
+                            Ok(())
+                        }
                         _ => {
                             Err(bad("this vector needs the recommend strategy `best_score` or `sum_scores`"))
                         }
-                    };
-                    r[k].as_array().into_iter().flatten().map(one).collect()
+                    })?;
+                    Ok(sum)
                 };
                 let (positive, negative) = (read("positive")?, read("negative")?);
                 if positive.is_empty() {
                     return Err(Fault::unfit("recommend needs at least one positive example".into()));
                 }
-                nearest(&Vector::Dense(average(&positive, &negative)))?
+                nearest(&Vector::Dense(average(positive, negative)))?
             }
             Value::Object(o) if o.contains_key("discover") || o.contains_key("context") => {
                 let (target, pairs) = match o.get("discover") {
-                    Some(d) => (self.examples(&json!([d["target"]]))?, &d["context"]),
-                    None => (Vec::new(), &o["context"]),
+                    Some(d) => (Some(&d["target"]), &d["context"]),
+                    None => (None, &o["context"]),
                 };
                 let pairs = pairs.as_array().map_or_else(|| vec![pairs], |a| a.iter().collect());
-                let mut examples = target.clone();
-                for p in pairs.into_iter().filter(|p| !p.is_null()) {
-                    examples.extend(self.examples(&json!([p["positive"], p["negative"]]))?);
-                }
-                let blend = if target.is_empty() { Blend::Context } else { Blend::Discover };
+                let sides = pairs.into_iter().filter(|p| !p.is_null());
+                let sides = sides.flat_map(|p| [&p["positive"], &p["negative"]]);
+                let examples = self.examples(&target.into_iter().chain(sides).collect::<Vec<_>>())?;
+                let blend = if target.is_none() { Blend::Context } else { Blend::Discover };
                 return self.ranked(examples, take, &scope, blend);
             }
             Value::Object(o) if o.contains_key("relevance_feedback") => {
@@ -632,10 +620,10 @@ impl<'a> Request<'a> {
                 if b < 0.0 {
                     return Err(bad("`b` must not be negative"));
                 }
-                let mut examples = self.examples(&json!([f["target"]]))?;
+                let mut examples = self.examples(&[&f["target"]])?;
                 let mut scores = Vec::new();
                 for x in given {
-                    examples.extend(self.examples(&json!([x["example"]]))?);
+                    examples.extend(self.examples(&[&x["example"]])?);
                     scores.push(number(&x["score"]).ok_or_else(|| bad("every feedback needs a `score`"))?);
                 }
                 let mut pairs = Vec::new();
@@ -669,7 +657,7 @@ impl<'a> Request<'a> {
         let fused = ["fusion", "rrf", "dbsf", "formula", "text"].iter().any(|k| query.get(k).is_some())
             && !text::is_document(query);
         if fused {
-            hits.sort_by(by_score);
+            hits.sort_by(|a, b| parts.by_score(a, b));
         }
         // An explanation compares with it later.
         let threshold = self.body["score_threshold"].as_f64();
@@ -684,10 +672,17 @@ impl<'a> Request<'a> {
     }
 }
 
-fn hits(parts: &Parts, body: &Value, using: &str, take: usize) -> ApiResult<Scored> {
-    let named = &Named::new(parts, body)?;
-    let using = using.to_string();
-    Request { parts, body, using, filters: Vec::new(), named, mode: Mode::Normal }.run(take)
+/// A limit that is cut to what can be answered. What it asked for still counts: a search for a
+/// large part of all points compares all of them, so it misses none.
+fn most<'a>(limit: usize, bytes: usize) -> (usize, Mode<'a>) {
+    let cut = at_most(limit, bytes);
+    (cut, if cut < limit { Mode::Complete } else { Mode::Normal })
+}
+
+fn hits(parts: &Parts, body: &Value, (take, mode): (usize, Mode), skip: usize) -> ApiResult<Scored> {
+    let named = &Named::new(body)?;
+    let using = body["using"].as_str().unwrap_or("").to_string();
+    Request { parts, body, using, filters: Vec::new(), named, mode, skip }.run(take)
 }
 
 pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
@@ -696,11 +691,14 @@ pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let _prepared = prepare(&c.parts, body, false)?;
     let parts = &c.read();
     let (limit, offset) = (count_of(body, "limit", 10)?, count_of(body, "offset", 0)?);
-    let using = body["using"].as_str().unwrap_or("");
-    let found = hits(parts, body, using, at_most(limit, POINT).saturating_add(offset))?;
+    let (most, mode) = most(limit, POINT);
+    // Without a comparison, the points before the first one need not be collected.
+    let plain = body["query"].is_null() && parts_of(body).is_empty();
+    let (skip, first) = if plain { (offset, 0) } else { (0, offset) };
+    let found = hits(parts, body, (most.saturating_add(first), mode), skip)?;
     let _held = borrow(found.len() * SCORED);
     crate::recall::offer(&c, parts, body, limit.saturating_add(offset));
-    let points = Shape::new(body, false).scored(parts, found.get(offset..).unwrap_or(&[]));
+    let points = Shape::new(body, false).scored(parts, found.get(first..).unwrap_or(&[]));
     Ok(points.into_iter().flatten().collect())
 }
 
@@ -747,7 +745,7 @@ pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Val
     }
     let filters: Vec<&Filter> = filter.iter().chain([&has]).collect();
     let mut points = parts.sample(Some(&filters), sample);
-    points.sort_unstable_by_key(|k| k.id);
+    points.sort_unstable_by_key(|k| parts.id(*k));
     let group = parts.group(points.clone(), using)?;
     let mut rows = Vec::new();
     for i in 0..points.len() {
@@ -756,7 +754,7 @@ pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Val
         spend(found.len() * if offsets { 120 } else { 400 });
         rows.extend(found.into_iter().map(|(other, score)| (i, other, score)));
     }
-    let id = |i: usize| points[i].id.json();
+    let id = |i: usize| parts.id(points[i]).json();
     if !offsets {
         let pair = |(a, b, score): &(usize, usize, f32)| json!({"a": id(*a), "b": id(*b), "score": score});
         return Ok(json!({"pairs": rows.iter().map(pair).collect::<Vec<_>>()}));
@@ -811,15 +809,12 @@ pub fn groups(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     let shape = Shape::new(lookup, true);
     // Only the usual spelling of a UUID counts.
     let id = |g: &Value| PointId::parse(&g["id"]).ok().filter(|id| id.json() == g["id"]);
-    let named: Vec<(&mut Value, Key)> = out["groups"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-        .filter_map(|g| Some((id(g)?.into(), g)))
-        .map(|(k, g)| (g, k))
-        .collect();
-    let keys: Vec<Key> = named.iter().map(|n| n.1).collect();
-    for ((g, _), found) in named.into_iter().zip(other.read().points(&keys, &shape)) {
+    let groups = out["groups"].as_array_mut().into_iter().flatten();
+    let (ids, groups): (Vec<PointId>, Vec<&mut Value>) = groups.filter_map(|g| Some((id(g)?, g))).unzip();
+    let parts = other.read();
+    let (keys, groups): (Vec<Key>, Vec<&mut Value>) =
+        parts.find(&ids).into_iter().zip(groups).filter_map(|(k, g)| Some((k?, g))).unzip();
+    for (g, found) in groups.into_iter().zip(parts.points(&keys, &shape)) {
         if let Some(p) = found {
             g["lookup"] = Value::Object(p);
         }
@@ -830,12 +825,12 @@ pub fn groups(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
 fn grouped(parts: &Parts, body: &Value) -> ApiResult<Value> {
     let key = body["group_by"].as_str().ok_or_else(|| bad("`group_by` is required"))?;
     let (limit, size) = (count_of(body, "limit", 10)?, count_of(body, "group_size", 3)?);
-    let using = body["using"].as_str().unwrap_or("");
     let mut take = (limit * size * 4).clamp(64, 1 << 20);
     loop {
-        let found = hits(parts, body, using, take)?;
-        // Here and in the groups.
-        let _held = borrow(2 * found.len() * SCORED);
+        let found = hits(parts, body, (take, Mode::Normal), 0)?;
+        let _held = borrow(found.len() * SCORED);
+        // Of the hits, the groups keep only their own.
+        let mut size_of_groups = Pending::default();
         let mut order: Vec<Value> = Vec::new();
         let mut members: HashMap<String, Scored> = HashMap::new();
         parts.values(&found, key, |h, values| {
@@ -852,6 +847,7 @@ fn grouped(parts: &Parts, body: &Value) -> ApiResult<Value> {
                 // A point with the same value twice comes right after itself.
                 if list.len() < size && list.last() != Some(h) {
                     list.push(*h);
+                    size_of_groups.add(SCORED);
                 }
             }
         });
@@ -876,6 +872,7 @@ pub fn scroll(c: &Collection, body: &Value) -> ApiResult<Value> {
     if limit == 0 {
         return Err(bad("limit must be at least 1"));
     }
+    let limit = at_most(limit, POINT);
     let ordered = body.get("order_by").is_some_and(|o| !o.is_null());
     // Without an order, only as many payloads are read as needed.
     let _prepared = if ordered { Some(prepare(&c.parts, body, true)?) } else { None };
@@ -900,12 +897,11 @@ pub fn scroll(c: &Collection, body: &Value) -> ApiResult<Value> {
         Value::Null => None,
         v => Some(PointId::parse(v)?),
     };
-    let limit = at_most(limit, POINT);
-    let mut keys = parts.scan(from, one.as_deref(), limit.saturating_add(1));
+    let mut keys = parts.scan(from, one.as_deref(), 0, limit.saturating_add(1));
     let _held = borrow(keys.len() * std::mem::size_of::<Key>());
     let next = if keys.len() > limit { keys.pop() } else { None };
     let points: Vec<Value> = parts.points(&keys, &shape).into_iter().flatten().map(Value::Object).collect();
-    Ok(json!({"points": points, "next_page_offset": next.map(|k| k.id.json())}))
+    Ok(json!({"points": points, "next_page_offset": next.map(|k| parts.id(k).json())}))
 }
 
 pub fn count(c: &Collection, body: &Value) -> ApiResult<Value> {
@@ -924,4 +920,26 @@ pub fn facet(c: &Collection, body: &Value) -> ApiResult<Value> {
     rows.truncate(count_of(body, "limit", 10)?);
     let rows: Vec<_> = rows.into_iter().map(|(v, n)| json!({"value": v, "count": n})).collect();
     Ok(json!({"hits": rows}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search for so many points compared all of them before its limit was cut.
+    #[test]
+    fn a_cut_limit_means_a_complete_search() {
+        let ask = |limit: usize| {
+            let run = || {
+                let (cut, mode) = most(limit, POINT);
+                Ok((cut, matches!(mode, Mode::Complete)))
+            };
+            crate::limits::run(true, run).0.unwrap()
+        };
+        assert_eq!(ask(1000), (1000, false));
+        let (cut, complete) = ask(1_000_000_000);
+        assert!(complete && cut < 1_000_000);
+        // Whoever is not limited gets what was asked for.
+        assert_eq!(most(1_000_000_000, POINT).0, 1_000_000_000);
+    }
 }
