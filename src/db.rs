@@ -603,7 +603,14 @@ impl Db {
         let db = Db::new(dir, Some(ha.clone()), own);
         let (tx, ready) = std::sync::mpsc::sync_channel(1);
         let shared = db.clone();
-        std::thread::Builder::new().name("role".into()).spawn(move || ha.run(&shared, tx))?;
+        // Without this thread, the instance would answer with old data for ever and never lead.
+        // What it left behind is unknown, so another process begins from the files.
+        let end = || {
+            eprintln!("the thread that decides about the role failed; stopping");
+            std::process::exit(5);
+        };
+        let run = move || crate::ha::or_else(|| ha.run(&shared, tx), end);
+        std::thread::Builder::new().name("role".into()).spawn(run)?;
         ready.recv().map_err(|_| Error::Stopped("the role thread ended".into()))?;
         db.start_indexing()?;
         Ok(db)

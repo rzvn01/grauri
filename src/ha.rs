@@ -75,6 +75,13 @@ enum Next {
     Reload,
 }
 
+/// Calls `end` if `work` panics.
+pub(crate) fn or_else(work: impl FnOnce(), end: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        end();
+    }
+}
+
 impl Ha {
     pub fn new(settings: Settings) -> Ha {
         Ha {
@@ -307,5 +314,17 @@ impl Ha {
         }
         eprintln!("no longer leading");
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_is_not_silent() {
+        let ended = std::cell::Cell::new(0);
+        super::or_else(|| {}, || ended.set(1));
+        assert_eq!(ended.get(), 0);
+        super::or_else(|| panic!("on purpose"), || ended.set(2));
+        assert_eq!(ended.get(), 2);
     }
 }
