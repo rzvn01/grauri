@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState, type SyntheticEvent } from 'react'
-import { call, client, useCollections, useSession, type Account, type Role } from '@/api'
+import { call, client, useSession, type Account } from '@/api'
 import { ask, notify, report } from '@/messages'
 import { Badge, Nothing, PageHeader, Part, ShownOnce } from '@/parts/bits'
 import { Button } from '@/parts/ui/button'
@@ -8,7 +8,7 @@ import { Dialog } from '@/parts/ui/dialog'
 import { ErrorText, Field, Input } from '@/parts/ui/form'
 import { Cell, HeadCell, Row, SecondLine, Table, TableHead } from '@/parts/ui/table'
 import { ago, messageOf, moment } from '@/words'
-import { Access, roleNames } from './roles'
+import { Access, collectionsText, roleNames, RulesDialog, useAccess } from './roles'
 
 const statusOf = (u: Account) => (u.disabled ? 'Disabled' : u.locked ? 'Locked' : u.mustChange ? 'Temporary password' : 'Active')
 
@@ -17,6 +17,7 @@ export function Users() {
   const { data, error } = useQuery({ queryKey: ['users'], queryFn: () => call<{ users: Account[] }>('GET', '/users') })
   const [fresh, setFresh] = useState<{ username: string; password: string } | null>(null)
   const [editing, setEditing] = useState<Account | null>(null)
+  const [reading, setReading] = useState<Account | null>(null)
   async function change(body: Record<string, unknown> & { username: string }, told: string) {
     const { password } = await call<{ password?: string }>('POST', '/users', body)
     setFresh(password ? { username: body.username, password } : null)
@@ -48,7 +49,7 @@ export function Users() {
               <HeadCell className="max-desk:hidden">Collections</HeadCell>
               <HeadCell className="w-44 max-sm:hidden">Status</HeadCell>
               <HeadCell className="w-36 max-desk:hidden">Last sign-in</HeadCell>
-              <HeadCell className="w-90 max-desk:w-44"><span className="sr-only">Actions</span></HeadCell>
+              <HeadCell className="w-100 max-desk:w-56 max-sm:w-44"><span className="sr-only">Actions</span></HeadCell>
             </TableHead>
             <tbody>
               {data.users.map((u) => (
@@ -56,12 +57,13 @@ export function Users() {
                   <Cell className="font-semibold" title={u.username}>{u.username}<SecondLine>{statusOf(u)}</SecondLine></Cell>
                   <Cell className="max-desk:hidden" title={u.name}>{u.name || '–'}</Cell>
                   <Cell>{roleNames[u.role]}</Cell>
-                  <Cell className="text-muted max-desk:hidden" title={u.collections?.join(', ')}>{u.collections?.join(', ') ?? 'All'}</Cell>
+                  <Cell className="text-muted max-desk:hidden" title={collectionsText(u)}>{collectionsText(u)}</Cell>
                   <Cell className="max-sm:hidden"><Badge tone={u.disabled || u.locked ? 'bad' : u.mustChange ? 'warn' : 'good'}>{statusOf(u)}</Badge></Cell>
                   <Cell className="text-muted max-desk:hidden" title={moment(u.lastLogin)}>{ago(u.lastLogin)}</Cell>
                   <Cell>
                     <span className="flex flex-wrap justify-end gap-x-3">
                       {u.locked && <Button variant="link" onClick={() => act(u, { unlock: true }, 'User unlocked')}>Unlock</Button>}
+                      {!!Object.keys(u.documents).length && <Button variant="link" aria-label={'Rules of ' + u.username} onClick={() => setReading(u)}>Rules</Button>}
                       <Button variant="link" onClick={() => setEditing(u)}>Edit</Button>
                       {u.username !== own && (
                         <>
@@ -83,8 +85,9 @@ export function Users() {
       <Part title="Add a user" about="They get a temporary password that is replaced at the first sign-in.">
         <UserForm onSave={(body) => change({ action: 'create', ...body }, 'User added')} />
       </Part>
+      {reading && <RulesDialog of={reading.username} documents={reading.documents} onClose={() => setReading(null)} />}
       {editing && (
-        <Dialog aria-label={'Edit ' + editing.username} className="max-w-[640px] rounded-control" onClose={() => setEditing(null)}>
+        <Dialog aria-label={'Edit ' + editing.username} className="max-w-[820px] rounded-control" onClose={() => setEditing(null)}>
           <h2 className="px-(--edge) pt-5 text-lg font-semibold">Edit {editing.username}</h2>
           <UserForm user={editing} onCancel={() => setEditing(null)} onSave={(body) => change({ action: 'update', ...body }, 'User changed').then(() => setEditing(null))} />
         </Dialog>
@@ -93,12 +96,10 @@ export function Users() {
   )
 }
 
-function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: { username: string }) => Promise<unknown>; onCancel?: () => void }) {
-  const names = useCollections().data?.map((c) => c.name) ?? []
+function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: { username: string; name: string }) => Promise<unknown>; onCancel?: () => void }) {
   const [username, setUsername] = useState(user?.username ?? '')
   const [name, setName] = useState(user?.name ?? '')
-  const [role, setRole] = useState<Role>(user?.role ?? 'reader')
-  const [chosen, setChosen] = useState<string[] | null>(user?.collections ?? null)
+  const access = useAccess(user)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   async function submit(e: SyntheticEvent) {
@@ -107,13 +108,13 @@ function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: {
     setBusy(true)
     setError('')
     try {
-      const body = { username: username.trim().toLowerCase(), name, role, collections: role === 'admin' ? null : chosen }
-      await onSave(body)
+      const limits = await access.body(username.trim().toLowerCase())
+      if (!limits) return
+      await onSave({ username: username.trim().toLowerCase(), name, ...limits })
       if (!user) {
         setUsername('')
         setName('')
-        setRole('reader')
-        setChosen(null)
+        access.clear()
       }
     } catch (e) {
       setError(messageOf(e))
@@ -122,15 +123,15 @@ function UserForm({ user, onSave, onCancel }: { user?: Account; onSave: (body: {
     }
   }
   return (
-    <form className="flex flex-wrap items-start gap-3 px-(--edge) pt-2 pb-6" onSubmit={submit}>
+    <form className="flex flex-wrap items-start gap-3 px-(--edge) pt-2 pb-6" onSubmit={submit} onChange={() => setError('')}>
       {!user && <Field name="User name" className="w-52"><Input value={username} onChange={(e) => setUsername(e.target.value)} required maxLength={64} pattern="[A-Za-z0-9._@\-]+" autoComplete="off" /></Field>}
       <Field name="Name" className="w-52"><Input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="off" /></Field>
-      <Access role={role} setRole={setRole} chosen={chosen} setChosen={setChosen} names={[...new Set([...names, ...(chosen ?? [])])]} />
-      <div className="mt-6 flex gap-2">
+      <Access access={access} />
+      <div className="w-full"><ErrorText>{error}</ErrorText></div>
+      <div className="flex w-full gap-2">
         <Button type="submit" variant="primary" aria-disabled={busy || undefined}>{user ? 'Save' : 'Add user'}</Button>
         {onCancel && <Button onClick={onCancel}>Cancel</Button>}
       </div>
-      <div className="w-full"><ErrorText>{error}</ErrorText></div>
     </form>
   )
 }

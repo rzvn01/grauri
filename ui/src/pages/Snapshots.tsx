@@ -1,13 +1,13 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download, Plus } from 'lucide-react'
 import { useState } from 'react'
-import { call, client, download, link, useCollections, useInfo, useRights, type BackupEntry, type Snapshot } from '@/api'
+import { call, client, download, link, useCollections, useRights, type Snapshot } from '@/api'
 import { ask, notify, report } from '@/messages'
 import { Nothing, PageHeader } from '@/parts/bits'
 import { Button } from '@/parts/ui/button'
 import { Select } from '@/parts/ui/form'
 import { Cell, HeadCell, Row, SecondLine, Table, TableHead } from '@/parts/ui/table'
-import { backupTime, count, messageOf, size, utc } from '@/words'
+import { messageOf, size, utc } from '@/words'
 
 export function Snapshots() {
   const { data: all } = useCollections()
@@ -59,49 +59,6 @@ export function Snapshots() {
         </Table>
       ) : (
         <Nothing>{list.data ? 'There are no snapshots.' : list.error ? messageOf(list.error) : 'Loading …'}</Nothing>
-      )}
-    </>
-  )
-}
-
-export function Backups() {
-  const { data: info } = useInfo()
-  const { create: may, all, admin } = useRights()
-  const list = useQuery({ queryKey: ['backups'], enabled: !!info?.backups && all, queryFn: async () => (await call<BackupEntry[]>('GET', '/backups')).reverse() })
-  const refresh = () => Promise.all([client.invalidateQueries({ queryKey: ['backups'] }), client.invalidateQueries({ queryKey: ['info'] })])
-  const run = useMutation({ mutationFn: () => call<{ name: string; uploaded: number }>('POST', '/backups'), onSuccess: (b) => { notify(`Backup done, ${size(b.uploaded)} uploaded`); void refresh() }, onError: report })
-  async function restore(b: BackupEntry) {
-    const names = Object.keys(b.collections)
-    const answer = await ask({ title: 'Restore this backup?', text: `Of ${backupTime(b.name)}: ${names.join(', ')}. Collections that exist are kept, unless you choose to replace them.`, ok: 'Restore', fields: [{ name: 'replace', label: 'Replace collections that exist', type: 'checkbox' }] })
-    if (!answer) return
-    notify('Restoring. This can take some minutes.')
-    const done = await call<{ collections: string[] }>('POST', '/backups/restore', { backup: b.name, replace: answer.replace === 'on' })
-    notify(`Restored: ${done.collections.join(', ')}`)
-    await client.invalidateQueries({ queryKey: ['collections'] })
-  }
-  const text = !all ? 'Your account is limited to some collections, and a backup holds all of them.' : info && !info.backups ? 'Backups to S3 are not set up. The settings start with GRAURI_BACKUP.' : list.error ? messageOf(list.error) : list.data ? 'There is no backup yet.' : 'Loading …'
-  return (
-    <>
-      <PageHeader title="Backups" about="Copies of all collections in S3, on their own schedule. Only new data is uploaded, so frequent backups cost little.">
-        {may && info?.backups && <Button variant="primary" aria-disabled={run.isPending || undefined} onClick={() => run.isPending || run.mutate()}>{run.isPending ? 'Backing up …' : 'Back up now'}</Button>}
-      </PageHeader>
-      {list.data?.length ? (
-        <Table>
-          <TableHead><HeadCell className="w-52">Made</HeadCell><HeadCell>Collections</HeadCell><HeadCell numeric className="w-36 max-sm:hidden">Points</HeadCell><HeadCell numeric className="w-28">Size</HeadCell><HeadCell className="w-28"><span className="sr-only">Actions</span></HeadCell></TableHead>
-          <tbody>
-            {list.data.map((b) => (
-              <Row key={b.name}>
-                <Cell className="font-semibold" title={b.name}>{backupTime(b.name)}</Cell>
-                <Cell className="text-muted" title={Object.keys(b.collections).join(', ')}>{Object.keys(b.collections).join(', ') || 'None'}</Cell>
-                <Cell numeric className="max-sm:hidden">{count(Object.values(b.collections).reduce((a, n) => a + n, 0))}</Cell>
-                <Cell numeric>{size(b.size)}</Cell>
-                <Cell className="text-right">{admin && <Button variant="link" onClick={() => void restore(b).catch(report)}>Restore</Button>}</Cell>
-              </Row>
-            ))}
-          </tbody>
-        </Table>
-      ) : (
-        <Nothing>{text}</Nothing>
       )}
     </>
   )

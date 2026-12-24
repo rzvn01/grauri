@@ -18,11 +18,15 @@ export interface Point { id: Id; score?: number; payload?: Record<string, unknow
 export interface Failed { at: string; rule: string; condition?: unknown; values?: unknown[]; needs?: number; matched?: number; conditions?: Failed[] }
 export interface Why { exists?: boolean; returned?: boolean; place?: number | null; score?: number | null; rank?: number | null; ties?: number; compared?: number; failed?: Failed[]; reason: string | null; message: string }
 export interface Snapshot { name: string; size: number; creation_time: string; of: string; path: string }
-export interface BackupEntry { name: string; size: number; collections: Record<string, number> }
-export interface Account { username: string; name: string; role: Role; collections: string[] | null; disabled: boolean; mustChange: boolean; locked: boolean; created: number; lastLogin: number | null }
-export interface ApiKey { id: string; name: string; role: Role; collections: string[] | null; by: string; created: number; expires: number | null }
+/** `moment` and `until`: every time between them can be restored. Backups of older versions do not have them. */
+export interface BackupEntry { name: string; size: number; collections: Record<string, number>; check: { time: string; result: string; problem: string | null } | null; moment?: string; until?: string }
+export interface Limits { role: Role; collections: string[] | null; documents: Record<string, unknown> }
+export interface Account extends Limits { username: string; name: string; disabled: boolean; mustChange: boolean; locked: boolean; created: number; lastLogin: number | null }
+export interface ApiKey extends Limits { id: string; name: string; by: string; created: number; expires: number | null }
 
 export class SignedOutError extends Error {}
+/** The server may have received the request and may still be working on it. */
+export class NoAnswerError extends Error {}
 
 /** The dashboard is at `<server>/dashboard/`, so the interface is one step up. */
 const at = (path: string) => '..' + path
@@ -35,14 +39,14 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   try {
     r = await fetch(at(path), { method, headers: head, body: body === undefined ? undefined : JSON.stringify(body) })
   } catch {
-    throw Error('The server does not answer. It may be restarting; try again in a moment.')
+    throw new NoAnswerError('The server does not answer. It may be restarting; try again in a moment.')
   }
   const v = (await r.json().catch(() => ({}))) as { result?: T; status?: { error?: string } }
   if (r.status === 401 && !path.startsWith('/auth/')) {
     void client.invalidateQueries({ queryKey: ['me'] })
     throw new SignedOutError('You are signed out.')
   }
-  if (!r.ok) throw Error(v.status?.error ?? `The server answered ${r.status}.`)
+  if (!r.ok) throw v.status?.error ? Error(v.status.error) : new NoAnswerError(`The server answered ${r.status}.`)
   return v.result as T
 }
 
@@ -87,7 +91,7 @@ export const useCollections = () =>
       return names.map((name, i) => ({ name, info: infos[i] ?? null, aliases: aliases.aliases.filter((a) => a.collection_name === name).map((a) => a.alias_name) }))
     },
   })
-export const useCollection = (name: string) => useQuery({ queryKey: ['collections', name], queryFn: () => call<Collection>('GET', link(name)) })
+export const useCollection = (name: string, enabled = true) => useQuery({ enabled, queryKey: ['collections', name], queryFn: () => call<Collection>('GET', link(name)) })
 
 /** What this person may do. Without an API key on the server, everybody may do everything. */
 export function useRights() {
