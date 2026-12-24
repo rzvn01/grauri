@@ -3,6 +3,7 @@ use crate::access::{only_reads, only_reads_grpc, Keys, READ_LIMIT};
 use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
+use crate::memory::Refused;
 use crate::server::Source;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -159,8 +160,9 @@ impl Relay {
         };
         let (mut head, body) = r.into_parts();
         let reads = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
-        let Ok((body, _held)) = crate::limits::collect(body, limit, reads).await else {
-            return self.too_large(limit);
+        let (body, _held) = match crate::limits::collect(body, limit, reads).await {
+            Ok(b) => b,
+            Err(why) => return self.not_taken(why),
         };
         if ask {
             let answer = next.clone().run(rebuild(&head, &body)).await;
@@ -221,13 +223,12 @@ impl Relay {
         self.refuse("the leader changed; it is unknown whether the request was carried out", None)
     }
 
-    fn too_large(&self, limit: usize) -> Response {
-        let message = format!("the request is incomplete or larger than {limit} bytes");
+    fn not_taken(&self, why: Refused) -> Response {
         if self.grpc {
-            return tonic::Status::resource_exhausted(message).into_http();
+            return refused_grpc(&why).into_http();
         }
-        let body = serde_json::json!({"status": {"error": message}}).to_string();
-        (StatusCode::PAYLOAD_TOO_LARGE, [("content-type", "application/json")], body).into_response()
+        let body = serde_json::json!({"status": {"error": why.to_string()}}).to_string();
+        (refused(&why), [("content-type", "application/json")], body).into_response()
     }
 
     /// Hands on an upload without keeping it, so it is sent only once.
@@ -300,6 +301,22 @@ impl Relay {
                 }
             }
         }
+    }
+}
+
+/// Status for an upload that is not accepted.
+pub fn refused(why: &Refused) -> StatusCode {
+    match why {
+        Refused::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        Refused::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        Refused::Memory(..) => StatusCode::INSUFFICIENT_STORAGE,
+    }
+}
+
+pub fn refused_grpc(why: &Refused) -> tonic::Status {
+    match why {
+        Refused::Busy => tonic::Status::unavailable(why.to_string()),
+        _ => tonic::Status::resource_exhausted(why.to_string()),
     }
 }
 

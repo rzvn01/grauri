@@ -129,8 +129,11 @@ fn info(c: &Collection) -> Value {
     let failed = inner.payloads_failed().then(|| {
         "on_disk_payload: the cache directory cannot be written, so payloads are in memory".to_string()
     });
-    let warnings: Vec<_> =
-        ignored_settings(g).into_iter().chain(failed).map(|m| json!({"message": m})).collect();
+    let warnings: Vec<_> = ignored_settings(g, c.small.load(std::sync::atomic::Ordering::Relaxed))
+        .into_iter()
+        .chain(failed)
+        .map(|m| json!({"message": m}))
+        .collect();
     json!({
         "status": "green", "optimizer_status": "ok", "warnings": warnings,
         "points_count": inner.len(), "indexed_vectors_count": inner.indexed(), "segments_count": 1,
@@ -265,7 +268,12 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             done(db.set_schema(c, field, Some(if s.is_null() { &keyword } else { s }))?)
         }
         ("DELETE", ["collections", c, "index", field]) => done(db.set_schema(c, field, None)?),
-        ("PUT", ["collections", c, "points"]) => done(db.update(c, update_of("upsert", &body)?)?),
+        ("PUT", ["collections", c, "points"]) => {
+            let update = update_of("upsert", &body)?;
+            // It needs several times the memory of the points, and the rest can take a while.
+            drop(body);
+            done(db.update(c, update)?)
+        }
         ("POST", ["collections", c, "points", "delete"]) => done(db.update(c, update_of("delete", &body)?)?),
         ("POST", ["collections", c, "points", "payload"]) => {
             done(db.update(c, update_of("set_payload", &body)?)?)
@@ -280,7 +288,9 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             done(db.update(c, update_of("clear_payload", &body)?)?)
         }
         ("PUT", ["collections", c, "points", "vectors"]) => {
-            done(db.update(c, update_of("update_vectors", &body)?)?)
+            let update = update_of("update_vectors", &body)?;
+            drop(body);
+            done(db.update(c, update)?)
         }
         ("POST", ["collections", c, "points", "vectors", "delete"]) => {
             done(db.update(c, update_of("delete_vectors", &body)?)?)

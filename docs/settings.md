@@ -1,6 +1,6 @@
 # Settings
 
-Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files, backup settings, `GRAURI_RECALL_SECONDS` and the request size are checked at start; a wrong value stops the process with a message.
+Every setting is an environment variable. The Helm column names the chart value that sets it. Keys, TLS files, backup settings, `GRAURI_MEMORY_MB`, `GRAURI_RECALL_SECONDS` and the request size are checked at start; a wrong value stops the process with a message.
 
 | Variable | Helm value | Default | Meaning |
 | --- | --- | --- | --- |
@@ -24,6 +24,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_BACKUP_LOG_SECONDS` | `backup.logSeconds` | `0` | The logs are copied to the backup storage this often, 5 to 3600 seconds, so that any time can be restored, see [Technical notes](technical.md#restoring-a-chosen-time). `0` turns it off |
 | `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |
 | `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Requests that only read may have 8 MiB. Uploaded snapshots are not limited |
+| `GRAURI_MEMORY_MB` | `memoryMb` | empty | Memory in MiB that the process may use, at least 64. Close to it, new data is refused with status 507, see [Technical notes](technical.md#when-memory-is-short). Empty takes the limit of the container, or the memory of the machine if there is none. `0` turns this off |
 | `GRAURI_RECALL_SECONDS` | `recallSeconds` | `10` | Seconds between two searches whose result is compared with the exact answer in the background, 2 to 86400, see [Technical notes](technical.md#accuracy). `0` turns this off |
 | `GRAURI_ADDRESS` | fixed | `0.0.0.0:6333` | Address of the REST interface |
 | `GRAURI_GRPC_ADDRESS` | fixed | `0.0.0.0:6334` | Address of the gRPC interface |
@@ -38,7 +39,8 @@ These settings of a collection have an effect. Other settings of Qdrant are acce
 
 | Setting | Effect |
 | --- | --- |
-| `quantization_config`, or `on_disk: true` on a vector | Short codes stay in memory (8 bits per dimension for `scalar`, down to 1 for `binary`), originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
+| `quantization_config` | Short codes stay in memory (8 bits per dimension for `scalar`, down to 1 for `binary`), originals go to the cache directory. Results are re-scored with the originals unless `rescore` is `false` |
+| `on_disk: true` on a vector | The same with the shortest codes that find as much as 8 bits: 2 bits per dimension from 128 dimensions on, 4 bits from 64 on, otherwise 8. With `quantization_config`, that one decides. Collections made by version 0.11 or older keep 8 bits until `on_disk: true` is set again. See [Memory](technical.md#vectors-on-disk) |
 | `on_disk_payload: true`, or `payload: {"memory": "cold"}` | Payloads go to files in the cache directory, memory keeps their places and the payload indexes. Can be changed later under `params`; the payloads then move in the background while everything goes on. Default: `false`. See [Memory](technical.md#payloads-in-files) |
 | `hnsw_config.m`, `hnsw_config.ef_construct` | Size and quality of the index. Defaults 16 and 100. `m: 0` turns the index off, for example during a large import; a later change builds it. With `m: 0`, `payload_m` is used as `m` |
 | `hnsw_config.full_scan_threshold` | Vector data up to this many KiB is compared completely instead of using the index. Default 65536 |

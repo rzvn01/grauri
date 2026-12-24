@@ -113,7 +113,7 @@ struct Kept {
 impl Drop for Kept {
     fn drop(&mut self) {
         // The system gets the memory of large answers back.
-        crate::collection::FREED.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::memory::freed();
     }
 }
 

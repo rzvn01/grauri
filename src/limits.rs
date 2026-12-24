@@ -1,9 +1,9 @@
 //! What one request that only reads may cost. A small request can ask for much work or a
 //! huge answer, so both are counted while it runs, wherever that happens.
+use crate::memory::{self, Arriving, Refused};
 use crate::types::{ApiError, ApiResult};
-use axum::body::{Body, Bytes};
+use axum::body::{Bytes, HttpBody};
 use http_body_util::BodyExt;
-
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +20,10 @@ const ALL: usize = 256 << 20;
 static FIRST: AtomicBool = AtomicBool::new(false);
 
 fn is_full(more: usize, first: &mut bool) -> bool {
+    if memory::lacks(more) {
+        USED.fetch_add(more, Ordering::Relaxed);
+        return true;
+    }
     let full = USED.fetch_add(more, Ordering::Relaxed) + more > ALL;
     if full && !*first {
         *first = !FIRST.swap(true, Ordering::Relaxed);
@@ -170,43 +174,66 @@ pub fn weight(v: &serde_json::Value) -> usize {
     }
 }
 
-/// Bodies that are being received, in KiB. Readers have a share of their own, so that they
-/// cannot hold up changes.
+/// Bodies of readers that are being received, in KiB. They have a share of their own, so that
+/// they cannot hold up changes.
 static READS: Semaphore = Semaphore::const_new(128 << 10);
-static CHANGES: Semaphore = Semaphore::const_new(1 << 20);
 
-/// Collects a body. Large ones take memory from the share part by part. Keep the second
-/// value as long as the body is in use.
+/// Memory of a request. To be kept as long as the body is in use.
+#[derive(Default)]
+pub struct Body {
+    _read: Option<SemaphorePermit<'static>>,
+    _change: Arriving,
+}
+
+/// Collects a body. Large ones take memory from the share part by part. Changes wait for it,
+/// readers are refused.
 pub async fn collect(
-    mut body: Body,
+    mut body: axum::body::Body,
     limit: usize,
     reads: bool,
-) -> Result<(Bytes, Option<SemaphorePermit<'static>>), String> {
+) -> Result<(Bytes, Body), Refused> {
+    let large = || Refused::TooLarge(format!("the request is larger than {limit} bytes"));
     let mut all = Vec::new();
-    let mut held: Option<SemaphorePermit> = None;
+    let (mut read, mut change): (Option<SemaphorePermit>, Arriving) = Default::default();
     while let Some(part) = body.frame().await {
-        let part = part.map_err(|_| "the request is incomplete".to_string())?;
+        let part = part.map_err(|_| Refused::TooLarge("the request is incomplete".into()))?;
         let Ok(part) = part.into_data() else { continue };
         if all.len() + part.len() > limit {
-            return Err(format!("the request is larger than {limit} bytes"));
+            return Err(large());
+        }
+        if all.is_empty() && body.is_end_stream() {
+            // It is in memory as a whole, and was counted where it was collected.
+            return Ok((part, Body::default()));
         }
         all.extend_from_slice(&part);
-        let have = held.as_ref().map_or(0, |h| h.num_permits() << 10);
+        if !reads {
+            if all.len() > (256 << 10) + change.bytes() {
+                change.grow(1 << 20).await?;
+            }
+            continue;
+        }
+        let have = read.as_ref().map_or(0, |h| h.num_permits() << 10);
         if all.len() > (256 << 10) + have {
-            let more = if reads { &READS } else { &CHANGES }.try_acquire_many(1024);
-            let more = more.map_err(|_| "too many large requests at the same time; try again in a moment")?;
-            match &mut held {
+            let more = READS.try_acquire_many(1024).map_err(|_| Refused::Busy)?;
+            match &mut read {
                 Some(h) => h.merge(more),
-                None => held = Some(more),
+                None => read = Some(more),
             }
         }
     }
-    Ok((all.into(), held))
+    Ok((all.into(), Body { _read: read, _change: change }))
 }
 
-/// Number of fields in a message of gRPC, at most `most`. Without the types, everything that
-/// can be a message is counted as one, which numbers and texts hardly ever are.
-pub fn fields(raw: &[u8], most: usize) -> usize {
+/// Memory that a change needs while it is carried out: the text, its values, and the points
+/// that are made from them.
+pub fn estimate(bytes: usize, values: usize) -> usize {
+    bytes * 2 + values * 44
+}
+
+/// Number of fields in a message of gRPC, at most `most`, and of floats in lists. Without the
+/// types, everything that can be a message is counted as one, which numbers and texts hardly
+/// ever are.
+pub fn fields(raw: &[u8], most: usize) -> (usize, usize) {
     fn number(raw: &[u8], at: &mut usize) -> Option<u64> {
         let mut n = 0u64;
         for shift in (0..64).step_by(7) {
@@ -220,7 +247,7 @@ pub fn fields(raw: &[u8], most: usize) -> usize {
         None
     }
     /// None if this is no message.
-    fn walk(raw: &[u8], level: usize, left: &mut usize) -> Option<usize> {
+    fn walk(raw: &[u8], level: usize, left: &mut usize, floats: &mut usize) -> Option<usize> {
         let (mut at, mut n) = (0, 0);
         while at < raw.len() {
             let tag = number(raw, &mut at)?;
@@ -239,9 +266,15 @@ pub fn fields(raw: &[u8], most: usize) -> usize {
                 2 => {
                     let len = number(raw, &mut at)? as usize;
                     let inner = raw.get(at..at.checked_add(len)?)?;
-                    if level < 100 {
-                        n += walk(inner, level + 1, left).unwrap_or(0);
+                    let before = *floats;
+                    let inside = if level < 100 { walk(inner, level + 1, left, floats) } else { None };
+                    if inside.is_none() {
+                        *floats = before;
+                        if len >= 8 && len.is_multiple_of(4) && std::str::from_utf8(inner).is_err() {
+                            *floats += len / 4;
+                        }
                     }
+                    n += inside.unwrap_or(0);
                     at += len;
                 }
                 _ => return None,
@@ -249,15 +282,15 @@ pub fn fields(raw: &[u8], most: usize) -> usize {
         }
         (at == raw.len()).then_some(n)
     }
-    let (mut at, mut n) = (0, 0);
+    let (mut at, mut n, mut floats) = (0, 0, 0);
     // Each message has a flag and its length in front.
     while let Some(head) = raw.get(at..at + 5) {
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         let Some(message) = raw.get(at + 5..(at + 5).saturating_add(len)) else { break };
-        n += walk(message, 0, &mut most.saturating_mul(4)).unwrap_or(0);
+        n += walk(message, 0, &mut most.saturating_mul(4), &mut floats).unwrap_or(0);
         at += 5 + len;
     }
-    n.min(most)
+    (n.min(most), floats)
 }
 
 #[cfg(test)]
@@ -268,19 +301,26 @@ mod tests {
     fn counts_the_fields_of_messages() {
         let framed = |m: &[u8]| [&[0][..], &(m.len() as u32).to_be_bytes(), m].concat();
         // Field 1 with an empty message, many times.
-        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 1 << 20), 5000);
+        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 1 << 20), (5000, 0));
         // The same inside of another message.
         let inner = [0x0a, 0].repeat(50);
         let outer = [&[0x12, 100][..], &inner].concat();
-        assert_eq!(fields(&framed(&outer), 1 << 20), 51);
+        assert_eq!(fields(&framed(&outer), 1 << 20), (51, 0));
         // A vector counts as one field, whatever its numbers are.
         for x in [0.0f32, 1.0, -0.37, 1e-9, 123.456] {
             let numbers: Vec<u8> = x.to_le_bytes().repeat(16);
             let v = [&[0x0a, 64][..], &numbers].concat();
-            assert!(fields(&framed(&v), 1 << 20) <= 33, "{x}");
+            assert!(fields(&framed(&v), 1 << 20).0 <= 33, "{x}");
         }
-        assert_eq!(fields(b"", 10) + fields(&[0, 0, 0], 10) + fields(&framed(&[0xff; 9]), 10), 0);
-        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 100), 100);
+        for raw in [&b""[..], &[0, 0, 0], &framed(&[0xff; 9])] {
+            assert_eq!(fields(raw, 10), (0, 0));
+        }
+        assert_eq!(fields(&framed(&[0x0a, 0].repeat(5000)), 100).0, 100);
+        // The floats of a vector are seen as such, a text is not.
+        let numbers: Vec<u8> = (0..384).flat_map(|i| (i as f32 * 0.37 - 70.0).to_le_bytes()).collect();
+        let v = [&[0x0a, 0x80, 0x0c][..], &numbers].concat();
+        let text = [&[0x12, 40][..], &b"four words and more ".repeat(2)].concat();
+        assert_eq!(fields(&framed(&[v, text].concat()), 1 << 20), (2, 384));
     }
 
     #[test]

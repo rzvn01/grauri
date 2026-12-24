@@ -52,7 +52,7 @@ All instances depend on the one volume. High availability does not replace backu
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total`, with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), the same for memory as `grauri_memory_used_bytes`, `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total`, with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
 
 ## Memory
 
@@ -60,20 +60,38 @@ Vectors, the index and payloads are in memory, payloads in a compact form of abo
 
 | | In memory | Payloads in files |
 | --- | --- | --- |
-| With the search index | 445 MB | 433 MB |
-| Without the index | 420 MB | |
-| Without the index, with a text of 1 KB per point in addition | 660 MB | 385 MB |
-| Quantized, without the index | 158 MB | 212 MB |
+| With the search index | 400 MB | 386 MB |
+| Without the index | 375 MB | |
+| Without the index, with a text of 1.2 KB per point in addition | 661 MB | 367 MB |
+| Quantized with 8 bits, with the index | 140 MB | |
+| Quantized with 8 bits, without the index | 113 MB | 103 MB |
+| `on_disk: true` for the vectors, with the index | 85 MB | |
 
-Up to 64 MB of each value are recent changes that wait to be written as a segment, so small differences mean nothing.
+These values vary by about 10 % from one start to the next.
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
-A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else.
+A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else. Each has a checksum there: a damaged one makes the request fail, and a restart fills the cache again.
+
+What a point needs besides its payload, with the default `m` of 16:
+
+| Part | Bytes |
+| --- | --- |
+| Vector | 4 per dimension; quantized: the bits, and 4 bytes, or 8 to 12 if the distance is not Cosine |
+| Search index | 107; 142 in a collection with more than 16 million points |
+| Id | 20 for a number, 36 for a UUID, a few more if ids arrive in random order |
+| Place of the payload | 16 |
+| Payload index of a number that no other point has | about 100, much less if many points share it |
+| Sparse vector | About 20 for each of its terms. A search reads the lists of its terms and not these vectors |
+| Multi-vector | 4, 2 or 1 per number for `float32`, `float16` or `uint8`, and 16. A search compares all of them |
+
+Sparse vectors and multi-vectors are always in memory: `on_disk` and quantization have no effect on them. Every search in multi-vectors compares all points that pass the filter, so in files each one would read everything.
+
+The room of deleted points is used again once there are more of them than others, and at least 5,000, or 1,000 and a tenth when memory is short. The points that are left get new places while searches go on. The search index is kept unless it lost too much; then it is built again, and searches compare all points until then.
 
 ### Payloads in files
 
-With `on_disk_payload: true`, a collection keeps its payloads in files in the cache directory. In memory are their places, about 50 bytes per point with the id, and the payload indexes. This is worth it for long texts; four small fields take hardly more room than their place.
+With `on_disk_payload: true`, a collection keeps its payloads in files in the cache directory. In memory are their places, about 36 bytes per point with the id, and the payload indexes. This is worth it for long texts; four small fields take hardly more room than their place.
 
 - The files are filled at every start, like those of quantized vectors, and are never synced. The data is in the log and the segments.
 - Payloads are appended. When more than half of a file is no longer used, what is left moves to a new one. Until then, replaced and deleted payloads take up room.
@@ -82,18 +100,57 @@ With `on_disk_payload: true`, a collection keeps its payloads in files in the ca
 - A filter without a payload index has to read payloads. If it needs many, they are read before the search begins, so that changes do not wait. An order by a field, and a search that checks payloads on its way through the index, hold changes up while they read.
 - Reads count against the same limits as everything else.
 
+### Vectors on disk
+
+With `on_disk: true` and no `quantization_config`, vectors keep 2 bits per dimension in memory, 4 bits below 128 dimensions and 8 below 64. A search takes more candidates from the index than with other codes, at least 300. It reads the originals of the best 40 first. They show how far the codes are off, and only those of the others are read that can still be among the results. All reads of a round are sent at once, so slow storage is waited for twice and not once per vector.
+
+Share of the true nearest that searches find, measured with 384 dimensions and the Cosine distance:
+
+| Vectors | Results | 2 bits | 8 bits | Not quantized |
+| --- | --- | --- | --- | --- |
+| 40,000 sentences, vectors of a language model | 10 | 100 % | 100 % | 100 % |
+| | 100 | 99.8 % | 99.0 % | 99.0 % |
+| 100,000 random ones in 300 groups | 10 | 99.8 % | 100 % | |
+| | 100 | 99.8 % | 100 % | |
+| 100,000 random ones in 30 groups, where thousands are nearly as close | 10 | 99.0 % | 98.6 % | 98.6 % |
+| | 100 | 96.0 % | 96.0 % | 95.9 % |
+
+In the last case, the index is what limits all of them; a higher `hnsw_ef` helps. [Accuracy](#accuracy) tells how to watch this with your own data.
+
+On NFS with 1 ms per request, a search for 10 results whose originals nobody had read before sent 41 requests and took about 6 ms, and 2 ms once they were in the memory of the system. With the 40,000 sentences, searches took 2.0 ms, and 1.2 ms with 8 bits, because fewer candidates are enough there.
+
+Codes alone find much less, so do not set `rescore` to `false` here. `oversampling` sets the number of candidates, and then all of them are compared.
+
+Collections that were made by version 0.11 or older keep 8 bits, and the collection info says so. Setting `on_disk: true` for one of their vectors again changes all vectors with `on_disk` in that collection. To go back, set `quantization_config` to `scalar`.
+
 ### Memory while loading
 
-The memory of a start is not higher than afterwards. An upload needs more: every request in progress holds its body and the values read from it, and up to 64 MiB of new changes stay in memory until they are written as a segment. Measured with 200,000 points of 384 dimensions, without an index:
+The memory of a start is not higher than afterwards. An upload needs more: every request in progress holds its body and the values read from it, and up to 64 MiB of new changes stay in memory until they are written as a segment. Measured with 200,000 points of 384 dimensions, without an index, as the highest value above the memory after a restart:
 
-| Upload | Highest above the memory after a restart |
-| --- | --- |
-| 1 client, 100 points per request, gRPC | 36 MB |
-| 4 clients, 1,000 points, gRPC | 101 MB |
-| 8 clients, 2,000 points, gRPC | 295 MB |
-| 4 clients, 1,000 points, REST | 341 MB |
+| Upload | Much memory | `GRAURI_MEMORY_MB=640` |
+| --- | --- | --- |
+| 1 client, 100 points per request, gRPC | 62 MB | 76 MB |
+| 4 clients, 1,000 points, gRPC | 154 MB | 115 MB |
+| 8 clients, 2,000 points, gRPC | 200 MB | 137 MB |
+| 4 clients, 1,000 points, REST | 277 MB | 143 MB |
 
-Part of it is only given back to the system later. Small requests and few clients keep the peak low.
+With the small limit, the last upload took more than twice as long.
+
+Uploads are counted by the memory they are expected to need. Those that are being read may take 128 MB together, less with a small limit. The others wait, for up to 30 seconds; after that they get status 503. One that needs more than this share runs alone. What large uploads needed is given back to the system when they are done, except for some memory that is kept for the next ones. When memory is short, that is given back too.
+
+### When memory is short
+
+Grauri knows how much memory it may use: `GRAURI_MEMORY_MB`, or the limit of the container, or the memory of the machine. A sixth of it is kept free, at least 64 MB and at most 1 GB. As memory gets short, this happens in turn:
+
+1. Changes that wait in memory are written as a segment from 8 MB on instead of 64.
+2. The room of deleted points is used again earlier, see above.
+3. New data that would need the reserve is refused with status 507 (`RESOURCE_EXHAUSTED` over gRPC) and the reason. The memory that the search index will need for points that it does not have yet counts as used.
+
+Searches, deletions, requests that make points smaller, restarts and a change of the leader go on. Writes start again as soon as there is room. Creating a payload index is refused as well, and so are answers that would not fit. A single request that alone needs more than there is gets the same status, with the advice to send it in parts. A limit below 256 MB leaves little for data. Up to a limit of 1 GB, the process does without memory pages of 2 MB, which saves room and makes searches slightly slower.
+
+**Standbys** must take over everything that the leader has acknowledged, so they never refuse a change, and use their reserve for it. The leader decides by its own memory and does not know that of the others. Give all instances the same limit: a standby with less can be ended by the system although the leader still accepts data. It then starts again and reads everything, and the leader goes on. A standby with less than its reserve says so in its log. If it takes the lead, it refuses new data itself.
+
+Watch `grauri_memory_used_bytes`, which leaves out files that the system can drop, together with `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`.
 
 ## Speed
 
@@ -259,6 +316,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/restore.py` | Checks of backups, and restores to a time: damaged and missing files, changes of the leader, a data directory that is set back, outages, a full disk, crashes, removal of old backups, backups of an older version |
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
+| `tests/compat/memory.py` | Servers in containers with little memory, alone and as a pair: loads until new data is refused, deletes, loads again, restarts and changes the leader. Nothing may be lost, and the system must never end the process (needs root) |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
@@ -337,3 +395,4 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |
 | No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400` |
 | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |
+| Memory is nearly full on a pod | `grauri_memory_used_bytes > grauri_memory_limit_bytes - 1.2 * grauri_memory_reserve_bytes` |

@@ -8,6 +8,7 @@ use crate::follow::Follower;
 use crate::frame;
 use crate::ha::Ha;
 use crate::index::Field;
+use crate::memory;
 use crate::stored;
 use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
 use parking_lot::{Mutex, RwLock};
@@ -35,6 +36,8 @@ pub struct Collection {
     /// How often a vector name was added later. Points keep the vectors of names
     /// that were removed, so a name that returns is stored under a new version.
     versions: RwLock<BTreeMap<String, u64>>,
+    /// `on_disk` has the present meaning, see `parse_params`.
+    pub small: AtomicBool,
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
     operations: AtomicU64,
@@ -86,7 +89,9 @@ impl Restore {
         self.collection.inner.write().apply(Change::Put(p));
         if self.ops.len() >= 1000 || self.size > 4 << 20 {
             self.size = 0;
-            db.write(std::mem::take(&mut self.ops))?;
+            // Nobody else knows about the index that this collection will need.
+            let more = self.collection.inner.read().expected();
+            db.write_with(std::mem::take(&mut self.ops), Some(more))?;
         }
         Ok(())
     }
@@ -131,6 +136,8 @@ pub struct Db {
     dir: PathBuf,
     /// When the free room was looked at, and how much there was if it was too little.
     checked: Mutex<(Option<Instant>, Option<u64>)>,
+    /// When memory was made free last because there was too little.
+    relieved: Mutex<Option<Instant>>,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
     /// Points of collections whose settings have not arrived: restores in
@@ -209,13 +216,13 @@ impl Contents {
 
 type Names = (BTreeMap<String, Params>, BTreeMap<String, bool>);
 
-fn parse_config(c: &Value) -> ApiResult<Names> {
+fn parse_config(c: &Value, small: bool) -> ApiResult<Names> {
     let mut dense = BTreeMap::new();
     if c["vectors"].get("size").is_some_and(|s| !s.is_object()) {
-        dense.insert(String::new(), collection::parse_params(&c["vectors"], c)?);
+        dense.insert(String::new(), collection::parse_params(&c["vectors"], c, small)?);
     } else if let Some(named) = c["vectors"].as_object() {
         for (n, v) in named {
-            dense.insert(n.clone(), collection::parse_params(v, c)?);
+            dense.insert(n.clone(), collection::parse_params(v, c, small)?);
         }
     }
     let mut sparse = BTreeMap::new();
@@ -257,7 +264,7 @@ fn payload_cache(config: &Value, cache: &Path) -> Option<PathBuf> {
 
 impl Collection {
     fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
-        let (mut dense, sparse) = parse_config(&meta["config"])?;
+        let (mut dense, sparse) = parse_config(&meta["config"], is_small(meta))?;
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
         let mut inner = Inner::new(&dense, &sparse);
         inner.keep_payloads(payload_cache(&meta["config"], cache));
@@ -268,6 +275,7 @@ impl Collection {
             number: meta["number"].as_u64().ok_or_else(|| bad("collection has no number"))?,
             config: RwLock::new(meta["config"].clone()),
             versions: RwLock::new(versions_of(meta)),
+            small: AtomicBool::new(is_small(meta)),
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
@@ -287,7 +295,19 @@ impl Collection {
         if !versions.is_empty() {
             out["versions"] = json!(*versions);
         }
+        if self.small.load(Ordering::Relaxed) {
+            out["small"] = json!(true);
+        }
         serde_json::to_vec(&out).unwrap()
+    }
+
+    /// Drops the room of deleted points if that is worth it. Changes have to wait.
+    fn compact(&self, short: bool) {
+        // Two statements: the first one ends the time with the lock for readers.
+        let plan = self.inner.read().plan(short);
+        if let Some(plan) = plan {
+            self.inner.write().leave_out(plan);
+        }
     }
 
     /// A stored point, without vectors of names that were removed.
@@ -347,6 +367,10 @@ fn current_name<'a>(versions: &BTreeMap<String, u64>, stored: &'a str) -> Option
         None => (stored, 0),
     };
     (versions.get(name).copied().unwrap_or(0) == version).then_some(name)
+}
+
+fn is_small(meta: &Value) -> bool {
+    meta["small"] == json!(true)
 }
 
 fn versions_of(meta: &Value) -> BTreeMap<String, u64> {
@@ -537,6 +561,7 @@ impl Db {
             engine: RwLock::new(None),
             dir: dir.to_path_buf(),
             checked: Mutex::default(),
+            relieved: Mutex::default(),
             untidy: AtomicBool::new(true),
             early: Mutex::default(),
             ha,
@@ -722,6 +747,8 @@ impl Db {
         *self.early.lock() = new.early;
         *self.collections.write() = new.collections;
         *self.accounts.write() = new.accounts;
+        // Reading the log and the segments needed much for a moment.
+        memory::give_back();
     }
 
     pub(crate) fn load_as_leader(&self, only_new: bool) -> Result<Engine, Error> {
@@ -794,7 +821,33 @@ impl Db {
         checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()))
     }
 
+    /// Refuses new data before the process needs more memory than it may have.
+    fn check_memory(&self, engine: &Engine, more: usize) -> ApiResult<()> {
+        let all: Vec<_> = self.collections.read().values().cloned().collect();
+        let expected = || -> usize { all.iter().filter_map(|c| Some(c.inner.try_read()?.expected())).sum() };
+        if memory::short(more).is_none() && memory::short(more + expected()).is_none() {
+            return Ok(());
+        }
+        let mut last = self.relieved.lock();
+        if last.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+            // Changes that wait to be written as a segment take up memory too.
+            engine.flush()?;
+            memory::give_back();
+            *last = Some(Instant::now());
+        }
+        match memory::short(more + expected()) {
+            Some((used, limit)) => Err(Error::Memory(used, limit).into()),
+            None => Ok(()),
+        }
+    }
+
     fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
+        self.write_with(ops, Some(0))
+    }
+
+    /// `more` is memory that will be needed besides the data itself, None if the data gets
+    /// smaller.
+    fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<()> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         // Settings and accounts are small and may be needed to make room.
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
@@ -805,6 +858,15 @@ impl Db {
         }
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
             self.check_room(&engine)?;
+        }
+        let data = ops.iter().map(|op| match op {
+            Op::Put(k, v) if k.starts_with(b"p/") => v.len() + 100,
+            _ => 0,
+        });
+        let data = data.sum::<usize>();
+        if let (1.., Some(more)) = (data, more) {
+            // Once in the pending changes, and once in the collection.
+            self.check_memory(&engine, data * 2 + more)?;
         }
         if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
             self.untidy.store(true, Ordering::SeqCst);
@@ -869,7 +931,8 @@ impl Db {
         let _changes = c.dropped.lock();
         let mut inner = c.inner.write();
         changes.into_iter().for_each(|x| inner.apply(x));
-        inner.compact();
+        drop(inner);
+        c.compact(memory::short(0).is_some());
     }
 
     fn absorb_settings(&self, k: &[u8], v: Option<Vec<u8>>) -> Result<(), Error> {
@@ -903,7 +966,8 @@ impl Db {
             return Ok(());
         };
         let _changes = c.dropped.lock();
-        let (dense, sparse) = self.names_in(&meta["config"]).map_err(|_| damaged(k))?;
+        let (dense, sparse) = self.names_in(&meta["config"], is_small(&meta)).map_err(|_| damaged(k))?;
+        c.small.store(is_small(&meta), Ordering::Relaxed);
         *c.config.write() = meta["config"].clone();
         *c.versions.write() = versions_of(&meta);
         let mut inner = c.inner.write();
@@ -972,7 +1036,10 @@ impl Db {
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
         }
-        let c = Collection::new(&json!({"number": *last + 1, "config": config, "schema": {}}), &self.cache)?;
+        let c = Collection::new(
+            &json!({"number": *last + 1, "config": config, "schema": {}, "small": true}),
+            &self.cache,
+        )?;
         self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
@@ -1007,12 +1074,18 @@ impl Db {
             }
         }
         check_depth(&[&config])?;
-        let (dense, _) = parse_config(&config)?;
+        // Whoever sets `on_disk` gets what it means now.
+        let set = |v: &Value| v["on_disk"] == json!(true);
+        let was = c.small.load(Ordering::Relaxed);
+        let small = was || new["vectors"].as_object().is_some_and(|o| o.values().any(set));
+        let (dense, _) = parse_config(&config, small)?;
         let cache = payload_cache(&config, &self.cache);
         *c.config.write() = config;
+        c.small.store(small, Ordering::Relaxed);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
         if let Err(e) = written {
             *c.config.write() = old;
+            c.small.store(was, Ordering::Relaxed);
             return Err(e);
         }
         let mut inner = c.inner.write();
@@ -1022,8 +1095,8 @@ impl Db {
         Ok(())
     }
 
-    fn names_in(&self, config: &Value) -> ApiResult<Names> {
-        let (mut dense, sparse) = parse_config(config)?;
+    fn names_in(&self, config: &Value, small: bool) -> ApiResult<Names> {
+        let (mut dense, sparse) = parse_config(config, small)?;
         dense.values_mut().for_each(|p| p.cache = self.cache.to_path_buf());
         Ok((dense, sparse))
     }
@@ -1088,7 +1161,7 @@ impl Db {
         let (mut config, mut versions) = old.clone();
         if edit(&mut config, &mut versions)? {
             check_depth(&[&config])?;
-            let (dense, sparse) = self.names_in(&config)?;
+            let (dense, sparse) = self.names_in(&config, c.small.load(Ordering::Relaxed))?;
             *c.config.write() = config;
             *c.versions.write() = versions;
             let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -1120,9 +1193,9 @@ impl Db {
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         self.write(ops)?;
         *dropped = true;
-        collection::FREED.store(true, Ordering::Relaxed);
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
+        memory::freed();
         Ok(true)
     }
 
@@ -1186,7 +1259,7 @@ impl Db {
                     open = Some((number, 0));
                     let meta: Value = read_json(&meta).ok_or_else(|| damaged(&k))?;
                     versions = versions_of(&meta);
-                    let (dense, sparse) = self.names_in(&meta["config"]).map_err(|_| damaged(&k))?;
+                    let (dense, sparse) = self.names_in(&meta["config"], false).map_err(|_| damaged(&k))?;
                     names = dense.into_keys().chain(sparse.into_keys()).collect();
                 }
                 let id = &k[10..];
@@ -1369,6 +1442,9 @@ impl Db {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
+        if let (Some(_), Some((used, limit))) = (&new, memory::short(c.inner.read().slots() * 64)) {
+            return Err(Error::Memory(used, limit).into());
+        }
         // Searches go on while the index is built. Changes wait for the lock above.
         let new = new.map(|f| c.inner.read().build_index(field, f)).transpose();
         let new = new.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?;
@@ -1400,6 +1476,11 @@ impl Db {
     pub fn update(&self, name: &str, update: Update) -> ApiResult<u64> {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
+        // These make points smaller, so they are welcome when memory is short.
+        let grows = !matches!(
+            update,
+            Update::DeletePayload(..) | Update::ClearPayload(_) | Update::DeleteVectors(..)
+        );
         let changes = update.changes(&c.inner.read())?;
         for x in &changes {
             if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
@@ -1413,10 +1494,16 @@ impl Db {
                 }
                 Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
             });
-            self.write(ops.collect())?;
+            let ops: Vec<Op> = ops.collect();
+            if grows && ops.iter().any(|op| matches!(op, Op::Put(..))) && memory::short(0).is_some() {
+                // Points that were deleted before may make enough room.
+                c.compact(true);
+            }
+            self.write_with(ops, grows.then_some(0))?;
             let mut inner = c.inner.write();
             changes.into_iter().for_each(|x| inner.apply(x));
-            inner.compact();
+            drop(inner);
+            c.compact(memory::short(0).is_some());
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
     }
@@ -1447,7 +1534,15 @@ fn index_loop(db: Weak<Db>) {
     let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 16));
     // Collections and generations whose files were looked at.
     let mut tried = std::collections::HashSet::new();
+    let mut told: Option<Instant> = None;
     while let Some(strong) = db.upgrade() {
+        if let Some((used, limit)) = memory::short(0) {
+            // A standby takes over every change however little is left, so somebody has to know.
+            if told.is_none_or(|at| at.elapsed() > Duration::from_secs(600)) {
+                eprintln!("memory is short: {} of {} MB are in use", used >> 20, limit >> 20);
+                told = Some(Instant::now());
+            }
+        }
         let all: Vec<_> = strong.collections.read().values().cloned().collect();
         let dir = strong.dir.clone();
         drop(strong);
@@ -1467,6 +1562,7 @@ fn index_loop(db: Weak<Db>) {
                                 start.elapsed()
                             );
                         }
+                        memory::give_back();
                     }
                 }
             }
@@ -1493,6 +1589,12 @@ fn index_loop(db: Weak<Db>) {
                 }
             }
             payloads(&c);
+            if memory::short(0).is_some() {
+                let dropped = c.dropped.lock();
+                if !*dropped {
+                    c.compact(true);
+                }
+            }
             // Waiting for the lock would hold up new searches behind a long one.
             if !c.inner.try_write().is_some_and(|mut inner| inner.index_reserve()) {
                 continue;

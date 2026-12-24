@@ -36,6 +36,11 @@ pub struct Place {
     sum: u32,
 }
 
+impl Place {
+    /// For slots without a point.
+    pub const NONE: Place = Place { part: u32::MAX, at: 0, len: 0, sum: 0 };
+}
+
 struct Cached {
     file: File,
     path: PathBuf,
