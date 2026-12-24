@@ -35,6 +35,9 @@ fn no(v: &Value, keys: &[&str]) -> ApiResult<()> {
     }
 }
 
+/// So many payloads are fetched at the same time.
+const TOGETHER: usize = 256;
+
 /// Decides which payload keys and vectors a response contains.
 pub struct Shape {
     payload: Value,
@@ -60,6 +63,14 @@ impl Shape {
         once(&mut payload);
         payload.as_object_mut().into_iter().flatten().for_each(|(_, v)| once(v));
         Shape { payload, vector }
+    }
+
+    /// To be called before the points are put together, so that payloads in files are fetched
+    /// side by side. Only for the first ones, as the system keeps only so much.
+    pub fn expect(&self, inner: &Inner, slots: impl Iterator<Item = u32>) {
+        if self.payload != json!(false) {
+            inner.expect(slots.take(TOGETHER));
+        }
     }
 
     pub fn point(&self, inner: &Inner, slot: u32) -> Map<String, Value> {
@@ -132,13 +143,16 @@ impl Shape {
     }
 
     fn scored(&self, inner: &Inner, hits: &[(u32, f32)]) -> Vec<Value> {
-        let one = |(slot, score): &(u32, f32)| {
+        let one = |(i, (slot, score)): (usize, &(u32, f32))| {
+            if i.is_multiple_of(TOGETHER) {
+                self.expect(inner, hits[i..].iter().map(|h| h.0));
+            }
             let mut p = self.point(inner, *slot);
             p.insert("version".into(), json!(0));
             p.insert("score".into(), json!(score));
             Value::Object(p)
         };
-        hits.iter().map(one).collect()
+        hits.iter().enumerate().map(one).collect()
     }
 }
 
@@ -886,6 +900,7 @@ fn grouped(inner: &Inner, body: &Value) -> ApiResult<Value> {
         let full = order.len() == limit && members.values().all(|m| m.len() == size);
         if full || found.len() < take || take >= inner.len() {
             let shape = Shape::new(body, false);
+            shape.expect(inner, order.iter().flat_map(|v| &members[&v.to_string()]).map(|h| h.0));
             let one = |v: &Value| json!({"id": v, "hits": shape.scored(inner, &members[&v.to_string()])});
             return Ok(json!({"groups": order.iter().map(one).collect::<Vec<_>>()}));
         }
@@ -907,6 +922,7 @@ pub fn scroll(inner: &RwLock<Inner>, body: &Value) -> ApiResult<Value> {
     let one = filter.as_ref().map(|f| vec![f]);
     if ordered {
         let rows = order_by(inner, &body["order_by"], one.as_deref(), limit)?;
+        shape.expect(inner, rows.iter().map(|r| r.0));
         let one = |(s, v): (u32, Value)| {
             let mut p = shape.point(inner, s);
             p.insert("order_value".into(), v);
@@ -922,10 +938,11 @@ pub fn scroll(inner: &RwLock<Inner>, body: &Value) -> ApiResult<Value> {
     };
     let mut slots: Vec<u32> = inner.scan(from, one.as_deref()).take(limit.saturating_add(1)).collect();
     let next = (slots.len() > limit).then(|| inner.id(slots.pop().unwrap()).json());
-    if shape.payload != json!(false) {
-        inner.expect(slots.iter().copied());
+    let mut points = Vec::with_capacity(slots.len().min(TOGETHER));
+    for some in slots.chunks(TOGETHER) {
+        shape.expect(inner, some.iter().copied());
+        points.extend(some.iter().map(|s| Value::Object(shape.point(inner, *s))));
     }
-    let points: Vec<_> = slots.into_iter().map(|s| Value::Object(shape.point(inner, s))).collect();
     Ok(json!({"points": points, "next_page_offset": next}))
 }
 

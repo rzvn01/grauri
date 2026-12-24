@@ -311,8 +311,9 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             let ids: Vec<PointId> = ids.iter().map(PointId::parse).collect::<ApiResult<_>>()?;
             let (c, shape) = (db.get(c)?, Shape::new(&body, true));
             let inner = c.inner.read();
-            let found = ids.iter().filter_map(|i| inner.slot(*i));
-            Value::Array(found.map(|s| Value::Object(shape.point(&inner, s))).collect())
+            let found = || ids.iter().filter_map(|i| inner.slot(*i));
+            shape.expect(&inner, found());
+            Value::Array(found().map(|s| Value::Object(shape.point(&inner, s))).collect())
         }
         ("POST", ["collections", c, "points", "scroll"]) => query::scroll(&db.get(c)?.inner, &body)?,
         ("POST", ["collections", c, "points", "count"]) => query::count(&db.get(c)?.inner, &body)?,
