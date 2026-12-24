@@ -117,7 +117,7 @@ Share of the true nearest that searches find, measured with 384 dimensions and t
 
 In the last case, the index is what limits all of them; a higher `hnsw_ef` helps. [Accuracy](#accuracy) tells how to watch this with your own data.
 
-On NFS with 1 ms per request, a search for 10 results whose originals nobody had read before sent 41 requests and took 6.7 ms, and 2.2 ms once they were in the memory of the system.
+On NFS with 1 ms per request, a search for 10 results whose originals nobody had read before sent 41 requests and took about 6 ms, and 2 ms once they were in the memory of the system. With the 40,000 sentences, searches took 2.0 ms, and 1.2 ms with 8 bits, because fewer candidates are enough there.
 
 Codes alone find much less, so do not set `rescore` to `false` here. `oversampling` sets the number of candidates, and then all of them are compared.
 
