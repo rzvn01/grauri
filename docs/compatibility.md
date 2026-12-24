@@ -45,7 +45,8 @@ These requests get an error that names the feature:
 - Writes are always durable when the answer arrives, also without `wait=true`.
 - `consistency` in the query of a REST request, as gRPC metadata, or `read_consistency` in a gRPC message, with any value: the leader answers.
 - All quantization methods use the same kind of codes, with 8, 4, 2 or 1 bits per dimension: scalar 8, binary 1 or 2, turbo 1 to 8, product the size that was asked for, at most x32. With the distance Manhattan, always 8. Searches compare the best candidates again with the original vectors unless `rescore` is `false`.
-- `on_disk` for vectors keeps 8 bits per dimension in memory.
+- `on_disk` for vectors keeps short codes in memory: 2 bits per dimension from 128 dimensions on, 4 from 64 on, otherwise 8. Collections made by version 0.11 or older keep 8 bits until it is set again, see [Technical notes](technical.md#vectors-on-disk). It has no effect on sparse vectors and multi-vectors.
+- When memory gets short, new data is refused with status 507, like for a full disk.
 - `on_disk_payload` is `false` unless it is set; in Qdrant the default is `true`. The collection info reports what is used. `grauri copy` takes the setting over from the source. `payload.memory` is `cold` for files and `cached` for memory.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.

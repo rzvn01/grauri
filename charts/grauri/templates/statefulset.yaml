@@ -65,6 +65,10 @@ spec:
               value: {{ .Values.maxBodyMb | quote }}
             - name: GRAURI_RECALL_SECONDS
               value: {{ .Values.recallSeconds | quote }}
+            {{- if ne (toString .Values.memoryMb) "" }}
+            - name: GRAURI_MEMORY_MB
+              value: {{ .Values.memoryMb | quote }}
+            {{- end }}
             {{- if gt (int .Values.replicas) 1 }}
             # The address, not the name: names of restarted pods stay outdated for a while.
             - name: GRAURI_ADVERTISE
