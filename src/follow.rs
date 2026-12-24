@@ -189,7 +189,7 @@ impl Follower {
         for _ in 0..200 {
             match read_manifest(&self.dir, Some(self.manifest.version + 1)) {
                 Ok(Some(m)) => return Ok(m),
-                Err(Error::Corrupt(e)) => return Err(Error::Corrupt(e)),
+                Err(e @ (Error::Corrupt(_) | Error::Newer(_))) => return Err(e),
                 _ => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }

@@ -30,6 +30,8 @@ pub enum Op {
 pub enum Error {
     Io(String),
     Corrupt(String),
+    /// The data has a format that this version does not know.
+    Newer(u64),
     /// Another process owns the data now.
     Fenced,
     /// A standby has missed changes and must load everything again.
@@ -46,6 +48,10 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "i/o error: {e}"),
             Error::Corrupt(e) => write!(f, "damaged data: {e}"),
+            Error::Newer(format) => write!(
+                f,
+                "a newer version of Grauri wrote this data (format {format}); start that version or a later one, nothing was changed"
+            ),
             Error::Behind => write!(f, "changes were missed; the data must be loaded again"),
             Error::Fenced => write!(f, "another process took over this data directory"),
             Error::Stopped(e) => write!(f, "writes stopped after an earlier failure: {e}"),
@@ -809,6 +815,11 @@ pub(crate) fn read_manifest(dir: &Path, version: Option<u64>) -> Result<Option<M
     if crc32fast::hash(checked.manifest.as_bytes()) != checked.crc {
         return Err(damaged());
     }
+    // Other fields may have changed as well, so this comes first.
+    let format = serde_json::from_str::<Format>(&checked.manifest).map_err(|_| damaged())?.format;
+    if format > 1 {
+        return Err(Error::Newer(format));
+    }
     let m: Manifest = serde_json::from_str(&checked.manifest).map_err(|_| damaged())?;
     if m.format != 1 || m.version != version {
         return Err(damaged());
@@ -816,13 +827,32 @@ pub(crate) fn read_manifest(dir: &Path, version: Option<u64>) -> Result<Option<M
     Ok(Some(m))
 }
 
+#[derive(Deserialize)]
+struct Format {
+    format: u64,
+}
+
+/// Publishes a manifest, unless its version or a later one exists.
 pub(crate) fn commit(dir: &Path, m: &Manifest) -> Result<bool> {
     let json = |e: serde_json::Error| Error::Io(e.to_string());
     let manifest = serde_json::to_string(m).map_err(json)?;
     let checked = Checked { crc: crc32fast::hash(manifest.as_bytes()), manifest };
     let bytes = serde_json::to_vec(&checked).map_err(json)?;
     let tmp = dir.join(format!("tmp-{}", m.token));
-    Ok(fsio::publish_exclusive(&tmp, &dir.join(manifest_name(m.version)), &bytes)?)
+    let name = manifest_name(m.version);
+    if !fsio::publish_exclusive(&tmp, &dir.join(&name), &bytes)? {
+        return Ok(false);
+    }
+    // Old versions are removed, so the name is free again for a process that stood still for
+    // long. It must not win: what it knows is out of date.
+    for entry in fs::read_dir(dir)? {
+        let other = entry?.file_name();
+        if other.to_str().is_some_and(|o| o.starts_with("manifest-") && *o > *name) {
+            let _ = fs::remove_file(dir.join(&name));
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Manifest {
@@ -1061,6 +1091,39 @@ fn ops_size(ops: &[Op]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_version_cannot_be_published_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = |v: u64| Manifest {
+            format: 1,
+            version: v,
+            epoch: v,
+            token: format!("{v}"),
+            segments: Vec::new(),
+            log: None,
+            before: Vec::new(),
+        };
+        for v in 1..=12 {
+            assert!(commit(dir.path(), &version(v)).unwrap());
+        }
+        let old = dir.path().join(manifest_name(3));
+        fs::remove_file(&old).unwrap();
+        assert!(!commit(dir.path(), &version(3)).unwrap() && !old.exists());
+        assert_eq!(read_manifest(dir.path(), None).unwrap().unwrap().version, 12);
+        assert!(commit(dir.path(), &version(13)).unwrap());
+    }
+
+    #[test]
+    fn data_of_a_newer_version_is_not_called_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"format":2,"version":7,"something":[]}"#.to_string();
+        let checked = Checked { crc: crc32fast::hash(manifest.as_bytes()), manifest };
+        fs::write(dir.path().join(manifest_name(7)), serde_json::to_vec(&checked).unwrap()).unwrap();
+        assert!(matches!(read_manifest(dir.path(), None), Err(Error::Newer(2))));
+        assert!(matches!(Engine::open(dir.path(), Options::default()), Err(Error::Newer(2))));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_times_of_writes_are_limited() {

@@ -271,7 +271,6 @@ fn files(dir: &Path) -> BTreeSet<String> {
 /// A standby decides to take over, stands still, and goes on after others have led for a
 /// while. The version that it wants to publish existed, but was removed since.
 #[test]
-#[ignore = "fails: a claim does not notice that newer versions exist"]
 fn a_claim_that_comes_very_late_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let leader = Engine::open(dir.path(), Options::default()).unwrap();
