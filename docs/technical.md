@@ -171,6 +171,8 @@ After a start, the first searches of a quantized collection are slower, because 
 
 Many searches with `exact` at the same time in quantized collections with long vectors can be refused with status 400: they read the originals from the cache directory, and all readers together may use 256 MB for that and for large answers. Try again in a moment, or send fewer at a time.
 
+The same 256 MB hold the lists of requests that go through very many points: groups by a field that has fewer values than `limit`, and searches with an offset over nearly all points. They need at least 12 bytes for each point, so about 21 of them fit at the same time with one million points, and 4 with five million.
+
 Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. An index only suggests candidates; each is checked against the stored payload.
 
 ## Why a point is missing
@@ -309,7 +311,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 | Test | What it checks |
 | --- | --- |
-| `cargo test` | Units, damaged and incomplete files |
+| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |
 | `tests/nfs/failover.py` | Two servers on two NFS clients. Kills, stops, freezes and disconnects the leader while clients write and search |
@@ -326,6 +328,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
+| `tests/compat/regress.py` | The same random requests to two versions of Grauri |
 | `tests/compat/overwrite.py` | The same points written again and again on a small disk |
 | `tests/compat/payloads.py` | Payloads in files: the same answers as from memory, also after changes, crashes and a change of the setting; unused room, damaged and full caches |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
@@ -344,7 +347,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.12.3 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.13.0 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
