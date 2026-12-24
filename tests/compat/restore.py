@@ -243,9 +243,12 @@ def proof():
     assert call(0, "POST", "/backups/restore", {**old, "collection": "docs", "as": "old"})["collections"] == ["old"] and rows(0, "old") == rows(0, "docs")
     code, why = call(0, "POST", "/backups/restore", {"time": "2026-01-02T00:00:00Z", "replace": True}, fine=False)
     assert code == 400 and "older version" in why, why
-    # The next backup repairs a file that a check found damaged.
+    # The next backup repairs a file that a check found damaged, if it is still in use here:
+    # files are merged in the background, so wait until that is done.
     Between.sealed = False
-    b = backup(0)
+    used, b = None, backup(0)
+    while used != (used := index("proof", b)["files"]):
+        b = backup(0)
     hurt("restore-test/proof/files/" + index("proof", b)["files"][0]["sha256"])
     call(0, "POST", "/backups/check", {"backup": b}, fine=False)
     again = backup(0)

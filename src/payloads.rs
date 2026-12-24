@@ -26,6 +26,8 @@ const GAP: u64 = 16 << 10;
 const TOGETHER: u64 = 1 << 20;
 /// After a failure, files are tried again after this time.
 const AGAIN: Duration = Duration::from_secs(60);
+/// So many payloads are asked for at once.
+const FEW: usize = 1024;
 
 /// Where a payload is.
 #[derive(Clone, Copy, PartialEq)]
@@ -411,6 +413,10 @@ impl Payloads {
                 }
             }
             some.sort_by_key(|(p, _)| (p.part, p.at));
+            // A few from many files: the system fetches them side by side.
+            if some.len() <= FEW {
+                self.expect(some.iter().map(|(p, _)| *p));
+            }
             for own in some.chunk_by(|a, b| a.0.part == b.0.part) {
                 self.part(own[0].0.part).each(own, f);
             }

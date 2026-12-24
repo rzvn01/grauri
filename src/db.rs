@@ -146,6 +146,8 @@ pub struct Db {
     promised: AtomicUsize,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
+    /// Bytes of points that were written since then, maybe in place of older ones.
+    aged: AtomicUsize,
     /// Points of collections whose settings have not arrived: restores in
     /// progress, or interrupted ones.
     early: Mutex<Early>,
@@ -614,6 +616,7 @@ impl Db {
             turn: Mutex::default(),
             promised: AtomicUsize::new(0),
             untidy: AtomicBool::new(true),
+            aged: AtomicUsize::new(0),
             early: Mutex::default(),
             ha,
             backup: OnceLock::new(),
@@ -871,9 +874,16 @@ impl Db {
         if checked.0.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()));
         }
-        if self.tight().is_some() && self.untidy.swap(false, Ordering::SeqCst) {
-            // What was deleted still takes up room in the files.
-            engine.tidy()?;
+        if self.tight().is_some() {
+            // What was deleted or replaced still takes up room in the files. Whether something was
+            // replaced is only a guess, and all writes wait for this, so much must have been
+            // written since the last time.
+            let used = crate::fsio::room(&self.dir).map_or(u64::MAX, |(free, total)| total - free);
+            let aged = self.aged.load(Ordering::SeqCst) as u64 >= used / 4;
+            if self.untidy.swap(false, Ordering::SeqCst) || aged {
+                self.aged.store(0, Ordering::SeqCst);
+                engine.tidy()?;
+            }
         }
         *checked = (Some(Instant::now()), self.tight());
         checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()))
@@ -951,6 +961,7 @@ impl Db {
             // Once in the pending changes, and once in the collection.
             self.check_memory(&engine, data * 2 + more)?;
         }
+        self.aged.fetch_add(data, Ordering::SeqCst);
         if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
             self.untidy.store(true, Ordering::SeqCst);
         }

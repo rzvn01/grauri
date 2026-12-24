@@ -17,7 +17,7 @@ All files have checksums. An incomplete end of the log is dropped, because it wa
 
 After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. With several instances, one of them reads the data again and takes the lead without a restart. 
 
-New data is refused before the disk is full: when less than 5 % is free, at most 512 MB, and on small volumes 160 MB or a quarter. Refused requests get status 507 with the reason. Searches, deletions, restarts and a change of the leader go on, and writes start again as soon as there is room. Deleted data leaves the files when they are merged; if room is short, Grauri does that before it refuses anything. The merge itself needs room for what is left, so enlarge the volume if little was deleted.
+New data is refused before the disk is full: when less than 5 % is free, at most 512 MB, and on small volumes 160 MB or a quarter. Refused requests get status 507 with the reason. Searches, deletions, restarts and a change of the leader go on, and writes start again as soon as there is room. Deleted and replaced data leaves the files when they are merged. If room gets short, Grauri merges all files while they still fit next to each other, and once more before it refuses anything. The merge itself needs room for what is left, so enlarge the volume if little was deleted.
 
 If something else fills the disk completely, a write can fail. Then free some space first, a single instance does not start without it.
 
@@ -326,6 +326,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
+| `tests/compat/overwrite.py` | The same points written again and again on a small disk |
 | `tests/compat/payloads.py` | Payloads in files: the same answers as from memory, also after changes, crashes and a change of the setting; unused room, damaged and full caches |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
 | `tests/compat/million.py` | Speed and accuracy with many points |
@@ -343,7 +344,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.12.2 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.12.3 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.

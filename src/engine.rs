@@ -656,13 +656,20 @@ impl Writer {
         for name in all {
             sizes.push(fs::metadata(self.dir.join(name))?.len());
         }
-        let Some(from) = merge_from(&sizes, self.options.max_segments) else { return Ok(true) };
-        // Old and new files exist side by side until the end, and writes go on meanwhile.
+        // Old and new files exist side by side until the end, and writes go on meanwhile. With
+        // less than twice the reserve, logs are no longer held for the backup storage.
         let (free, total) = fsio::room(&self.dir)?;
-        let spare = free.saturating_sub(2 * (fsio::reserve(total) + self.options.flush_bytes));
-        let fits = |from: &usize| sizes[*from..].iter().map(|s| s + s / 8).sum::<u64>() <= spare;
-        // A few of them are better than none.
-        let Some(from) = (from..sizes.len() - 1).find(fits) else { return Ok(false) };
+        let reserve = fsio::reserve(total) * if self.status.waiting().is_some() { 2 } else { 1 };
+        let spare = free.saturating_sub(reserve + 2 * self.options.flush_bytes);
+        let from = match merge_from(&sizes, self.options.max_segments) {
+            _ if is_last_chance(&sizes, spare, self.options.flush_bytes) => 0,
+            // A few of them are better than none.
+            Some(from) => match (from..sizes.len() - 1).find(|from| cost(&sizes[*from..]) <= spare) {
+                Some(from) => from,
+                None => return Ok(false),
+            },
+            None => return Ok(true),
+        };
         let from_start = from == 0;
         let from = all[from..].to_vec();
         let name = self.new_name("seg");
@@ -952,6 +959,20 @@ impl Writer {
         self.next_file += 1;
         format!("{kind}-{:020}-{n:010}", self.manifest.epoch)
     }
+}
+
+/// Room for merging these segments.
+fn cost(sizes: &[u64]) -> u64 {
+    sizes.iter().map(|s| s + s / 8).sum()
+}
+
+/// Whether merging all segments fits now, but soon not any more. Points that are written again
+/// and again would then fill the disk with their old versions, which only that removes. It has
+/// to be worth it: much must have been written since the oldest segment was made.
+fn is_last_chance(sizes: &[u64], spare: u64, flush: u64) -> bool {
+    let [oldest, newer @ ..] = sizes else { return false };
+    let all = cost(sizes);
+    newer.iter().sum::<u64>() > oldest / 2 && all <= spare && all + 5 * flush > spare
 }
 
 /// Index of the first segment to merge, up to the newest one. Merging only newer segments of
@@ -1407,6 +1428,18 @@ mod tests {
             (&[64], 0, None),
         ] {
             assert_eq!(merge_from(sizes, most), want, "{sizes:?}");
+        }
+        // While there is much room, and when it is too late, nothing special happens.
+        for (sizes, spare, want) in [
+            (&[100, 64][..], 1000, false),
+            (&[100, 64], 400, true),
+            (&[100, 64], 150, false),
+            // Hardly anything is new.
+            (&[1000, 64], 1300, false),
+            (&[100], 150, false),
+            (&[], 0, false),
+        ] {
+            assert_eq!(is_last_chance(sizes, spare, 64), want, "{sizes:?} {spare}");
         }
     }
 
