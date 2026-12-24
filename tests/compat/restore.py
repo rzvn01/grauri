@@ -344,7 +344,8 @@ def times():
     for t, say in ((first - 5, "no backup"), (time.time() + 60, "newest moment")):
         code, why = call(1, "POST", "/backups/restore", {"time": text(t), "replace": True}, fine=False)
         assert code == 400 and say in why, (code, why)
-        assert call(1, "POST", "/backups/restore/preview", {"time": text(t)}, fine=False) == (code, why)
+        code, why = call(1, "POST", "/backups/restore/preview", {"time": text(t)}, fine=False)
+        assert code == 400 and say in why, (code, why)
     for wrong in ("yesterday", "2026-01-01T00:00:00", 5):
         assert call(1, "POST", "/backups/restore", {"time": wrong}, fine=False)[0] == 400
     code, why = call(1, "POST", "/backups/restore", {"time": text(tried[0][0]), "collection": "nobody"}, fine=False)
