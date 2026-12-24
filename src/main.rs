@@ -22,6 +22,22 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 extern "C" {
     fn mi_collect(force: bool);
+    fn mi_option_get(option: libc::c_int) -> libc::c_long;
+    fn mi_option_set(option: libc::c_int, value: libc::c_long);
+}
+
+/// The allocator returns free memory after a second, and much of what is used again before
+/// never. Sooner than after 50 ms would keep the system busy.
+fn return_sooner() {
+    const PURGE_DELAY: libc::c_int = 15;
+    let ms = if memory::is_little() { 10 } else { 50 };
+    // SAFETY: reads and changes a number. The check makes sure that it is the right one, and
+    // that nobody has set it with a variable.
+    unsafe {
+        if mi_option_get(PURGE_DELAY) == 1000 {
+            mi_option_set(PURGE_DELAY, ms);
+        }
+    }
 }
 
 /// Returns free memory to the system.
@@ -674,14 +690,21 @@ async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Optio
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // A thread that ends gives back the memory that it kept.
+    runtime.enable_all().thread_keep_alive(std::time::Duration::from_secs(3));
+    runtime.build().unwrap_or_else(|e| fail(format!("cannot start: {e}"), 2)).block_on(run())
+}
+
+async fn run() {
     let memory = match env("GRAURI_MEMORY_MB").map(|v| v.parse::<usize>()) {
         None => None,
         Some(Ok(n)) if n == 0 || (64..=1 << 30).contains(&n) => Some(n << 20),
         Some(_) => fail("GRAURI_MEMORY_MB must be 0 or a number of at least 64", 2),
     };
     memory::start(memory, return_memory);
+    return_sooner();
     std::thread::spawn(memory::returns);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

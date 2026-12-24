@@ -8,7 +8,7 @@ use crate::distance::Distance;
 use crate::hnsw::Hnsw;
 use crate::ids::keep;
 use crate::limits::tick;
-use crate::memory::Pages;
+use crate::memory::{Pages, LARGE};
 use std::borrow::Cow;
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -34,7 +34,9 @@ pub struct Column {
     rows: Vec<Rows>,
     /// None if the originals are searched.
     coder: Option<Coder>,
-    bytes: Vec<Pages>,
+    codes: Vec<Pages>,
+    /// Rows in each of these.
+    per: usize,
     /// A row on its way there.
     row: Vec<u8>,
     pub present: Vec<bool>,
@@ -95,6 +97,23 @@ fn bytes_of_mut(v: &mut [f32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 4) }
 }
 
+/// Reads only if that needs no request to the storage. Fails where the file system cannot
+/// tell, as NFS.
+fn read_if_there(file: &File, out: &mut [f32], at: usize) -> std::io::Result<bool> {
+    let out = bytes_of_mut(out);
+    let to = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
+    let (file, none) = (file.as_raw_fd(), 0usize);
+    // SAFETY: `to` is one valid part, and the system writes no more than its length.
+    let n = unsafe { libc::syscall(libc::SYS_preadv2, file, &to, 1usize, at, none, libc::RWF_NOWAIT) };
+    if n >= 0 {
+        return Ok(n as usize == out.len());
+    }
+    match std::io::Error::last_os_error() {
+        e if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+        e => Err(e),
+    }
+}
+
 /// The vector in a row of the file. Its checksum is at the end.
 fn checked(row: &[f32]) -> Result<&[f32], String> {
     match row.split_last() {
@@ -119,17 +138,31 @@ fn squeeze<T: Copy + Default>(chunks: Vec<Vec<T>>, width: usize, moved: &[u32], 
     out
 }
 
+/// Appends the code of a slot.
+fn add_code(codes: &mut Vec<Pages>, per: usize, slot: usize, code: &[u8]) {
+    if slot.is_multiple_of(per) {
+        codes.push(Pages::new(per * code.len()));
+    }
+    let last = codes.last_mut().expect("the first one opens a chunk");
+    last.push(code);
+    if (slot + 1).is_multiple_of(per) {
+        last.join();
+    }
+}
+
 impl Column {
     pub fn new(params: Params) -> Column {
         let graph = Hnsw::new(params.m, params.ef_construct);
+        let coder = (params.bits > 0).then(|| {
+            let middle = if params.kind == Type::Bytes { 127.5 } else { 0.0 };
+            Coder::new(params.size, params.bits, middle, params.distance == Distance::Cosine)
+        });
         Column {
-            coder: (params.bits > 0).then(|| {
-                let middle = if params.kind == Type::Bytes { 127.5 } else { 0.0 };
-                Coder::new(params.size, params.bits, middle, params.distance == Distance::Cosine)
-            }),
+            per: coder.as_ref().map_or(1, |c| (LARGE / c.row()).max(1)),
+            coder,
             params,
             rows: Vec::new(),
-            bytes: Vec::new(),
+            codes: Vec::new(),
             row: Vec::new(),
             present: Vec::new(),
             graph,
@@ -158,9 +191,6 @@ impl Column {
                 Type::Bytes if self.coder.is_none() => Rows::Bytes(Vec::with_capacity(CHUNK * size)),
                 _ => Rows::Memory(Vec::with_capacity(CHUNK * size)),
             });
-            if let Some(c) = &self.coder {
-                self.bytes.push(Pages::new(CHUNK * c.row()));
-            }
         }
         let zeros;
         let row = match v {
@@ -176,10 +206,10 @@ impl Column {
             Some(Rows::Bytes(last)) => last.extend(row.iter().map(|x| *x as u8)),
             _ => {}
         }
-        if let (Some(c), Some(last)) = (&self.coder, self.bytes.last_mut()) {
+        if let Some(c) = &self.coder {
             self.row.clear();
             c.store(row, &mut self.row);
-            last.push(&self.row);
+            add_code(&mut self.codes, self.per, self.present.len(), &self.row);
         }
         self.present.push(v.is_some());
     }
@@ -187,13 +217,14 @@ impl Column {
     /// A column for points that have no such vector so far.
     pub fn absent(params: Params, slots: usize) -> Column {
         let mut c = Column::new(params);
-        for _ in 0..slots / CHUNK {
-            c.rows.push(Rows::Absent);
-            if c.coder.is_some() {
-                c.bytes.push(Pages::new(0));
-            }
+        let whole = slots / CHUNK * CHUNK;
+        c.rows.resize_with(slots / CHUNK, || Rows::Absent);
+        if let Some(coder) = &c.coder {
+            let row = coder.row();
+            let chunk = |from: usize| Pages::zeros(c.per * row, c.per.min(whole - from) * row);
+            c.codes = (0..whole).step_by(c.per).map(chunk).collect();
         }
-        c.present.resize(slots / CHUNK * CHUNK, false);
+        c.present.resize(whole, false);
         (0..slots % CHUNK).for_each(|_| c.push(None));
         c
     }
@@ -288,22 +319,38 @@ impl Column {
         let near = |a: &u32, b: &u32| (b - a) as usize * width <= GAP;
         let groups: Vec<&[u32]> = cached.chunk_by(near).collect();
         let range = |g: &[u32]| (g[0] as usize, (g[g.len() - 1] - g[0]) as usize + 1);
-        if let Some(cache) = self.cache.as_ref().filter(|_| groups.len() > 1) {
-            for g in &groups {
+        let (mut raw, one) = (Vec::new(), self.params.size + 1);
+        let mut give = |g: &[u32], raw: &[f32]| {
+            for s in g {
+                let row = checked(&raw[(*s - g[0]) as usize * one..][..one]);
+                f(*s, row.unwrap_or_else(|e| panic!("{e}")));
+            }
+        };
+        let Some(cache) = &self.cache else { return };
+        // What the system has in memory needs no request.
+        let (mut later, mut knows) = (Vec::new(), groups.len() > 1);
+        for g in groups {
+            let (from, rows) = range(g);
+            raw.resize(rows * one, 0.0);
+            let there = if knows { read_if_there(&cache.file, &mut raw, from * width) } else { Ok(false) };
+            knows &= there.is_ok();
+            match there {
+                Ok(true) => give(g, &raw),
+                _ => later.push(g),
+            }
+        }
+        if later.len() > 1 {
+            for g in &later {
                 let (from, rows) = range(g);
                 let (at, len) = ((from * width) as i64, (rows * width) as i64);
                 // SAFETY: this is only a hint, and the file is open.
                 unsafe { libc::posix_fadvise(cache.file.as_raw_fd(), at, len, libc::POSIX_FADV_WILLNEED) };
             }
         }
-        let (mut raw, one) = (Vec::new(), self.params.size + 1);
-        for g in groups {
+        for g in later {
             let (from, rows) = range(g);
             self.read(from, rows, &mut raw).unwrap_or_else(|e| panic!("{e}"));
-            for s in g {
-                let row = checked(&raw[(*s as usize - from) * one..][..one]);
-                f(*s, row.unwrap_or_else(|e| panic!("{e}")));
-            }
+            give(g, &raw);
         }
     }
 
@@ -380,16 +427,10 @@ impl Column {
     pub fn renumber(&mut self, moved: &[u32], tidied: Tidied) {
         let size = self.params.size;
         if let Some(c) = &self.coder {
-            let mut none = Vec::new();
-            c.store(&vec![0.0; size], &mut none);
             let row = c.row();
-            for (chunk, moved) in std::mem::take(&mut self.bytes).into_iter().zip(moved.chunks(CHUNK)) {
+            for (chunk, moved) in std::mem::take(&mut self.codes).into_iter().zip(moved.chunks(self.per)) {
                 for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
-                    if (*new as usize).is_multiple_of(CHUNK) {
-                        self.bytes.push(Pages::new(CHUNK * row));
-                    }
-                    let one = if chunk.is_empty() { &none } else { &chunk[i * row..][..row] };
-                    self.bytes.last_mut().expect("the first one opens a chunk").push(one);
+                    add_code(&mut self.codes, self.per, *new as usize, &chunk[i * row..][..row]);
                 }
             }
             let Tidied(rows, cache) = tidied;
@@ -422,7 +463,7 @@ impl Column {
 
     fn code<'a>(&'a self, c: &Coder, slot: u32) -> Code<'a> {
         let (slot, row) = (slot as usize, c.row());
-        c.read(&self.bytes[slot / CHUNK][slot % CHUNK * row..][..row])
+        c.read(&self.codes[slot / self.per][slot % self.per * row..][..row])
     }
 
     /// Similarity of a vector with an original in memory, without a copy where

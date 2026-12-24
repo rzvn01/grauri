@@ -38,7 +38,7 @@ pub fn start(limit: Option<usize>, collect: fn()) {
     if limit != Some(0) {
         let _ = SETUP.set(Setup { fixed: limit.unwrap_or(0), collect, begin: Instant::now() });
     }
-    if self::limit().is_some_and(|l| l <= LITTLE) {
+    if is_little() {
         // Searches get a little slower without pages of 2 MB, but parts of many of those stay
         // unused, which matters here.
         // SAFETY: only changes how this process gets its memory.
@@ -94,6 +94,11 @@ pub fn limit() -> Option<usize> {
     Some(if s.fixed > 0 { s.fixed } else { cached(&LIMIT, s.begin, 10_000, found) })
 }
 
+/// Whether saving memory comes before speed.
+pub fn is_little() -> bool {
+    limit().is_some_and(|l| l <= LITTLE)
+}
+
 fn look() -> usize {
     let raw = fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let mut pages = raw.split(' ').skip(1).map(|n| n.parse::<usize>().unwrap_or(0));
@@ -139,15 +144,11 @@ pub fn give_back() {
 }
 
 /// Called when an upload that needed so much is done. Every thread keeps what it freed for
-/// later, so each has to give it back itself. That takes a moment, so not after every small one.
+/// later uploads, until it has had nothing to do for a few seconds. If memory is short, it
+/// goes back at once, although the system takes a while to provide it again.
 pub fn done(need: usize) {
-    thread_local! {
-        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    }
-    let again = || LAST.get().is_none_or(|at| at.elapsed() > Duration::from_millis(250));
-    if need >= 8 * MB || need >= SMALL && again() {
+    if need >= SMALL && pressed() {
         give_back();
-        LAST.set(Some(Instant::now()));
     }
 }
 
@@ -168,12 +169,18 @@ pub fn returns() {
 }
 
 /// Bytes that are appended up to a fixed size and then stay for long. They come from the
-/// system itself: the allocator rounds such sizes up by as much as an eighth.
+/// system itself, which gives only what is used: the allocator rounds such sizes up by as
+/// much as an eighth.
 pub struct Pages {
     start: std::ptr::NonNull<u8>,
     len: usize,
     size: usize,
+    /// All that was mapped, to get a start that suits large pages.
+    whole: (std::ptr::NonNull<u8>, usize),
 }
+
+/// Size of a large page. Reading here and there is quicker in them.
+pub const LARGE: usize = 2 * MB;
 
 // SAFETY: the memory belongs to this value alone.
 unsafe impl Send for Pages {}
@@ -182,14 +189,26 @@ unsafe impl Sync for Pages {}
 
 impl Pages {
     pub fn new(size: usize) -> Pages {
-        let size = size.max(1);
+        let mapped = if size > LARGE / 2 { size.max(LARGE) + LARGE } else { size.max(1) };
         let (access, kind) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
         // SAFETY: asks for new memory and changes nothing that exists.
-        let start = unsafe { libc::mmap(std::ptr::null_mut(), size, access, kind, -1, 0) };
-        if start == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(std::alloc::Layout::array::<u8>(size).expect("a valid size"));
+        let whole = unsafe { libc::mmap(std::ptr::null_mut(), mapped, access, kind, -1, 0) };
+        if whole == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(std::alloc::Layout::array::<u8>(mapped).expect("a valid size"));
         }
-        Pages { start: std::ptr::NonNull::new(start.cast()).expect("not at zero"), len: 0, size }
+        let whole = std::ptr::NonNull::new(whole.cast::<u8>()).expect("not at zero");
+        let shift = if mapped > LARGE { whole.as_ptr().align_offset(LARGE) } else { 0 };
+        // SAFETY: the shift is less than what was mapped in addition.
+        let start = unsafe { whole.add(shift) };
+        Pages { start, len: 0, size, whole: (whole, mapped) }
+    }
+
+    /// Full of zeros. They take no memory until something else is written.
+    pub fn zeros(size: usize, len: usize) -> Pages {
+        assert!(len <= size, "there is room for it");
+        let mut p = Pages::new(size);
+        p.len = len;
+        p
     }
 
     pub fn push(&mut self, more: &[u8]) {
@@ -197,6 +216,16 @@ impl Pages {
         // SAFETY: the target is inside of the memory, as just checked, and nobody else has it.
         unsafe { self.start.as_ptr().add(self.len).copy_from_nonoverlapping(more.as_ptr(), more.len()) };
         self.len += more.len();
+    }
+
+    /// Makes one large page of it, once it is full. Where the system cannot do that, or not
+    /// now, nothing changes.
+    pub fn join(&mut self) {
+        const MADV_COLLAPSE: libc::c_int = 25;
+        if self.size > LARGE / 2 && !is_little() {
+            // SAFETY: the contents stay the same, and the range is inside of what was mapped.
+            unsafe { libc::madvise(self.start.as_ptr().cast(), LARGE, MADV_COLLAPSE) };
+        }
     }
 }
 
@@ -212,7 +241,7 @@ impl std::ops::Deref for Pages {
 impl Drop for Pages {
     fn drop(&mut self) {
         // SAFETY: this is what `new` got, and nobody uses it any more.
-        unsafe { libc::munmap(self.start.as_ptr().cast(), self.size) };
+        unsafe { libc::munmap(self.whole.0.as_ptr().cast(), self.whole.1) };
     }
 }
 
@@ -367,6 +396,11 @@ mod tests {
         (0..100u8).for_each(|i| p.push(&[i; 100]));
         assert!(p.len() == 10_000 && p.chunks(100).zip(0..).all(|(c, i)| c == [i; 100]));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.push(&[1]))).is_err());
+        let mut p = Pages::zeros(LARGE - 100, 5000);
+        (0..100).for_each(|_| p.push(&[7; 20_000]));
+        p.join();
+        assert!((p.as_ptr() as usize).is_multiple_of(LARGE) && p.len() == 2_005_000);
+        assert!(p[..5000].iter().all(|b| *b == 0) && p[5000..].iter().all(|b| *b == 7));
     }
 
     #[tokio::test(start_paused = true)]

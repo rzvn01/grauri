@@ -1562,6 +1562,7 @@ fn index_loop(db: Weak<Db>) {
                                 start.elapsed()
                             );
                         }
+                        memory::give_back();
                     }
                 }
             }
