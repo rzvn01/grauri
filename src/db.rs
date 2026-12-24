@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ pub struct Collection {
     /// Serialises changes; true once the collection is deleted.
     dropped: Mutex<bool>,
     operations: AtomicU64,
+    /// `Inner::expected` when it was looked at last.
+    expected: AtomicUsize,
     pub recall: crate::recall::Counts,
 }
 
@@ -138,6 +140,10 @@ pub struct Db {
     checked: Mutex<(Option<Instant>, Option<u64>)>,
     /// When memory was made free last because there was too little.
     relieved: Mutex<Option<Instant>>,
+    /// Settings that need memory are checked and carried out one after the other. Others see
+    /// here what the present one needs.
+    turn: Mutex<()>,
+    promised: AtomicUsize,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
     /// Points of collections whose settings have not arrived: restores in
@@ -159,6 +165,20 @@ fn bad(m: impl Into<String>) -> ApiError {
 
 /// Appends a frame of a kind to a snapshot.
 type PutFrame<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), Error>;
+
+/// Memory for settings that are being carried out.
+struct Claim<'a> {
+    promised: &'a AtomicUsize,
+    turn: Option<parking_lot::MutexGuard<'a, ()>>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.turn.is_some() {
+            self.promised.store(0, Ordering::SeqCst);
+        }
+    }
+}
 
 type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
 
@@ -279,6 +299,7 @@ impl Collection {
             inner: RwLock::new(inner),
             dropped: Mutex::new(false),
             operations: AtomicU64::new(0),
+            expected: AtomicUsize::new(0),
             recall: Default::default(),
         })
     }
@@ -301,13 +322,34 @@ impl Collection {
         serde_json::to_vec(&out).unwrap()
     }
 
-    /// Drops the room of deleted points if that is worth it. Changes have to wait.
-    fn compact(&self, short: bool) {
+    /// Drops the room of deleted points if that is worth it. Changes have to wait. In the
+    /// `background`, searches come first.
+    fn compact(&self, short: bool, background: bool) {
         // Two statements: the first one ends the time with the lock for readers.
         let plan = self.inner.read().plan(short);
         if let Some(plan) = plan {
-            self.inner.write().leave_out(plan);
+            let mut inner = if background { self.write_soon() } else { self.inner.write() };
+            inner.leave_out(plan);
         }
+    }
+
+    /// For work in the background. While somebody waits for this lock behind a long search,
+    /// all new searches wait too, so this only waits for moments.
+    fn write_soon(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
+        loop {
+            if let Some(inner) = self.inner.try_write_for(Duration::from_millis(5)) {
+                return inner;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Memory that will be needed for what is not done yet. Never waits for a change.
+    fn expected(&self) -> usize {
+        if let Some(inner) = self.inner.try_read() {
+            self.expected.store(inner.expected(), Ordering::SeqCst);
+        }
+        self.expected.load(Ordering::SeqCst)
     }
 
     /// A stored point, without vectors of names that were removed.
@@ -562,6 +604,8 @@ impl Db {
             dir: dir.to_path_buf(),
             checked: Mutex::default(),
             relieved: Mutex::default(),
+            turn: Mutex::default(),
+            promised: AtomicUsize::new(0),
             untidy: AtomicBool::new(true),
             early: Mutex::default(),
             ha,
@@ -831,7 +875,8 @@ impl Db {
     /// Refuses new data before the process needs more memory than it may have.
     fn check_memory(&self, engine: &Engine, more: usize) -> ApiResult<()> {
         let all: Vec<_> = self.collections.read().values().cloned().collect();
-        let expected = || -> usize { all.iter().filter_map(|c| Some(c.inner.try_read()?.expected())).sum() };
+        let expected =
+            || all.iter().map(|c| c.expected()).sum::<usize>() + self.promised.load(Ordering::SeqCst);
         if memory::short(more).is_none() && memory::short(more + expected()).is_none() {
             return Ok(());
         }
@@ -846,6 +891,25 @@ impl Db {
             Some((used, limit)) => Err(Error::Memory(used, limit).into()),
             None => Ok(()),
         }
+    }
+
+    /// Checks the memory for settings before they are stored, because every start will need
+    /// it: how much more it is in the end, and how much on the way. To be kept until they are
+    /// carried out.
+    fn claim(&self, more: usize, meanwhile: usize) -> ApiResult<Claim<'_>> {
+        let promised = &self.promised;
+        if more == 0 && meanwhile == 0 {
+            return Ok(Claim { promised, turn: None });
+        }
+        let turn = Some(self.turn.lock());
+        if more > 0 {
+            let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+            self.check_memory(&engine, meanwhile.max(more))?;
+        } else if memory::lacks(meanwhile) {
+            return Err(Error::Memory(memory::used(), memory::limit().unwrap_or(0)).into());
+        }
+        promised.store(meanwhile.max(more), Ordering::SeqCst);
+        Ok(Claim { promised, turn })
     }
 
     fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
@@ -943,7 +1007,7 @@ impl Db {
         let mut inner = c.inner.write();
         changes.into_iter().for_each(|x| inner.apply(x));
         drop(inner);
-        c.compact(memory::short(0).is_some());
+        c.compact(memory::short(0).is_some(), false);
     }
 
     fn absorb_settings(&self, k: &[u8], v: Option<Vec<u8>>) -> Result<(), Error> {
@@ -1097,14 +1161,8 @@ impl Db {
         let small = was || new["vectors"].as_object().is_some_and(|o| o.values().any(set));
         let (dense, _) = parse_config(&config, small)?;
         let cache = payload_cache(&config, &self.cache);
-        // Once they are stored, every start needs the memory for them.
         let (more, meanwhile) = c.inner.read().index_cost(&dense, cache.is_none());
-        if more > 0 {
-            let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
-            self.check_memory(&engine, meanwhile)?;
-        } else if memory::lacks(meanwhile) {
-            return Err(Error::Memory(memory::used(), memory::limit().unwrap_or(0)).into());
-        }
+        let _claim = self.claim(more, meanwhile)?;
         // Searches go on meanwhile. Changes wait for the lock above.
         let ready = c.inner.read().prepare_index(&dense).map_err(ApiError::Outside)?;
         *c.config.write() = config;
@@ -1119,6 +1177,8 @@ impl Db {
         inner.change_index(&dense, ready);
         // The payloads that exist follow in the background.
         inner.keep_payloads(cache);
+        // Before anybody else can ask.
+        c.expected.store(inner.expected(), Ordering::SeqCst);
         Ok(())
     }
 
@@ -1189,6 +1249,8 @@ impl Db {
         if edit(&mut config, &mut versions)? {
             check_depth(&[&config])?;
             let (dense, sparse) = self.names_in(&config, c.small.load(Ordering::Relaxed))?;
+            let more = c.inner.read().names_cost(&dense, &sparse);
+            let _claim = self.claim(more, more)?;
             *c.config.write() = config;
             *c.versions.write() = versions;
             let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
@@ -1469,9 +1531,8 @@ impl Db {
         let c = self.get(name)?;
         let _changes = self.lock(&c, name)?;
         let real = self.name_of(&c)?;
-        if let (Some(_), Some((used, limit))) = (&new, memory::short(c.inner.read().slots() * 64)) {
-            return Err(Error::Memory(used, limit).into());
-        }
+        let more = if new.is_some() { c.inner.read().slots() * 64 } else { 0 };
+        let _claim = self.claim(more, more)?;
         // Searches go on while the index is built. Changes wait for the lock above.
         let new = new.map(|f| c.inner.read().build_index(field, f)).transpose();
         let new = new.map_err(|e| ApiError::Outside(format!("the index cannot be built: {e}")))?;
@@ -1524,13 +1585,13 @@ impl Db {
             let ops: Vec<Op> = ops.collect();
             if grows && ops.iter().any(|op| matches!(op, Op::Put(..))) && memory::short(0).is_some() {
                 // Points that were deleted before may make enough room.
-                c.compact(true);
+                c.compact(true, false);
             }
             self.write_with(ops, grows.then_some(0))?;
             let mut inner = c.inner.write();
             changes.into_iter().for_each(|x| inner.apply(x));
             drop(inner);
-            c.compact(memory::short(0).is_some());
+            c.compact(memory::short(0).is_some(), false);
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
     }
@@ -1545,14 +1606,9 @@ fn payloads(c: &Collection) {
         };
         let Some(job) = job else { return };
         let moved = job.run();
-        loop {
-            if let Some(mut inner) = c.inner.try_write_for(Duration::from_millis(5)) {
-                if inner.generation == generation {
-                    inner.payloads_moved(moved);
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        let mut inner = c.write_soon();
+        if inner.generation == generation {
+            inner.payloads_moved(moved);
         }
     }
 }
@@ -1578,10 +1634,8 @@ fn index_loop(db: Weak<Db>) {
                 let inner = c.inner.read();
                 (inner.graphs_wanted(), inner.generation, inner.any_outdated())
             };
-            // The lock is only taken for a moment. If somebody has it, there is a next time.
-            if let Some(mut inner) = c.inner.try_write().filter(|_| outdated) {
-                let names = inner.graphs_outdated();
-                drop(inner);
+            if outdated {
+                let names = c.write_soon().graphs_outdated();
                 // Standbys read the files of the leader and leave them alone.
                 if db.upgrade().is_some_and(|db| db.leads_now() && db.still_leads()) {
                     names.iter().for_each(|name| stored::remove(&dir, c.number, name));
@@ -1592,7 +1646,8 @@ fn index_loop(db: Weak<Db>) {
                     let start = std::time::Instant::now();
                     if let Some((g, generation)) = stored::load(&dir, c.number, &c.inner, &name) {
                         let (all, open) = (g.slots, g.open.len());
-                        if c.inner.write().graph_restore(&name, g, generation) {
+                        let used = c.write_soon().graph_restore(&name, g, generation);
+                        if used {
                             println!(
                                 "search index of {all} points read in {:.1?}, {open} to add",
                                 start.elapsed()
@@ -1610,17 +1665,16 @@ fn index_loop(db: Weak<Db>) {
                 }
                 if db.tight().is_some() {
                     // It can be built again; the points cannot.
-                    c.inner.write().graph_is_stored(&name);
+                    c.write_soon().graph_is_left(&name);
                     continue;
                 }
                 let leads = || db.still_leads();
                 match stored::save(&dir, c.number, &c.inner, &name, &leads) {
-                    Ok(true) => c.inner.write().graph_is_stored(&name),
+                    Ok(true) => c.write_soon().graph_is_stored(&name),
                     Ok(false) => {}
                     Err(e) => {
                         eprintln!("search index: {e}; it will be built again after a restart");
-                        // Tried again when it has grown further.
-                        c.inner.write().graph_is_stored(&name);
+                        c.write_soon().graph_is_left(&name);
                     }
                 }
             }
@@ -1628,7 +1682,7 @@ fn index_loop(db: Weak<Db>) {
             if memory::short(0).is_some() {
                 let dropped = c.dropped.lock();
                 if !*dropped {
-                    c.compact(true);
+                    c.compact(true, true);
                 }
             }
             // Waiting for the lock would hold up new searches behind a long one.
@@ -1642,15 +1696,32 @@ fn index_loop(db: Weak<Db>) {
                 if *dropped || done.is_empty() {
                     break;
                 }
-                loop {
-                    if let Some(mut inner) = c.inner.try_write_for(Duration::from_millis(5)) {
-                        inner.index_commit(done, threads);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                c.write_soon().index_commit(done, threads);
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Searches that begin while the indexer waits behind a long one.
+    #[test]
+    fn work_in_the_background_holds_up_no_searches() {
+        let meta = json!({"number": 1, "config": {"vectors": {}}, "schema": {}});
+        let c = Collection::new(&meta, Path::new("")).unwrap();
+        std::thread::scope(|s| {
+            let long = c.inner.read();
+            s.spawn(|| drop(c.write_soon()));
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(3));
+                let start = Instant::now();
+                assert_eq!(s.spawn(|| c.inner.read().len()).join().unwrap(), 0);
+                assert!(start.elapsed() < Duration::from_millis(500));
+            }
+            drop(long);
+        });
     }
 }
