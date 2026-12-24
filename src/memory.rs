@@ -158,10 +158,15 @@ pub fn freed() {
 }
 
 /// To be run in a thread of its own. The allocator returns memory only when it is busy again,
-/// which can take forever on a standby.
-pub fn returns() {
+/// which can take forever on a standby. `sooner` is told whether that should be quick.
+pub fn returns(sooner: fn(bool)) {
+    let mut last = false;
     loop {
         std::thread::sleep(Duration::from_secs(2));
+        let hurry = is_little() || pressed();
+        if std::mem::replace(&mut last, hurry) != hurry {
+            sooner(hurry);
+        }
         if FREED.swap(false, Relaxed) {
             give_back();
         }

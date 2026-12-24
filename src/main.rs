@@ -26,16 +26,17 @@ extern "C" {
     fn mi_option_set(option: libc::c_int, value: libc::c_long);
 }
 
-/// The allocator returns free memory after a second, and much of what is used again before
-/// never. Sooner than after 50 ms would keep the system busy.
-fn return_sooner() {
+/// The allocator returns free memory after a second, and what is used again before that not
+/// at all. Much sooner keeps the system busy, so that is only for when memory is short.
+fn return_sooner(hurry: bool) {
     const PURGE_DELAY: libc::c_int = 15;
-    let ms = if memory::is_little() { 10 } else { 50 };
+    const USUAL: libc::c_long = 300;
+    const SHORT: libc::c_long = 10;
     // SAFETY: reads and changes a number. The check makes sure that it is the right one, and
     // that nobody has set it with a variable.
     unsafe {
-        if mi_option_get(PURGE_DELAY) == 1000 {
-            mi_option_set(PURGE_DELAY, ms);
+        if [1000, USUAL, SHORT].contains(&mi_option_get(PURGE_DELAY)) {
+            mi_option_set(PURGE_DELAY, if hurry { SHORT } else { USUAL });
         }
     }
 }
@@ -704,8 +705,8 @@ async fn run() {
         Some(_) => fail("GRAURI_MEMORY_MB must be 0 or a number of at least 64", 2),
     };
     memory::start(memory, return_memory);
-    return_sooner();
-    std::thread::spawn(memory::returns);
+    return_sooner(memory::is_little());
+    std::thread::spawn(|| memory::returns(return_sooner));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {}
