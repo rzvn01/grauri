@@ -10,6 +10,9 @@ fn every_file_names_the_same_version() {
         ("Chart.yaml", include_str!("../charts/grauri/Chart.yaml"), "\nversion: VERSION"),
     ] {
         let text = text.replace('\r', "");
-        assert!(text.contains(&wanted.replace("VERSION", version)), "{file} has another version than {version}");
+        assert!(
+            text.contains(&wanted.replace("VERSION", version)),
+            "{file} has another version than {version}"
+        );
     }
 }

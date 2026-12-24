@@ -157,7 +157,10 @@ fn examples_count_once() {
             let body = json!({"query": {"recommend": recommend}, "limit": 1});
             let (answer, counted) = ask(&db, "collections/c/points/query", &body);
             assert_eq!(answer.unwrap()["points"].as_array().unwrap().len(), 1);
-            assert!((vectors..vectors + vectors / 4).contains(&counted), "{strategy}: {counted} of {vectors}");
+            assert!(
+                (vectors..vectors + vectors / 4).contains(&counted),
+                "{strategy}: {counted} of {vectors}"
+            );
         }
         // One that is named twice is needed twice.
         let recommend = json!({"positive": [1, 1, 2], "strategy": "best_score"});

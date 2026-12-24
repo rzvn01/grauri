@@ -199,13 +199,15 @@ fn each_example(query: &mut Value, f: &mut dyn FnMut(&mut Value) -> ApiResult<()
     all.into_iter().filter(|v| v.is_u64() || v.is_string()).try_for_each(f)
 }
 
+/// Points with how often each one is still asked for.
+type Uses = HashMap<PointId, (usize, Stored)>;
+
 /// The points that serve as examples anywhere in a request, fetched before anything else.
 pub struct Named {
     /// No level returns them.
     pub ids: HashSet<PointId>,
-    /// By name, and how often each one is still asked for. The last one takes it away, so that it
-    /// is not in memory twice.
-    vectors: RefCell<HashMap<String, HashMap<PointId, (usize, Stored)>>>,
+    /// By vector name. The last use takes a vector away, so that it is not in memory twice.
+    vectors: RefCell<HashMap<String, Uses>>,
     _held: Option<Held>,
 }
 

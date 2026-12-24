@@ -9,7 +9,9 @@ use grauri::backup::{Backup, Plan};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{answer, api, copy, db::Db, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error};
+use grauri::{
+    answer, api, copy, db::Db, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
