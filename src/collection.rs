@@ -2012,7 +2012,7 @@ pub fn ignored_settings(config: &Value, small: bool) -> Vec<String> {
         named.iter().filter(|(_, v)| v.is_object()).for_each(|(n, v)| check(&format!("vectors.{n}."), v));
     }
     for k in ["shard_number", "replication_factor", "write_consistency_factor"] {
-        let used = k == "shard_number" && crate::parts::number(config) > 1;
+        let used = k == "shard_number" && crate::parts::number(config).is_ok_and(|n| n > 1);
         if !used && config[k].as_u64().is_some_and(|n| n > 1) {
             out.push(format!("{k} has no effect: the server runs as a single node"));
         }

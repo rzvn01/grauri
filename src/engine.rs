@@ -33,6 +33,8 @@ pub enum Error {
     Corrupt(String),
     /// The data has a format that this version does not know.
     Newer(u64),
+    /// The data is intact, but does not go with the settings of the server.
+    Unfit(String),
     /// Another process owns the data now.
     Fenced,
     /// A standby has missed changes and must load everything again.
@@ -55,6 +57,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a newer version of Grauri wrote this data (format {format}); start that version or a later one, nothing was changed"
             ),
+            Error::Unfit(e) => write!(f, "{e}"),
             Error::Behind => write!(f, "changes were missed; the data must be loaded again"),
             Error::Fenced => write!(f, "another process took over this data directory"),
             Error::Stopped(e) => write!(f, "writes stopped after an earlier failure: {e}"),

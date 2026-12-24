@@ -9,7 +9,7 @@ use grauri::backup::{Backup, Plan};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
-use grauri::{answer, api, copy, db::Db, grpc, limits, memory, models, recall, s3, server, snapshot, Error};
+use grauri::{answer, api, copy, db::Db, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -715,6 +715,9 @@ async fn run() {
             Err(e) => fail(e, 1),
         },
         Some(_) => fail(copy::USAGE, 2),
+    }
+    if let Err(e) = parts::setting() {
+        fail(e, 2);
     }
     let tokens = match env("GRAURI_TOKENS").as_deref() {
         None | Some("false") => false,

@@ -31,22 +31,42 @@ const MOST: usize = 32;
 /// So many points are put together at the same time.
 pub const TOGETHER: usize = 256;
 
-/// Collections are only divided with `GRAURI_DIVIDE`, because the parts still share one log and
-/// one process, so users would gain nothing from them. 1 divides collections with a
-/// `shard_number`. For tests, a larger number also divides all others into so many parts.
+/// `GRAURI_DIVIDE`, for tests only and in no documentation: the parts still share one log and one
+/// process, so users would gain nothing from them. Without it, nothing is divided. 1 divides
+/// collections with a `shard_number`, a larger number also all others into so many parts. All
+/// instances on one volume need the same value.
+pub fn setting() -> Result<usize, String> {
+    match std::env::var_os("GRAURI_DIVIDE").filter(|v| !v.is_empty()) {
+        None => Ok(0),
+        Some(v) => read(&v.to_string_lossy()),
+    }
+}
+
+fn read(v: &str) -> Result<usize, String> {
+    let n = v.parse().ok().filter(|n| (1..=MOST).contains(n));
+    n.ok_or_else(|| format!("GRAURI_DIVIDE must be a whole number from 1 to {MOST}"))
+}
+
 fn divide() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("GRAURI_DIVIDE").ok().and_then(|n| n.parse().ok()).unwrap_or(0))
+    // The server checks it at the start.
+    *N.get_or_init(|| setting().unwrap_or_else(|e| panic!("{e}")))
 }
 
 /// How many parts a collection with these settings has.
-pub fn number(config: &Value) -> usize {
-    let wanted = match (divide(), config["shard_number"].as_u64()) {
-        (0, _) => 1,
-        (_, Some(n)) => n,
-        (n, None) => n as u64,
-    };
-    wanted.clamp(1, MOST as u64) as usize
+pub fn number(config: &Value) -> ApiResult<usize> {
+    wanted(divide(), config)
+}
+
+fn wanted(divide: usize, config: &Value) -> ApiResult<usize> {
+    match (divide, config["shard_number"].as_u64()) {
+        (0, _) => Ok(1),
+        (_, Some(n)) if n > MOST as u64 => {
+            Err(ApiError::BadRequest(format!("`shard_number` may be at most {MOST}, not {n}")))
+        }
+        (_, Some(n)) => Ok(n.max(1) as usize),
+        (n, None) => Ok(n),
+    }
 }
 
 /// The part that has a point. Each one has an equal range of the hash, so that it can be split
@@ -1020,6 +1040,24 @@ mod tests {
         assert_eq!(ids.map(|id| part_of(id, 8)), [7, 4, 5, 4]);
         assert_eq!(ids.map(|id| part_of(id, 3)), [2, 1, 2, 1]);
         assert_eq!([8, 4, 2, 1].map(|n| part_of(uuid, n)), [6, 3, 1, 0]);
+    }
+
+    #[test]
+    fn only_numbers_that_are_meant_divide() {
+        for (v, n) in [("1", 1), ("8", 8), ("32", 32)] {
+            assert_eq!(read(v), Ok(n));
+        }
+        for v in ["0", "33", "-1", "1.5", "true", "on", " 8", "8 parts", "99999999999999999999"] {
+            assert!(read(v).unwrap_err().contains("from 1 to 32"), "{v}");
+        }
+        let parts = |divide, config| wanted(divide, &config).ok();
+        // Without the setting, any number is accepted and has no effect.
+        for n in [json!(null), json!(0), json!(8), json!(1000), json!(-1), json!("x")] {
+            assert_eq!(parts(0, json!({"shard_number": n})), Some(1), "{n}");
+        }
+        assert_eq!([json!({}), json!({"shard_number": 3})].map(|c| parts(1, c)), [Some(1), Some(3)]);
+        assert_eq!([json!({}), json!({"shard_number": 3})].map(|c| parts(8, c)), [Some(8), Some(3)]);
+        assert_eq!([32, 33].map(|n| parts(1, json!({"shard_number": n}))), [Some(32), None]);
     }
 
     #[test]

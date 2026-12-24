@@ -219,6 +219,10 @@ impl Contents {
             self.aliases = read_json(&v).ok_or_else(|| damaged(&k))?;
         } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
             let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
+            // It may be from a time when dividing was off, so it is not damaged.
+            if let Err(ApiError::BadRequest(m)) = parts::number(&meta["config"]) {
+                return Err(Error::Unfit(format!("collection `{}`: {m}", String::from_utf8_lossy(name))));
+            }
             let c = Arc::new(Collection::new(&meta, cache).map_err(|_| damaged(&k))?);
             self.by_number.insert(c.number, c.clone());
             self.collections.insert(String::from_utf8_lossy(name).into_owned(), c);
@@ -291,7 +295,7 @@ impl Collection {
     fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
         let (mut dense, sparse) = parse_config(&meta["config"], is_small(meta))?;
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
-        let number = parts::number(&meta["config"]);
+        let number = parts::number(&meta["config"])?;
         let part = |_| {
             let mut inner = Inner::new(&dense, &sparse).part(number);
             inner.keep_payloads(payload_cache(&meta["config"], cache));
