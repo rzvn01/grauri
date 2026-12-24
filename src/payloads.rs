@@ -303,6 +303,15 @@ impl Payloads {
         self.parts.iter().flatten().map(|p| p.written).sum()
     }
 
+    /// Bytes in files that are on their way to memory.
+    pub fn expected(&self) -> usize {
+        if self.cache.is_none() {
+            self.in_files()
+        } else {
+            0
+        }
+    }
+
     pub fn moment(&self) -> Moment {
         Moment(self.parts.iter().map(|p| p.as_ref().map_or((0, 0), |p| (p.id, p.len()))).collect())
     }
