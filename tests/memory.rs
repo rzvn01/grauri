@@ -109,3 +109,40 @@ fn settings_that_need_nothing_are_always_accepted() {
     assert!(is_memory(&db.change_settings("c", &back)));
     drop(ballast);
 }
+
+#[test]
+fn writes_on_their_way_together_do_not_use_up_the_memory() {
+    let _alone = limited();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create("c", json!({"vectors": {}})).unwrap();
+    memory::give_back();
+    let written = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for client in 0..16u64 {
+            let (db, written) = (&db, &written);
+            s.spawn(move || {
+                for id in (0..1000).map(|n| client * 1000 + n) {
+                    let payload = serde_json::from_value(json!({"t": "x".repeat(MB)})).unwrap();
+                    let points = vec![Point { id: PointId::Num(id), payload, vectors: vec![] }];
+                    let r = db.update("c", Update::Upsert { points, mode: Mode::Upsert, only: None });
+                    assert!(memory::used() < LIMIT, "{} MB", memory::used() / MB);
+                    match r {
+                        Ok(_) => written.lock().unwrap().push(id),
+                        Err(ApiError::Storage(Error::Memory(..))) => return,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+                panic!("never refused");
+            });
+        }
+    });
+    let written = written.into_inner().unwrap();
+    assert!(written.len() > 20, "refused after {} MB", written.len());
+    drop(db);
+    trim();
+    let db = Db::open(dir.path()).unwrap();
+    let c = db.get("c").unwrap();
+    let all = c.parts[0].read();
+    assert!(all.len() == written.len() && written.iter().all(|id| all.slot(PointId::Num(*id)).is_some()));
+}
