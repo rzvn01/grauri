@@ -75,8 +75,7 @@ impl Service {
         let work = move || {
             let _turn = turn;
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            let done =
-                limits::run(reads, || api::handle(&db, &who, method, &path, &args, body));
+            let done = limits::run(reads, || api::handle(&db, &who, method, &path, &args, body));
             memory::done(need);
             done
         };

@@ -1,5 +1,5 @@
 //! A small client for one server that keeps its connection. Tests use it too.
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 

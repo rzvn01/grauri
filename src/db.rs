@@ -1111,9 +1111,9 @@ impl Db {
                 engine.tidy()?;
             }
         }
-        let spare = self.room().map_or(LOOK_AGAIN, |(free, _, reserve)| {
-            free.saturating_sub(reserve + coming()).min(LOOK_AGAIN)
-        });
+        let spare = self
+            .room()
+            .map_or(LOOK_AGAIN, |(free, _, reserve)| free.saturating_sub(reserve + coming()).min(LOOK_AGAIN));
         *checked = Room { at: Some(Instant::now()), tight: tight(), spare: spare.saturating_sub(more) };
         checked.tight.map_or(Ok(()), |free| Err(Error::Full(free).into()))
     }
@@ -2199,7 +2199,8 @@ mod tests {
             move || {
                 memory::tests::PRETENDED.set(Some((used, limit)));
                 // It needs 2 MB on its way.
-                let body = json!({"points": [{"id": 1, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
+                let body =
+                    json!({"points": [{"id": 1, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
                 send(&db, "PUT", &format!("collections/{name}/points"), body)
             }
         };
@@ -2229,7 +2230,8 @@ mod tests {
         let write = |id: u64| {
             let db = db.clone();
             move || {
-                let body = json!({"points": [{"id": id, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
+                let body =
+                    json!({"points": [{"id": id, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
                 send(&db, "PUT", "collections/c/points", body)
             }
         };
@@ -2330,7 +2332,12 @@ mod tests {
             ("POST", "/payload/clear", json!({"points": ids}), Some(json!({}))),
             ("POST", "/delete", json!({"points": ids}), None),
             ("POST", "/delete", json!({"filter": old}), None),
-            ("PUT", "/vectors", json!({"points": [{"id": 7, "vector": {"v": [5.0]}}]}), Some(json!({"by": 1}))),
+            (
+                "PUT",
+                "/vectors",
+                json!({"points": [{"id": 7, "vector": {"v": [5.0]}}]}),
+                Some(json!({"by": 1})),
+            ),
             ("PUT", "", json!({"points": point(2), "update_mode": "update_only"}), Some(json!({"by": 2}))),
             ("PUT", "", json!({"points": point(2), "update_filter": old}), Some(json!({"by": 2}))),
             ("PUT", "", json!({"points": point(2), "update_mode": "insert_only"}), Some(json!({"by": 1}))),
@@ -2504,7 +2511,10 @@ mod tests {
             };
             let error = failed.unwrap_err();
             let maybe = matches!(error, ApiError::Storage(Error::Stopped(_)));
-            assert!(maybe == repeats && (maybe || matches!(error, ApiError::Storage(Error::Io(_)))), "{error:?}");
+            assert!(
+                maybe == repeats && (maybe || matches!(error, ApiError::Storage(Error::Io(_)))),
+                "{error:?}"
+            );
             // It reads the data again and leads again.
             until("it goes on leading", || !db.still_leads());
             until("it does not lead again", || db.still_leads() && put(&db, &[2], 2).is_ok());

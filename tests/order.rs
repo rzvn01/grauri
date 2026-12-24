@@ -82,9 +82,7 @@ fn leader_standby_and_restart_agree_with_every_answer() {
         let all = Direct(leader.clone()).dump();
         world.judge(&all);
         let mut follows = Direct(standby.clone());
-        until("the standby has something else", 20, || {
-            standby.get("c").is_ok() && follows.dump() == all
-        });
+        until("the standby has something else", 20, || standby.get("c").is_ok() && follows.dump() == all);
         let again = Db::open(dir.path()).unwrap();
         assert!(Direct(again).dump() == all, "a restart finds something else");
     }
@@ -127,9 +125,9 @@ fn a_collection_is_replaced_while_others_write_to_it() {
             let start = now();
             let done = db.import(Some("c"), true, &mut &raw[..]);
             last = (start, now());
-            if done.is_err() {
+            if let Err(e) = done {
                 stop.store(true, SeqCst);
-                done.unwrap();
+                panic!("{e:?}");
             }
         }
         std::thread::sleep(Duration::from_millis(100));

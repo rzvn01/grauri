@@ -113,9 +113,8 @@ impl Load<'_> {
         for n in 0..self.collections {
             let path = format!("/collections/writes-{n}");
             self.must(&mut http, "DELETE", &path, "");
-            let config = format!(
-                r#"{{"vectors":{{"size":{dimensions},"distance":"Dot"}},"hnsw_config":{{"m":0}}}}"#
-            );
+            let config =
+                format!(r#"{{"vectors":{{"size":{dimensions},"distance":"Dot"}},"hnsw_config":{{"m":0}}}}"#);
             self.must(&mut http, "PUT", &path, &config);
             // Ids that no client uses.
             let first = self.clients << 32;
@@ -151,7 +150,8 @@ impl Load<'_> {
         (0..self.collections)
             .for_each(|n| self.must(&mut http, "DELETE", &format!("/collections/writes-{n}"), ""));
         times.sort();
-        let at = |percent: usize| times[(times.len() * percent / 100).min(times.len() - 1)].as_secs_f64() * 1e3;
+        let at =
+            |percent: usize| times[(times.len() * percent / 100).min(times.len() - 1)].as_secs_f64() * 1e3;
         let speed = (times.len() * self.points) as f64 / took.as_secs_f64();
         println!(
             "  {:22} {speed:9.0} points/s {:7.0} requests/s, median {:6.2} ms, 99 % {:6.2} ms, {:.0} searches/s",
@@ -173,9 +173,8 @@ fn middle(all: &[f64]) -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let known = [
-        "clients", "points", "collections", "searches", "stored", "what", "seconds", "rounds", "dimensions",
-    ];
+    let known =
+        ["clients", "points", "collections", "searches", "stored", "what", "seconds", "rounds", "dimensions"];
     let right = |a: &String| a.split_once('=').is_some_and(|(k, _)| known.contains(&k));
     if args.is_empty() || !args[1..].iter().all(right) {
         fail(format!("usage: writes <address>[,<address>...] [{}=...]", known.join("=...] [")));
