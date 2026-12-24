@@ -110,6 +110,12 @@ impl Ha {
         self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// Lets it lead again.
+    #[cfg(test)]
+    pub fn step_up(&self) {
+        self.stop.store(false, Ordering::SeqCst);
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }

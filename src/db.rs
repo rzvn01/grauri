@@ -99,7 +99,7 @@ impl Restore {
             self.size = 0;
             // Nobody else knows about the index that this collection will need.
             let more = self.collection.expected();
-            db.write_with(std::mem::take(&mut self.ops), Some(more))?;
+            drop(db.write_with(std::mem::take(&mut self.ops), Some(more))?);
         }
         Ok(())
     }
@@ -117,16 +117,16 @@ impl Restore {
     fn finish(self, db: &Db) -> ApiResult<()> {
         let Restore { name, collection: c, ops, .. } = self;
         if !ops.is_empty() {
-            db.write(ops)?;
+            drop(db.write(ops)?);
         }
         let _admin = db.admin.lock();
         let old = db.collections.read().get(&name).cloned();
         let quiet = old.as_ref().map(|o| o.gate.quiet());
-        db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        let _kept = db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         db.collections.write().insert(name, Arc::new(c));
         if let (Some(old), Some(quiet)) = (&old, &quiet) {
             quiet.close();
-            db.write(old.deletions())?;
+            drop(db.write(old.deletions())?);
         }
         Ok(())
     }
@@ -185,10 +185,17 @@ struct Room {
 /// More is not written without another look at the free room.
 const LOOK_AGAIN: usize = 16 << 20;
 
-/// A write that was handed over to the log. To be kept until it is visible: the engine cannot
-/// end before, and the memory counts as used.
+/// A write that was handed over to the log.
 struct Sent<'a> {
     pending: Pending,
+    kept: Kept<'a>,
+}
+
+/// To be kept until a write is visible: the engine cannot end before, and the memory counts as
+/// used. Otherwise this instance could follow another leader already, and the late change would
+/// meet contents that are newer.
+#[must_use = "the change has to become visible first"]
+struct Kept<'a> {
     _engine: Arc<Engine>,
     _memory: OnTheWay<'a>,
 }
@@ -1123,14 +1130,18 @@ impl Db {
         Ok(Claim { promised, turn })
     }
 
-    fn write(&self, ops: Vec<Op>) -> ApiResult<()> {
+    /// Returns once it is durable. The caller changes the memory after that.
+    fn write(&self, ops: Vec<Op>) -> ApiResult<Kept<'_>> {
         self.write_with(ops, Some(0))
     }
 
     /// `more` is memory that will be needed besides the data itself, None if the data gets
     /// smaller.
-    fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<()> {
-        Ok(self.hand_over(ops, more, &|| {})?.pending.wait()?)
+    fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<Kept<'_>> {
+        let sent = self.hand_over(ops, more, &|| {})?;
+        sent.pending.wait()?;
+        crash_point("written-before-visible");
+        Ok(sent.kept)
     }
 
     /// The first half of `write_with`. After an error, nothing was written. `settle` waits for
@@ -1161,7 +1172,7 @@ impl Db {
         if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
             self.untidy.store(true, Ordering::SeqCst);
         }
-        Ok(Sent { pending: engine.hand_over(ops)?, _engine: engine, _memory: memory })
+        Ok(Sent { pending: engine.hand_over(ops)?, kept: Kept { _engine: engine, _memory: memory } })
     }
 
     /// Applies changes that the leader has written. After an error, everything has to be
@@ -1306,7 +1317,7 @@ impl Db {
                 None => Op::Delete(k),
             }
         });
-        self.write(ops.collect())?;
+        let _kept = self.write(ops.collect())?;
         let mut now = self.accounts.write();
         for (k, v) in &save {
             now.apply(k, v.as_deref());
@@ -1348,7 +1359,7 @@ impl Db {
             &json!({"number": *last + 1, "config": config, "schema": {}, "small": true}),
             &self.cache,
         )?;
-        self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+        let _kept = self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
         Ok(())
@@ -1399,11 +1410,10 @@ impl Db {
         *c.config.write() = config;
         c.small.store(small, Ordering::Relaxed);
         let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
-        if let Err(e) = written {
+        let _kept = written.inspect_err(|_| {
             *c.config.write() = old;
             c.small.store(was, Ordering::Relaxed);
-            return Err(e);
-        }
+        })?;
         let mut all = c.write();
         for (inner, ready) in all.iter_mut().zip(ready) {
             inner.change_index(&dense, ready);
@@ -1488,10 +1498,7 @@ impl Db {
             *c.config.write() = config;
             *c.versions.write() = versions;
             let written = self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta())]);
-            if let Err(e) = written {
-                (*c.config.write(), *c.versions.write()) = old;
-                return Err(e);
-            }
+            let _kept = written.inspect_err(|_| (*c.config.write(), *c.versions.write()) = old)?;
             c.write().iter_mut().for_each(|inner| inner.change_names(&dense, &sparse));
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
@@ -1511,7 +1518,7 @@ impl Db {
         let mut ops = c.deletions();
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
-        self.write(ops)?;
+        let _kept = self.write(ops)?;
         quiet.close();
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
@@ -1749,7 +1756,7 @@ impl Db {
                 return Err(bad("unknown alias action"));
             }
         }
-        self.write(vec![Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap())])?;
+        let _kept = self.write(vec![Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap())])?;
         *self.aliases.write() = aliases;
         Ok(())
     }
@@ -1979,6 +1986,7 @@ mod tests {
     use super::*;
     use crate::access::Access;
     use crate::fsio;
+    use crate::ha::Settings;
     use std::sync::atomic::Ordering::SeqCst;
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -2229,6 +2237,60 @@ mod tests {
         drop(entry);
         until("they wait for each other for ever", || index.is_finished() && clear.is_finished());
         assert!(db.names().is_empty() && c.gate.is_closed());
+    }
+
+    fn joined(dir: &Path, name: &str) -> (Arc<Db>, Arc<Ha>) {
+        let (address, grpc) = (format!("{name}:1"), format!("{name}:2"));
+        // Only a planned handover changes the leader.
+        let ha = Arc::new(Ha::new(Settings { address, grpc, timeout: Duration::from_secs(60) }));
+        (Db::join(dir, ha.clone(), name).unwrap(), ha)
+    }
+
+    /// The deletion is durable, but its thread stands still. Meanwhile the lead is handed over,
+    /// and the next leader makes a collection with the same name.
+    #[test]
+    fn a_late_deletion_does_not_meet_the_next_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((a, first), (b, second)) = (joined(dir.path(), "a"), joined(dir.path(), "b"));
+        a.create("c", json!({"vectors": {}})).unwrap();
+        put(&a, &[1, 2, 3], 1).unwrap();
+        let (reached, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (db, here, on) = (a.clone(), reached.clone(), go.clone());
+        let deletes = std::thread::spawn(move || {
+            fsio::tests::stand_still("written-before-visible", move || {
+                here.store(true, SeqCst);
+                until("nobody goes on", || on.load(SeqCst));
+            });
+            db.delete("c").unwrap()
+        });
+        until("nothing is deleted", || reached.load(SeqCst));
+        first.step_down();
+        std::thread::sleep(Duration::from_millis(500));
+        let again = || {
+            until("the other one does not lead", || b.leads_now() && b.find("c").is_err());
+            b.create("c", json!({"vectors": {}})).unwrap();
+            put(&b, &[4, 5], 2).unwrap();
+        };
+        // It must not lead yet. If it does, the rest of the test shows what gets lost.
+        let early = b.leads_now();
+        if early {
+            again();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        go.store(true, SeqCst);
+        assert!(deletes.join().unwrap());
+        if !early {
+            again();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        first.step_up();
+        second.step_down();
+        until("the first one does not lead again", || a.leads_now());
+        put(&a, &[6], 3).unwrap();
+        assert_eq!([4, 5, 6].map(|id| by(&a, id)), [Some(2), Some(2), Some(3)]);
+        let seen = contents(&a);
+        let last = Db::open(dir.path()).unwrap();
+        assert_eq!(contents(&last), seen, "points of the next collection are lost");
     }
 
     #[test]

@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// Aborts the process when `GRAURI_CRASH_AT=<name>` or `<name>:<nth hit>` matches.
 pub fn crash_point(name: &str) {
+    #[cfg(test)]
+    tests::reached(name);
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     static TARGET: OnceLock<Option<(String, u64)>> = OnceLock::new();
@@ -148,12 +150,30 @@ pub fn publish_exclusive(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<boo
 #[cfg(test)]
 pub mod tests {
     use parking_lot::Mutex;
+    use std::cell::RefCell;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     type Hook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
     static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    type Step = (String, Box<dyn FnOnce()>);
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `f` when this thread comes to the crash point `name` for the first time.
+    pub fn stand_still(name: &str, f: impl FnOnce() + 'static) {
+        STEP.set(Some((name.into(), Box::new(f))));
+    }
+
+    pub fn reached(name: &str) {
+        let step = STEP.with_borrow_mut(|s| s.take_if(|s| s.0 == name));
+        if let Some((_, f)) = step {
+            f();
+        }
+    }
 
     /// Calls `hook` whenever something was written to a log in this directory and is about to be
     /// synced. An error counts as one of the sync.
