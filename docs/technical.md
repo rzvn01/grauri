@@ -71,7 +71,7 @@ These values vary by about 10 % from one start to the next.
 
 Long texts in the payload come on top. Set the memory limit well above the measured value: merging segments and loading need room.
 
-A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else. Each has a checksum there: a damaged one makes the request fail, and a restart fills the cache again.
+A quantized collection keeps 8, 4, 2 or 1 bits per dimension in memory, see [Compatibility](compatibility.md#differences). Its original vectors are copied to the cache directory at start, so the data directory needs that space again for every instance, unless `GRAURI_CACHE` is somewhere else. Each has a checksum there: a damaged one makes the request fail, and a restart fills the cache again. A standby that needs a damaged one to carry out a change loads its data again by itself.
 
 What a point needs besides its payload, with the default `m` of 16:
 
@@ -146,7 +146,7 @@ Grauri knows how much memory it may use: `GRAURI_MEMORY_MB`, or the limit of the
 2. The room of deleted points is used again earlier, see above.
 3. New data that would need the reserve is refused with status 507 (`RESOURCE_EXHAUSTED` over gRPC) and the reason. The memory that the search index will need for points that it does not have yet counts as used.
 
-Searches, deletions, requests that make points smaller, restarts and a change of the leader go on. Writes start again as soon as there is room. Creating a payload index is refused as well, and so are answers that would not fit. A single request that alone needs more than there is gets the same status, with the advice to send it in parts. A limit below 256 MB leaves little for data. Up to a limit of 1 GB, the process does without memory pages of 2 MB, which saves room and makes searches slightly slower.
+Searches, deletions, requests that make points smaller, restarts and a change of the leader go on. Writes start again as soon as there is room. Creating a payload index is refused as well, and so are settings that would need more memory, for example turning `on_disk` off, and answers that would not fit. A single request that alone needs more than there is gets the same status, with the advice to send it in parts. A limit below 256 MB leaves little for data. Up to a limit of 1 GB, the process does without memory pages of 2 MB, which saves room and makes searches slightly slower.
 
 **Standbys** must take over everything that the leader has acknowledged, so they never refuse a change, and use their reserve for it. The leader decides by its own memory and does not know that of the others. Give all instances the same limit: a standby with less can be ended by the system although the leader still accepts data. It then starts again and reads everything, and the leader goes on. A standby with less than its reserve says so in its log. If it takes the lead, it refuses new data itself.
 

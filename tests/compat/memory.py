@@ -183,6 +183,12 @@ def run(mode):
     [indexed(p, len(good) * BATCH) for p in ports]
     [check(good, p, "full") for p in ports]
     print(f"{mode}: with the index {[used(p)['used'] for p in ports]} MB", flush=True)
+    # Settings that need more memory are refused before they are stored: with them, no start would work.
+    for body in {"quantized": [{"quantization_config": "Disabled"}], "disk": [{"vectors": {"": {"on_disk": False}}}, {"params": {"on_disk_payload": False}}]}.get(mode, []):
+        before = call("GET", P)[1]["result"]["config"]
+        r = call("PATCH", P, body)
+        assert r[0] == 507 and call("GET", P)[1]["result"]["config"] == before, (body, r)
+        alive(f"settings that need more memory: {body}")
     # One request that alone needs more than there is.
     huge = b'{"points":[{"id":1,"vector":[1],"payload":{"x":[' + b"1," * 7_000_000 + b"1]}}]}"
     r = call("PUT", P + "/points?wait=true", huge)
