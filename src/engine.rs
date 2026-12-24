@@ -336,11 +336,18 @@ impl Engine {
 
     /// Applies all operations atomically. Returns once they are durable.
     pub fn write(&self, ops: Vec<Op>) -> Result<()> {
+        self.hand_over(ops)?.wait()
+    }
+
+    /// Gives the operations to the writer. They come into the log in the order of these calls,
+    /// and those that are there together are synced together. After an error here, nothing was
+    /// written.
+    pub fn hand_over(&self, ops: Vec<Op>) -> Result<Pending> {
         // Found out later, it would stop the writer for everybody.
         if ops_size(&ops) > 3 << 30 {
             return Err(Error::TooLarge);
         }
-        self.send(|done| Msg::Write(ops, done))
+        self.tell(|done| Msg::Write(ops, done)).map(Pending)
     }
 
     pub fn freeze(&self) -> Result<Frozen> {
@@ -385,10 +392,28 @@ impl Engine {
     }
 
     fn ask<T>(&self, msg: impl FnOnce(Sender<Result<T>>) -> Msg) -> Result<T> {
-        let gone = || Error::Stopped("the writer thread ended".into());
+        self.tell(msg)?.recv().map_err(|_| gone())?
+    }
+
+    fn tell<T>(&self, msg: impl FnOnce(Sender<Result<T>>) -> Msg) -> Result<Receiver<Result<T>>> {
         let (done, wait) = channel();
         self.tx.as_ref().ok_or_else(gone)?.send(msg(done)).map_err(|_| gone())?;
-        wait.recv().map_err(|_| gone())?
+        Ok(wait)
+    }
+}
+
+fn gone() -> Error {
+    Error::Stopped("the writer thread ended".into())
+}
+
+/// A write that was handed over. Once one of them fails, all later ones fail too.
+#[must_use = "nobody knows yet whether it is durable"]
+pub struct Pending(Receiver<Result<()>>);
+
+impl Pending {
+    /// Returns once the write is durable and nobody else owned the directory after that.
+    pub fn wait(self) -> Result<()> {
+        self.0.recv().map_err(|_| gone())?
     }
 }
 

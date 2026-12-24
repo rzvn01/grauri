@@ -8,7 +8,7 @@ use crate::engine::{
     Options, Result, Writer,
 };
 use crate::frame;
-use crate::fsio;
+use crate::fsio::{self, crash_point};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -175,7 +175,9 @@ impl Follower {
             }
             seen.extend(self.advance(next)?);
         };
+        crash_point("claimed");
         write_owner(&self.dir, &token)?;
+        crash_point("owner-written");
         // From here on the previous leader cannot acknowledge anything.
         seen.extend(self.advance(claimed)?);
         let delta = std::mem::take(&mut self.delta);
