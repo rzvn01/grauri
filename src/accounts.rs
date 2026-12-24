@@ -183,6 +183,14 @@ fn collections_of(v: &Value) -> ApiResult<Option<Vec<String>>> {
     Ok(Some(names))
 }
 
+fn check_key(role: Role, documents: &Documents) -> ApiResult<()> {
+    match role {
+        Role::Admin => Err(bad("a key can be for an editor or a reader")),
+        Role::Editor if !documents.is_empty() => Err(bad("only a reader can be limited to some documents")),
+        _ => Ok(()),
+    }
+}
+
 /// Failed sign-ins of this instance.
 static FAILED: Mutex<BTreeMap<String, (u32, Instant)>> = Mutex::new(BTreeMap::new());
 
@@ -473,9 +481,6 @@ impl Accounts {
             return Err(bad("a key needs a name"));
         }
         let role = role_of(&ask["role"])?;
-        if role == Role::Admin {
-            return Err(bad("a key can be for an editor or a reader"));
-        }
         let expires = match &ask["days"] {
             Value::Null => None,
             d => match d.as_u64() {
@@ -487,12 +492,30 @@ impl Accounts {
         let key = format!("grk_{id}_{}", hex(&random(24)));
         let listed = collections_of(&ask["collections"])?;
         let (collections, documents) = rights::change(ask, Some(listed), (&None, &Documents::new()))?;
-        if role != Role::Reader && !documents.is_empty() {
-            return Err(bad("only a reader can be limited to some documents"));
-        }
+        check_key(role, &documents)?;
         let hash = digest_of(&key);
         let new = ApiKey { name, role, collections, documents, hash, by: by.into(), created: now(), expires };
         Ok((json!({"id": id, "key": key}), vec![stored("key", &id, &new)]))
+    }
+
+    /// Changes the name or the rights of a key. The key itself and its end stay.
+    pub fn change_key(&self, id: &str, ask: &Value) -> ApiResult<(Value, Save)> {
+        let known = self.keys.get(id).cloned();
+        let mut key =
+            known.ok_or_else(|| ApiError::NotFound(format!("Not found: there is no key `{id}`")))?;
+        if let Some(name) = ask["name"].as_str() {
+            key.name = name.trim().chars().take(120).collect();
+            if key.name.is_empty() {
+                return Err(bad("a key needs a name"));
+            }
+        }
+        if !ask["role"].is_null() {
+            key.role = role_of(&ask["role"])?;
+        }
+        let listed = ask.get("collections").map(collections_of).transpose()?;
+        (key.collections, key.documents) = rights::change(ask, listed, (&key.collections, &key.documents))?;
+        check_key(key.role, &key.documents)?;
+        Ok((json!(true), vec![stored("key", id, &key)]))
     }
 
     /// Checks a sign-in and returns the stamp of the account. The reason for a refusal is the
@@ -609,6 +632,31 @@ mod tests {
         save(&mut a, s);
         let key = told["key"].as_str().unwrap();
         assert!(a.key(key).is_some() && a.key(&key[..key.len() - 1]).is_none());
+        // Other rights for the same key.
+        let id = told["id"].as_str().unwrap();
+        let rule = json!({"must": [{"key": "g", "match": {"any": ["x"]}}]});
+        let ask = json!({"collections": ["a", "b"], "documents": {"a": rule}});
+        let (_, s) = a.change_key(id, &ask).unwrap();
+        save(&mut a, s);
+        assert!(a.key(key).is_some_and(|t| t.rules().is_some()));
+        let k = &a.list_keys()["keys"][0];
+        assert_eq!(
+            (&k["name"], &k["documents"]["a"], &k["collections"]),
+            (&json!("x"), &rule, &json!(["a", "b"]))
+        );
+        for wrong in [
+            json!({"role": "editor"}),
+            json!({"role": "admin", "documents": {}, "collections": null}),
+            json!({"collections": null}),
+            json!({"documents": {"a": {}}}),
+            json!({"name": " "}),
+        ] {
+            assert!(a.change_key(id, &wrong).is_err(), "{wrong}");
+        }
+        assert!(a.change_key("none", &json!({})).is_err());
+        let (_, s) = a.change_key(id, &json!({"role": "editor", "documents": {}})).unwrap();
+        save(&mut a, s);
+        assert!(a.key(key).is_some_and(|t| t.rules().is_none()));
         a.keys.values_mut().for_each(|k| k.expires = Some(now() - 1));
         assert!(a.key(key).is_none());
     }

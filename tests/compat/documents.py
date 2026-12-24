@@ -339,7 +339,7 @@ for name, key in {**KEYS, "alias": around}.items():
         for method, path, body in [
             ("GET", P_ + "/snapshots", None), ("POST", P_ + "/snapshots", None), ("GET", f"{P_}/snapshots/{file}", None), ("GET", f"{P_}/%73napshots/{file}", None), ("DELETE", f"{P_}/snapshots/{file}", None),
             ("PUT", P_ + "/snapshots/recover", {"location": "file:///x"}), ("POST", P_ + "/snapshots/upload", None), ("GET", "/snapshots", None), ("GET", f"/snapshots/{whole}", None), ("POST", "/snapshots", None),
-            ("GET", "/metrics", None), ("GET", "/backups", None), ("POST", "/backups", {}), ("GET", "/users", None), ("GET", "/keys", None), ("POST", "/keys", {"name": "y", "role": "reader"}),
+            ("GET", "/metrics", None), ("GET", "/backups", None), ("POST", "/backups", {}), ("GET", "/backups/running", None), ("POST", "/backups/restore/preview", {"backup": "latest"}), ("PATCH", "/keys/x", {}), ("GET", "/users", None), ("GET", "/keys", None), ("POST", "/keys", {"name": "y", "role": "reader"}),
             ("PUT", P_ + "/points", {"points": [{"id": hid, "vector": near}], "update_mode": "insert_only"}), ("POST", P_ + "/points/delete", {"filter": secret}), ("POST", P_ + "/points/payload", {"payload": {"groups": "hr"}, "points": [hid]}),
             ("PUT", P_ + "/points/payload", {"payload": {"groups": "hr"}, "points": [hid]}), ("POST", P_ + "/points/payload/delete", {"keys": ["groups"], "points": [hid]}), ("POST", P_ + "/points/payload/clear", {"points": [hid]}),
             ("PUT", P_ + "/points/vectors", {"points": [{"id": hid, "vector": near}]}), ("POST", P_ + "/points/vectors/delete", {"points": [hid], "vector": ["s"]}), ("POST", P_ + "/points/batch", {"operations": [{"delete": {"points": [hid]}}]}),

@@ -70,6 +70,7 @@ rules = [("GET", "/collections/a", None,                         200, 200, 200, 
          ("PUT", "/collections/n", {"vectors": {}},              200, 409, 403, 403, 403), ("DELETE", "/collections/none", None,                   200, 200, 403, 403, 403),
          ("GET", "/users", None,                                 200, 403, 403, 403, 403), ("POST", "/users", U,                                   200, 403, 403, 403, 403),
          ("GET", "/keys", None,                                  200, 403, 403, 403, 403), ("POST", "/keys", {"name": "x", "role": "reader"},      200, 403, 403, 403, 403),
+         ("PATCH", "/keys/none", {"name": "x"},                  404, 403, 403, 403, 403), ("POST", "/backups/restore/preview", {},            400, 403, 403, 403, 403),
          ("DELETE", "/keys/none", None,                          404, 403, 403, 403, 403), ("PUT", "/snapshots/recover", {"location": "file:///x"}, 404, 403, 403, 403, 403),
          ("GET", "/snapshots", None,                             200, 200, 403, 200, 403), ("GET", "/info", None,                                  200, 200, 200, 200, 200)]
 for method, path, body, *codes in rules:

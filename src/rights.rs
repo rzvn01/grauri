@@ -383,6 +383,7 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("POST", "users", Never),
     ("GET", "keys", Never),
     ("POST", "keys", Never),
+    ("PATCH", "keys/*", Never),
     ("DELETE", "keys/*", Never),
     ("GET", "collections", Open),
     // Without memory and disk, see `trim`.
@@ -427,7 +428,9 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("GET", "backups", Never),
     ("POST", "backups", Never),
     ("POST", "backups/check", Never),
+    ("GET", "backups/running", Never),
     ("POST", "backups/restore", Never),
+    ("POST", "backups/restore/preview", Never),
     ("GET", "snapshots", Never),
     ("POST", "snapshots", Never),
     ("DELETE", "snapshots/*", Never),
