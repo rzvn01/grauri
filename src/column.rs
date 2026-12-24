@@ -457,6 +457,14 @@ impl Column {
         self.open = open.into_iter().filter_map(|(s, missing)| Some((new(s)?, missing))).collect();
         let known: std::collections::HashSet<u32> = self.open.iter().map(|o| o.0).collect();
         let weak = self.graph.renumber(moved);
+        if weak.len() * 4 > self.indexed {
+            // Searches could miss too much until all of these are inserted again. Without an
+            // index, they compare everything meanwhile.
+            self.graph = Hnsw::new(self.params.m, self.params.ef_construct);
+            (self.indexed, self.stored) = (0, 0);
+            self.open.clear();
+            return;
+        }
         let weak = weak.into_iter().filter(|s| (*s as usize) < self.indexed && !known.contains(s));
         self.open.extend(weak.map(|s| (s, false)));
     }

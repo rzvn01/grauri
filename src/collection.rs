@@ -2034,10 +2034,10 @@ mod tests {
         }
     }
 
-    /// Searches find as much as before, without a new index.
+    /// Searches find as much as before at once. The index stays if most of it is left.
     #[test]
-    fn the_search_index_stays_when_deleted_points_are_left_out() {
-        for bits in [0, 8] {
+    fn searches_find_the_same_when_deleted_points_are_left_out() {
+        for (bits, left) in [(0, 8), (8, 8), (0, 3), (8, 3)] {
             let dir = tempfile::tempdir().unwrap();
             let mut c = filled(12_000, 32, vector);
             let p = c.dense[""].params.clone();
@@ -2058,17 +2058,20 @@ mod tests {
                 found as f64 / 1000.0
             };
             assert!(recall(&c) > 0.97);
-            (0..12_000).filter(|i| i % 5 > 1).for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
-            assert!(c.plan(false).is_some() && c.plan(true).is_some());
-            let plan = c.plan(false).unwrap();
+            let stays = |i: &u64| i.wrapping_mul(7919) / 5 % 10 < left;
+            (0..12_000).filter(|i| !stays(i)).for_each(|i| c.apply(Change::Delete(PointId::Num(i))));
+            // If memory is short, fewer deleted points are enough.
+            assert_eq!(c.plan(false).is_some(), left < 5);
+            let plan = c.plan(true).unwrap();
             c.leave_out(plan);
             assert!(c.plan(true).is_none());
-            assert_eq!((c.slots.len(), c.dense[""].indexed), (4800, 4800));
-            let at_once = recall(&c);
+            let live = (0..12_000).filter(stays).count();
+            assert_eq!(c.slots.len(), live);
+            assert_eq!(c.dense[""].indexed, if left > 5 { live } else { 0 });
+            assert!(recall(&c) > 0.97, "{bits} bits, {left} of 10 are left: {}", recall(&c));
             build(&mut c);
-            let later = recall(&c);
-            assert!(at_once > 0.9 && later > 0.97, "{bits} bits: {at_once} {later}");
-            for i in (0..12_000).filter(|i| i % 5 < 2) {
+            assert!(recall(&c) > 0.97, "{bits} bits, {left} of 10 are left: {}", recall(&c));
+            for i in (0..12_000).filter(stays) {
                 let mut v = vector(i, 32);
                 Distance::Cosine.prepare(&mut v);
                 assert_eq!(c.vector(c.slot(PointId::Num(i)).unwrap(), ""), Some(Vector::Dense(v)));

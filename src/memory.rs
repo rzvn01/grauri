@@ -19,8 +19,8 @@ const SMALL: usize = MB;
 
 /// Set once at start. Without it, as in tests, there is no limit.
 struct Setup {
-    /// The setting, or 0 to use the limit of the container.
-    fixed: usize,
+    /// The setting: None for the limit of the container, 0 for no limit.
+    fixed: Option<usize>,
     /// Asks the allocator to return free memory of this thread to the system.
     collect: fn(),
     begin: Instant,
@@ -35,9 +35,7 @@ static FREED: AtomicBool = AtomicBool::new(false);
 
 /// `limit` is None for the limit of the container, or 0 for no limit.
 pub fn start(limit: Option<usize>, collect: fn()) {
-    if limit != Some(0) {
-        let _ = SETUP.set(Setup { fixed: limit.unwrap_or(0), collect, begin: Instant::now() });
-    }
+    let _ = SETUP.set(Setup { fixed: limit, collect, begin: Instant::now() });
     if is_little() {
         // Searches get a little slower without pages of 2 MB, but parts of many of those stay
         // unused, which matters here.
@@ -91,7 +89,8 @@ fn found() -> usize {
 pub fn limit() -> Option<usize> {
     let s = SETUP.get()?;
     // The limit of a container can change while it runs.
-    Some(if s.fixed > 0 { s.fixed } else { cached(&LIMIT, s.begin, 10_000, found) })
+    let limit = s.fixed.unwrap_or_else(|| cached(&LIMIT, s.begin, 10_000, found));
+    (limit > 0).then_some(limit)
 }
 
 /// Whether saving memory comes before speed.
