@@ -965,7 +965,10 @@ impl Db {
 
     /// Frees the old contents first, so that memory is not needed twice.
     fn clear(&self) {
-        for c in std::mem::take(&mut *self.collections.write()).into_values() {
+        // In a statement of its own, which lets go of the list. A change that is in front at a
+        // gate may need the list.
+        let old = std::mem::take(&mut *self.collections.write());
+        for c in old.into_values() {
             c.gate.quiet().close();
         }
         self.aliases.write().clear();
@@ -2209,6 +2212,23 @@ mod tests {
         let next = next.lock().take().unwrap().unwrap();
         let there = |id| next.get(&point_key(c.number, PointId::Num(id))).is_some();
         assert_eq!([0, 10, 11, 12, 13, 14].map(there), [true, true, false, false, false, false]);
+    }
+
+    /// It reads the list of collections when it is its turn, while the old contents go.
+    #[test]
+    fn a_new_index_does_not_hold_up_loading_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let c = db.find("c").unwrap();
+        let entry = c.gate.enter();
+        let (one, two) = (db.clone(), db.clone());
+        let index = std::thread::spawn(move || one.set_schema("c", "by", Some(&json!("integer"))));
+        std::thread::sleep(Duration::from_millis(50));
+        let clear = std::thread::spawn(move || two.clear());
+        std::thread::sleep(Duration::from_millis(50));
+        drop(entry);
+        until("they wait for each other for ever", || index.is_finished() && clear.is_finished());
+        assert!(db.names().is_empty() && c.gate.is_closed());
     }
 
     #[test]

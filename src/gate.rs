@@ -11,6 +11,8 @@
 //!
 //! Locks are taken in this order: the entry, the line, the contents of the collection. Whoever
 //! waits for the log has none of them, except after `quiet`, when no change is on its way.
+//! Whoever holds the list of collections or of aliases never waits here: a change that has its
+//! turn may need them.
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
