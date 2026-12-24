@@ -1,4 +1,5 @@
 //! Splitting text into terms, and sparse vectors for keyword search (BM25).
+use crate::limits::tick;
 use crate::parts::Counts;
 use crate::types::{ApiError, ApiResult, Vector};
 use rust_stemmers::{Algorithm, Stemmer};
@@ -367,10 +368,10 @@ impl Scores {
         let live = |e: &&(u32, u32, u32)| self.slots[e.0 as usize].1 == e.2;
         let having = |t: &String| match corpus {
             None => self.documents.get(t.as_str()).map_or(0, |n| *n as u64),
-            Some(c) => self
-                .lists
-                .get(t.as_str())
-                .map_or(0, |list| list.iter().filter(live).filter(|e| c.contains(&e.0)).count() as u64),
+            Some(c) => self.lists.get(t.as_str()).map_or(0, |list| {
+                tick(1 + list.len() / 4);
+                list.iter().filter(live).filter(|e| c.contains(&e.0)).count() as u64
+            }),
         };
         Counts { points, length, having: terms.iter().map(having).collect() }
     }

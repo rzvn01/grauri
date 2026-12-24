@@ -519,8 +519,12 @@ impl Inner {
         let has_terms = |x: &&u32| s.vectors[**x as usize].as_ref().is_some_and(|v| !v.0.is_empty());
         let having = |t: &u32| match corpus {
             None => s.counts.get(t).copied().unwrap_or(0),
-            Some(c) => s.lists.get(t).map_or(0, |list| list.iter().filter(|x| c.contains(&x.0)).count()),
+            Some(c) => s.lists.get(t).map_or(0, |list| {
+                tick(1 + list.len() / 4);
+                list.iter().filter(|x| c.contains(&x.0)).count()
+            }),
         };
+        tick(corpus.map_or(0, |c| c.len() / 4));
         Counts {
             points: corpus.map_or(s.live, |c| c.iter().filter(has_terms).count()) as u64,
             length: 0,
