@@ -518,7 +518,8 @@ print("kind: requests, refused, empty\n" + "\n".join(f"   {k}: {n[0]}, {n[1]}, {
 total, errors, empty = (sum(n[i] for n in counts.values()) for i in range(3))
 assert errors > 100, "too few mistakes were compared"
 for k, n in counts.items():
-    if "wrong" not in k and n[0] >= 20:
-        assert n[0] - n[1] - n[2] >= n[0] * 0.2, f"too few real answers for {k}: {n}"
+    # Of the large requests there are few, and refusals would look the same in both versions.
+    least = 0.5 if k.startswith("large") else 0.2 if "wrong" not in k and n[0] >= 20 else 0
+    assert n[0] - n[1] - n[2] >= n[0] * least, f"too few real answers for {k}: {n}"
 print(f"{total} requests, {len(failed)} different")
 sys.exit(bool(failed))

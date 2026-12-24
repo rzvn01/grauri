@@ -166,19 +166,28 @@ fn a_large_offset_makes_no_list_of_all_points() {
         let ((answer, _), most, _) = measure(|| ask(&db, "collections/c/points/query", &body));
         assert_eq!(answer.unwrap()["points"].as_array().unwrap().len(), found);
         assert!(most < MB, "{offset}: {} KB", most >> 10);
+        // A random choice needs the slots of all points, which were 8 MB before, but no more.
+        let body = json!({"query": {"sample": "random"}, "limit": 5, "offset": offset});
+        let ((answer, _), most, _) = measure(|| ask(&db, "collections/c/points/query", &body));
+        assert_eq!(answer.unwrap()["points"].as_array().unwrap().len(), found);
+        assert!(most < 14 * MB, "{offset}: {} KB", most >> 10);
     }
     // Where a list is needed, it is counted while it grows. So if others need much already, a
     // request is refused before it has the list of 8 MB.
-    let body = json!({"prefetch": {"limit": 1_100_000}, "query": {"fusion": "rrf"}, "limit": 1});
-    let refused = || measure(|| ask(&db, "collections/c/points/query", &body));
-    let others = || {
-        let _kept = (limits::borrow(200 * MB), limits::borrow(100 * MB));
-        Ok(std::thread::scope(|s| s.spawn(refused).join().unwrap()))
-    };
-    let ((answer, _), most, _) = limits::run(true, others).0.unwrap();
-    let e = format!("{:?}", answer.unwrap_err());
-    assert!(e.contains("too many large answers"), "{e}");
-    assert!(most < 3 * MB, "{} KB", most >> 10);
+    for (path, body) in [
+        ("query", json!({"prefetch": {"limit": 1_100_000}, "query": {"fusion": "rrf"}, "limit": 1})),
+        ("explain", json!({"id": 7})),
+    ] {
+        let refused = || measure(|| ask(&db, &format!("collections/c/points/{path}"), &body));
+        let others = || {
+            let _kept = (limits::borrow(200 * MB), limits::borrow(100 * MB));
+            Ok(std::thread::scope(|s| s.spawn(refused).join().unwrap()))
+        };
+        let ((answer, _), most, _) = limits::run(true, others).0.unwrap();
+        let e = format!("{:?}", answer.unwrap_err());
+        assert!(e.contains("too many large answers"), "{path}: {e}");
+        assert!(most < 3 * MB, "{path}: {} KB", most >> 10);
+    }
 }
 
 /// Points have small names inside of a request.
@@ -236,7 +245,8 @@ fn a_batch_gives_back_what_a_query_needed() {
         let rows = |i: u64| if i < 3 { 1030 } else { 1 };
         fill(&db, 10, |i| vec![(String::new(), Vector::Multi(128, vec![i as f32; 128 * rows(i)]))]);
         let small = json!({"must": [{"has_id": [5, 6, 7]}]});
-        let list: Vec<Value> = (0..400).map(|i| json!({"query": i % 3, "filter": small, "limit": 2})).collect();
+        let list: Vec<Value> =
+            (0..400).map(|i| json!({"query": i % 3, "filter": small, "limit": 2})).collect();
         let body = json!({"searches": list});
         let (answer, _) = ask(&db, "collections/c/points/query/batch", &body);
         let answer = answer.unwrap();

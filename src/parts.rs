@@ -3,8 +3,9 @@
 //!
 //! `Part` is all that a request asks of a part. What goes in and what comes out is plain data:
 //! nothing borrowed from one part is used in another one. So a part can be in another process,
-//! which then answers the same calls. `Parts` is the asking side. It splits a request, calls the parts and merges what they return, so that the answer is
-//! the one of an undivided collection. A single part is asked in the same way, without merging.
+//! which then answers the same calls. `Parts` is the asking side. It splits a request, calls the
+//! parts and merges what they return, so that the answer is the one of an undivided collection.
+//! A single part is asked in the same way, without merging.
 //!
 //! Limits and rules for documents belong to the thread of the request. The parts are called in
 //! this thread one after the other, and so share one budget. Another process needs the rest of
@@ -300,6 +301,10 @@ pub type Facets = BTreeMap<String, (Value, usize)>;
 /// All that is asked of a part. Filters go as their JSON to another process, and what was found
 /// out for them before (`Filter::known`) stays in the part. The numbers of points are those that
 /// the part gave out, see `Key`.
+///
+/// Rules for documents are checked where a number is given out: `find`, `scan`, `sample`,
+/// `ordered`, `best` and `formula` leave hidden points out. What is asked about a number later is
+/// not checked again, so whoever makes a `Key` in another way has to check the rule.
 pub trait Part {
     /// Room for points, also of deleted ones. Decides whether a search compares everything.
     fn slots(&self) -> usize;
@@ -308,13 +313,8 @@ pub trait Part {
     /// None for points that are hidden or do not exist.
     fn find(&self, ids: &[PointId]) -> Vec<Option<u32>>;
     /// Points in the order of the ids, after the first `skip` ones.
-    fn scan(
-        &self,
-        from: Option<PointId>,
-        filters: Option<&[&Filter]>,
-        skip: usize,
-        limit: usize,
-    ) -> Vec<u32>;
+    fn scan(&self, from: Option<PointId>, filters: Option<&[&Filter]>, skip: usize, limit: usize)
+        -> Vec<u32>;
     /// Random points, and how many there are to choose from.
     fn sample(&self, filters: Option<&[&Filter]>, n: usize) -> (Vec<u32>, usize);
     /// Points by a value in their payload. With `once`, each point only with its first value.
@@ -678,11 +678,7 @@ impl<'a> Parts<'a> {
     }
 
     /// Calls `f` for each part with the candidates that are its own.
-    fn scoped(
-        &self,
-        scope: &Scope,
-        mut f: impl FnMut(usize, &Scope<u32>) -> ApiResult<()>,
-    ) -> ApiResult<()> {
+    fn scoped(&self, scope: &Scope, mut f: impl FnMut(usize, &Scope<u32>) -> ApiResult<()>) -> ApiResult<()> {
         let own = scope.among.map(|all| {
             let mut own = vec![Vec::new(); self.0.len()];
             all.iter().for_each(|k| own[k.part()].push(k.slot));
@@ -730,7 +726,9 @@ impl<'a> Parts<'a> {
     ) -> Vec<Key> {
         let name = |i: usize| move |s: u32| Key::new(i, s);
         if self.alone() {
-            return self.part(0).scan(from, filters, skip, limit).into_iter().map(name(0)).collect();
+            let found = self.part(0).scan(from, filters, skip, limit);
+            let _held = borrow(found.len() * (4 + std::mem::size_of::<Key>()));
+            return found.into_iter().map(name(0)).collect();
         }
         let mut out: Vec<Key> = Vec::new();
         let most = skip.saturating_add(limit);
@@ -745,15 +743,17 @@ impl<'a> Parts<'a> {
         out
     }
 
-    /// Every choice of `n` points is as likely as every other one.
-    pub fn sample(&self, filters: Option<&[&Filter]>, n: usize) -> Vec<Key> {
+    /// Every choice of `n` points is as likely as every other one. Those before an offset are as
+    /// random as the others, so with `skip` there are only fewer if not enough are left.
+    pub fn sample(&self, filters: Option<&[&Filter]>, skip: usize, n: usize) -> Vec<Key> {
         let mut from: Vec<_> = self.all().map(|p| p.sample(filters, n)).collect();
+        let mut left: usize = from.iter().map(|f| f.1).sum();
+        let n = n.min(left.saturating_sub(skip));
         if let [(own, _)] = &from[..] {
-            return own.iter().map(|s| Key::new(0, *s)).collect();
+            return own[..n].iter().map(|s| Key::new(0, *s)).collect();
         }
         let mut random = random();
         let mut out = Vec::new();
-        let mut left: usize = from.iter().map(|f| f.1).sum();
         while out.len() < n && left > 0 {
             let mut at = random(left);
             for (i, (own, total)) in from.iter_mut().enumerate() {

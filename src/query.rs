@@ -295,7 +295,8 @@ pub struct Request<'a> {
     /// Points named as examples at any level.
     pub named: &'a Named,
     pub mode: Mode<'a>,
-    /// So many of the first results are not needed. Only for a query without anything to compare.
+    /// So many of the first results are not needed. Only for queries that compare nothing, see
+    /// `compares`.
     pub skip: usize,
 }
 
@@ -499,7 +500,11 @@ impl<'a> Request<'a> {
         let nearest = |q: &Vector| self.search(What::Nearest(q, params), corpus, &scope, take);
         let mut hits = match query {
             Value::Null => match lists.len() {
-                0 => parts.scan(None, all, self.skip, take).into_iter().map(|k| (k, 0.0)).collect(),
+                0 => {
+                    let found = parts.scan(None, all, self.skip, take);
+                    let _held = borrow(found.len() * (std::mem::size_of::<Key>() + SCORED));
+                    found.into_iter().map(|k| (k, 0.0)).collect()
+                }
                 _ => return Err(bad("a query is required to combine the results of `prefetch`")),
             },
             Value::Object(o) if fuses => {
@@ -554,7 +559,7 @@ impl<'a> Request<'a> {
                 self.search(What::Text { words, k, b }, corpus, &scope, take)?
             }
             Value::Object(o) if o.contains_key("sample") => {
-                return Ok(parts.sample(all, take).into_iter().map(|k| (k, 0.0)).collect());
+                return Ok(parts.sample(all, self.skip, take).into_iter().map(|k| (k, 0.0)).collect());
             }
             Value::Object(o) if o.contains_key("recommend") => {
                 let r = &o["recommend"];
@@ -679,6 +684,15 @@ fn most<'a>(limit: usize, bytes: usize) -> (usize, Mode<'a>) {
     (cut, if cut < limit { Mode::Complete } else { Mode::Normal })
 }
 
+/// Without a comparison, the points before the first result need not be collected.
+fn compares(body: &Value) -> bool {
+    match &body["query"] {
+        Value::Null => !parts_of(body).is_empty(),
+        Value::Object(o) => o.len() != 1 || !o.contains_key("sample"),
+        _ => true,
+    }
+}
+
 fn hits(parts: &Parts, body: &Value, (take, mode): (usize, Mode), skip: usize) -> ApiResult<Scored> {
     let named = &Named::new(body)?;
     let using = body["using"].as_str().unwrap_or("").to_string();
@@ -692,9 +706,7 @@ pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let parts = &c.read();
     let (limit, offset) = (count_of(body, "limit", 10)?, count_of(body, "offset", 0)?);
     let (most, mode) = most(limit, POINT);
-    // Without a comparison, the points before the first one need not be collected.
-    let plain = body["query"].is_null() && parts_of(body).is_empty();
-    let (skip, first) = if plain { (offset, 0) } else { (0, offset) };
+    let (skip, first) = if compares(body) { (0, offset) } else { (offset, 0) };
     let found = hits(parts, body, (most.saturating_add(first), mode), skip)?;
     let _held = borrow(found.len() * SCORED);
     crate::recall::offer(&c, parts, body, limit.saturating_add(offset));
@@ -744,7 +756,7 @@ pub fn matrix(db: &Db, name: &str, body: &Value, offsets: bool) -> ApiResult<Val
         return Err(bad(format!("Wrong input: Not existing vector name error: {using}")));
     }
     let filters: Vec<&Filter> = filter.iter().chain([&has]).collect();
-    let mut points = parts.sample(Some(&filters), sample);
+    let mut points = parts.sample(Some(&filters), 0, sample);
     points.sort_unstable_by_key(|k| parts.id(*k));
     let group = parts.group(points.clone(), using)?;
     let mut rows = Vec::new();
