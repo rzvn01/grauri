@@ -697,10 +697,11 @@ impl<'a> Parts<'a> {
 
     /// None for points that are hidden or do not exist.
     pub fn find(&self, ids: &[PointId]) -> Vec<Option<Key>> {
-        let found = self.ask(ids, |id| (part_of(*id, self.0.len()), *id), |i, own| {
+        let place = |id: &PointId| (part_of(*id, self.0.len()), *id);
+        let names = |i: usize, own: &[PointId]| {
             self.part(i).find(own).into_iter().map(|s| Some(Key::new(i, s?))).collect()
-        });
-        found
+        };
+        self.ask(ids, place, names)
     }
 
     pub fn count(&self, filter: Option<&Filter>) -> usize {
