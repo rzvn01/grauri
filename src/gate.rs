@@ -255,18 +255,20 @@ mod tests {
     fn changes_that_are_ready_become_visible_together() {
         let (gate, seen) = (Gate::default(), Mutex::new(Vec::new()));
         std::thread::scope(|s| {
-            let all: Vec<_> = (0..30).map(|_| gate.enter().leave()).collect();
-            let hold = gate.hold();
-            for (n, ticket) in all.into_iter().enumerate() {
+            let first = gate.enter().leave();
+            let all: Vec<_> = (1..30).map(|_| gate.enter().leave()).collect();
+            for (n, ticket) in (1..).zip(all) {
                 let seen = &seen;
                 s.spawn(move || {
                     ticket.finish(Some(n), |ready| seen.lock().push(ready.take(10).collect::<Vec<_>>()))
                 });
             }
-            while gate.ready.lock().len() < 30 {
+            while gate.ready.lock().len() < 29 {
                 std::thread::yield_now();
             }
-            drop(hold);
+            // All of them wait to be told.
+            std::thread::sleep(MOMENT);
+            first.finish(Some(0), |ready| seen.lock().push(ready.take(10).collect::<Vec<_>>()));
         });
         let seen = seen.into_inner();
         assert_eq!(seen.iter().map(Vec::len).collect::<Vec<_>>(), [10, 10, 10]);

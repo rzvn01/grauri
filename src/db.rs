@@ -1606,6 +1606,7 @@ impl Db {
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         let _kept = self.write(ops)?;
+        crash_point("deleted-before-visible");
         quiet.close();
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
@@ -2241,14 +2242,15 @@ mod tests {
         assert_eq!(on_the_way(&db), 0);
     }
 
-    /// The first write is not in the files yet when the second one asks for room.
+    /// The second write waits for the sync of the first one and is not in the file yet when the
+    /// third one asks for room.
     #[test]
     fn writes_on_their_way_take_up_room_on_the_disk() {
         let dir = tempfile::tempdir().unwrap();
         let db = opened(dir.path());
-        let storage = Storage::of(&db);
+        let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
         let total = 10 << 30;
-        let most = fsio::reserve(total) + (1 << 19);
+        let most = fsio::reserve(total) + (5 << 19);
         fsio::tests::pretend_room(dir.path(), move |dir| (most - fsio::tests::size(dir), total));
         let write = |id: u64| {
             let db = db.clone();
@@ -2261,13 +2263,16 @@ mod tests {
         std::thread::scope(|s| {
             let first = s.spawn(write(1));
             storage.begins(1);
-            // It tidies up first, which waits for the write.
             let second = s.spawn(write(2));
+            until("it is not on its way", || c.gate.handed() == 2);
+            // It tidies up first, which waits for the others.
+            let third = s.spawn(write(3));
             std::thread::sleep(Duration::from_millis(50));
             storage.allow(10);
             first.join().unwrap().unwrap();
-            let second = second.join().unwrap();
-            assert!(matches!(second, Err(ApiError::Storage(Error::Full(_)))), "{second:?}");
+            second.join().unwrap().unwrap();
+            let third = third.join().unwrap();
+            assert!(matches!(third, Err(ApiError::Storage(Error::Full(_)))), "{third:?}");
         });
     }
 
@@ -2563,7 +2568,7 @@ mod tests {
         let (reached, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (db, here, on) = (a.clone(), reached.clone(), go.clone());
         let deletes = std::thread::spawn(move || {
-            fsio::tests::stand_still("written-before-visible", move || {
+            fsio::tests::stand_still("deleted-before-visible", move || {
                 here.store(true, SeqCst);
                 until("nobody goes on", || on.load(SeqCst));
             });

@@ -295,7 +295,22 @@ fn churn(parts: usize, in_files: bool) {
         start.elapsed()
     );
     assert!(checked.load(SeqCst) > 10_000);
+    // The index knows every point: a search for its own vector finds it. A step that was mixed up
+    // with a change would leave some out.
     let seen = everything(db);
+    let start = Instant::now();
+    while c.read().indexed() + 1000 < c.read().slots() {
+        assert!(start.elapsed() < Duration::from_secs(60), "the index is not complete");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let missed = seen.0.iter().filter(|p| {
+        let body = json!({"query": p["vector"], "limit": 1, "params": {"hnsw_ef": 400}});
+        let found = send(db, full, "POST", "collections/c/points/query", body).unwrap();
+        found["points"][0]["id"] != p["id"]
+    });
+    let missed = missed.count();
+    println!("{missed} of {} points are not found by their own vector", seen.0.len());
+    assert!(missed * 1000 <= seen.0.len(), "the index has lost points");
     drop((c, opened));
     let again = Db::open(dir.path()).unwrap();
     let found = everything(&again);
