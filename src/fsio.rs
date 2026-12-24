@@ -41,6 +41,10 @@ pub fn sync_log(log: &File) -> io::Result<()> {
 
 /// Free bytes for this process, and the size of the file system.
 pub fn room(dir: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(test)]
+    if let Some(room) = tests::pretended(dir) {
+        return Ok(room);
+    }
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))?;
     let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the path ends with a zero byte, and `s` is read only after success.
@@ -179,6 +183,25 @@ pub mod tests {
     /// synced. An error counts as one of the sync.
     pub fn on_sync(dir: &Path, hook: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
         HOOKS.lock().push((dir.to_path_buf(), Arc::new(hook)));
+    }
+
+    /// Bytes of the files in a directory.
+    pub fn size(dir: &Path) -> u64 {
+        let files = std::fs::read_dir(dir).unwrap().flatten().filter_map(|f| f.metadata().ok());
+        files.filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+
+    type Rooms = Vec<(PathBuf, Arc<dyn Fn(&Path) -> (u64, u64) + Send + Sync>)>;
+    static ROOMS: Mutex<Rooms> = Mutex::new(Vec::new());
+
+    /// From now on, `f` tells the free room in this directory, and the size of the file system.
+    pub fn pretend_room(dir: &Path, f: impl Fn(&Path) -> (u64, u64) + Send + Sync + 'static) {
+        ROOMS.lock().push((dir.to_path_buf(), Arc::new(f)));
+    }
+
+    pub fn pretended(dir: &Path) -> Option<(u64, u64)> {
+        let f = ROOMS.lock().iter().find(|r| r.0 == dir)?.1.clone();
+        Some(f(dir))
     }
 
     pub fn before_sync(dir: &Path) -> io::Result<()> {

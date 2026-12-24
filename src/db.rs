@@ -143,6 +143,8 @@ pub struct Db {
     /// here what the present one needs.
     turn: Mutex<()>,
     promised: AtomicUsize,
+    /// Held while somebody looks whether his points fit, and adds them to the next number.
+    admitting: Mutex<()>,
     /// Memory for points that were handed over to the log and are not visible yet.
     on_the_way: AtomicUsize,
     /// Something was deleted since the files were last written anew.
@@ -178,12 +180,16 @@ struct Room {
     at: Option<Instant>,
     /// How much there was if it was too little.
     tight: Option<u64>,
-    /// Bytes that were accepted since then.
-    since: usize,
+    /// So many bytes may be accepted before the next look.
+    spare: u64,
 }
 
+/// Points on their way take up memory for a moment only. If they are too much together, a write
+/// waits so long before it is refused.
+const MOMENT: Duration = Duration::from_secs(5);
+
 /// More is not written without another look at the free room.
-const LOOK_AGAIN: usize = 16 << 20;
+const LOOK_AGAIN: u64 = 16 << 20;
 
 /// A write that was handed over to the log.
 struct Sent<'a> {
@@ -197,7 +203,7 @@ struct Sent<'a> {
 #[must_use = "the change has to become visible first"]
 struct Kept<'a> {
     _engine: Arc<Engine>,
-    _memory: OnTheWay<'a>,
+    memory: OnTheWay<'a>,
 }
 
 struct OnTheWay<'a>(&'a AtomicUsize, usize);
@@ -819,6 +825,7 @@ impl Db {
             relieved: Mutex::default(),
             turn: Mutex::default(),
             promised: AtomicUsize::new(0),
+            admitting: Mutex::default(),
             on_the_way: AtomicUsize::new(0),
             untidy: AtomicBool::new(true),
             aged: AtomicUsize::new(0),
@@ -1085,11 +1092,15 @@ impl Db {
         if let (true, Some(free)) = (recent, checked.tight) {
             return Err(Error::Full(free).into());
         }
-        checked.since += more;
-        if recent && checked.since < LOOK_AGAIN {
+        let more = more as u64;
+        if recent && more <= checked.spare {
+            checked.spare -= more;
             return Ok(());
         }
-        if self.tight().is_some() {
+        // Writes on their way are not in the files yet. Half of their memory is for the log.
+        let coming = || self.on_the_way.load(Ordering::SeqCst) as u64 / 2;
+        let tight = || self.room().filter(|(free, _, reserve)| *free < reserve + coming()).map(|r| r.0);
+        if tight().is_some() {
             // What was deleted or replaced still takes up room in the files. Whether something was
             // replaced is only a guess, and all writes wait for this, so much must have been
             // written since the last time.
@@ -1100,25 +1111,50 @@ impl Db {
                 engine.tidy()?;
             }
         }
-        *checked = Room { at: Some(Instant::now()), tight: self.tight(), since: 0 };
+        let spare = self.room().map_or(LOOK_AGAIN, |(free, _, reserve)| {
+            free.saturating_sub(reserve + coming()).min(LOOK_AGAIN)
+        });
+        *checked = Room { at: Some(Instant::now()), tight: tight(), spare: spare.saturating_sub(more) };
         checked.tight.map_or(Ok(()), |free| Err(Error::Full(free).into()))
     }
 
     /// Refuses new data before the process needs more memory than it may have. Changes on their
-    /// way count too. If it is short only because of them, `settle` can wait until they are done.
-    fn check_memory(&self, engine: &Engine, more: usize, settle: &dyn Fn()) -> ApiResult<()> {
+    /// way count too, and `data` is one of them if it fits. If memory is short only because of
+    /// them, this waits until they are done: `settle` does that for those of the caller.
+    fn check_memory(
+        &self,
+        engine: &Engine,
+        data: usize,
+        more: usize,
+        settle: &dyn Fn(),
+    ) -> ApiResult<OnTheWay<'_>> {
         let all: Vec<_> = self.collections.read().values().cloned().collect();
-        let expected = || {
-            let promised = self.promised.load(Ordering::SeqCst) + self.on_the_way.load(Ordering::SeqCst);
-            all.iter().map(|c| c.expected()).sum::<usize>() + promised
+        let short = |on_the_way: usize| {
+            let promised = self.promised.load(Ordering::SeqCst) + on_the_way;
+            let expected = all.iter().map(|c| c.expected()).sum::<usize>() + promised;
+            memory::short(data + more).or_else(|| memory::short(data + more + expected))
         };
-        let fits = || memory::short(more).is_none() && memory::short(more + expected()).is_none();
-        if fits() {
-            return Ok(());
+        // Two that look at the same time must not both take the last room.
+        let admit = || {
+            let _one = self.admitting.lock();
+            match short(self.on_the_way.load(Ordering::SeqCst)) {
+                None => Ok(OnTheWay::new(&self.on_the_way, data)),
+                Some((used, limit)) => Err(Error::Memory(used, limit)),
+            }
+        };
+        if let Ok(admitted) = admit() {
+            return Ok(admitted);
         }
         settle();
-        if fits() {
-            return Ok(());
+        let end = Instant::now() + MOMENT;
+        loop {
+            if let Ok(admitted) = admit() {
+                return Ok(admitted);
+            }
+            if short(0).is_some() || Instant::now() > end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
         let mut last = self.relieved.lock();
         if last.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
@@ -1127,10 +1163,8 @@ impl Db {
             memory::give_back();
             *last = Some(Instant::now());
         }
-        match memory::short(more + expected()) {
-            Some((used, limit)) => Err(Error::Memory(used, limit).into()),
-            None => Ok(()),
-        }
+        drop(last);
+        Ok(admit()?)
     }
 
     /// To be taken before the lock of the collection: another one can take minutes, and changes
@@ -1149,7 +1183,7 @@ impl Db {
         }
         if more > 0 {
             let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
-            self.check_memory(&engine, meanwhile.max(more), &|| {})?;
+            drop(self.check_memory(&engine, 0, meanwhile.max(more), &|| {})?);
         } else if memory::lacks(meanwhile) {
             return Err(Error::Memory(memory::used(), memory::limit().unwrap_or(0)).into());
         }
@@ -1190,16 +1224,19 @@ impl Db {
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
             self.check_room(&engine, data)?;
         }
-        if let (1.., Some(more)) = (data, more) {
-            // Once in the pending changes, and once in the collection.
-            self.check_memory(&engine, data * 2 + more, settle)?;
-        }
-        let memory = OnTheWay::new(&self.on_the_way, data * 2);
+        // Once in the pending changes, and once in the collection.
+        let memory = match (data, more) {
+            (1.., Some(more)) => self.check_memory(&engine, data * 2, more, settle)?,
+            _ => OnTheWay::new(&self.on_the_way, data * 2),
+        };
+        let deletes = ops.iter().any(|op| matches!(op, Op::Delete(_)));
+        let pending = engine.hand_over(ops)?;
+        // Not before: somebody who tidies up in between would take the mark away and leave these.
         self.aged.fetch_add(data, Ordering::SeqCst);
-        if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
+        if deletes {
             self.untidy.store(true, Ordering::SeqCst);
         }
-        Ok(Sent { pending: engine.hand_over(ops)?, kept: Kept { _engine: engine, _memory: memory } })
+        Ok(Sent { pending, kept: Kept { _engine: engine, memory } })
     }
 
     /// Applies changes that the leader has written. After an error, everything has to be
@@ -1863,36 +1900,42 @@ impl Db {
                 check_depth(&p.payload.values().collect::<Vec<_>>())?;
             }
         }
-        if changes.iter().any(|own| !own.is_empty()) {
-            let ops = changes.iter().flatten().map(|x| match x {
-                Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
-                    Op::Put(point_key(c.number, p.id), c.encode(p))
-                }
-                Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
-            });
-            let ops: Vec<Op> = ops.collect();
-            if grows && ops.iter().any(|op| matches!(op, Op::Put(..))) && memory::short(0).is_some() {
-                // Points that were deleted before may make enough room.
-                let _hold = c.gate.hold();
-                c.compact(true, false);
-            }
-            let sent = self.hand_over(ops, grows.then_some(0), &|| entry.settle())?;
-            let ticket = entry.leave();
-            crash_point("handed-over");
-            let written = sent.pending.wait();
-            crash_point("written-before-visible");
-            // Taken after a failure as well: the ones behind it wait for this one.
-            let turn = ticket.turn();
-            written.map_err(|e| match e {
-                Error::Io(why) if again && self.ha.is_some() => Error::Stopped(why),
-                e => e,
-            })?;
-            c.apply(changes);
-            c.compact(memory::short(0).is_some(), false);
-            drop(turn);
-            crash_point("visible-before-answer");
+        let number = || c.operations.fetch_add(1, Ordering::Relaxed);
+        if changes.iter().all(|own| own.is_empty()) {
+            return Ok(number());
         }
-        Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+        let ops = changes.iter().flatten().map(|x| match x {
+            Change::Put(p) | Change::Payload(p) | Change::Follow(p) => {
+                Op::Put(point_key(c.number, p.id), c.encode(p))
+            }
+            Change::Delete(id) => Op::Delete(point_key(c.number, *id)),
+        });
+        let ops: Vec<Op> = ops.collect();
+        if grows && ops.iter().any(|op| matches!(op, Op::Put(..))) && memory::short(0).is_some() {
+            // Points that were deleted before may make enough room.
+            let _hold = c.gate.hold();
+            c.compact(true, false);
+        }
+        let sent = self.hand_over(ops, grows.then_some(0), &|| entry.settle())?;
+        let ticket = entry.leave();
+        crash_point("handed-over");
+        let written = sent.pending.wait();
+        crash_point("written-before-visible");
+        // Taken after a failure as well: the ones behind it wait for this one.
+        let turn = ticket.turn();
+        written.map_err(|e| match e {
+            Error::Io(why) if again && self.ha.is_some() => Error::Stopped(why),
+            e => e,
+        })?;
+        c.apply(changes);
+        c.compact(memory::short(0).is_some(), false);
+        // Before the next one has its turn: the numbers follow the log, and whoever waits for
+        // this change does not count its memory any more.
+        let number = number();
+        drop(sent.kept.memory);
+        drop(turn);
+        crash_point("visible-before-answer");
+        Ok(number)
     }
 }
 
@@ -2088,6 +2131,67 @@ mod tests {
         fn allow(&self, more: usize) {
             self.allowed.fetch_add(more, SeqCst);
         }
+    }
+
+    /// Two collections share what is left of the memory. Each write fits, but not both.
+    #[test]
+    fn a_write_waits_for_memory_that_is_used_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        db.create("d", json!({"vectors": {}})).unwrap();
+        let storage = Storage::of(&db);
+        let limit = 1 << 30;
+        let used = limit - memory::reserve(limit) - (3 << 20);
+        let write = |name: &'static str| {
+            let db = db.clone();
+            move || {
+                memory::tests::PRETENDED.set(Some((used, limit)));
+                // It needs 2 MB on its way.
+                let body = json!({"points": [{"id": 1, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
+                send(&db, "PUT", &format!("collections/{name}/points"), body)
+            }
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(write("c"));
+            storage.begins(1);
+            let others = ["c", "d"].map(|name| s.spawn(write(name)));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(others.iter().all(|t| !t.is_finished()), "refused, or accepted without room");
+            assert!(on_the_way(&db) < 3 << 20);
+            storage.allow(3);
+            first.join().unwrap().unwrap();
+            others.into_iter().for_each(|t| drop(t.join().unwrap().unwrap()));
+        });
+        assert_eq!(on_the_way(&db), 0);
+    }
+
+    /// The first write is not in the files yet when the second one asks for room.
+    #[test]
+    fn writes_on_their_way_take_up_room_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let storage = Storage::of(&db);
+        let total = 10 << 30;
+        let most = fsio::reserve(total) + (1 << 19);
+        fsio::tests::pretend_room(dir.path(), move |dir| (most - fsio::tests::size(dir), total));
+        let write = |id: u64| {
+            let db = db.clone();
+            move || {
+                let body = json!({"points": [{"id": id, "vector": {}, "payload": {"t": "x".repeat(1 << 20)}}]});
+                send(&db, "PUT", "collections/c/points", body)
+            }
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(write(1));
+            storage.begins(1);
+            // It tidies up first, which waits for the write.
+            let second = s.spawn(write(2));
+            std::thread::sleep(Duration::from_millis(50));
+            storage.allow(10);
+            first.join().unwrap().unwrap();
+            let second = second.join().unwrap();
+            assert!(matches!(second, Err(ApiError::Storage(Error::Full(_)))), "{second:?}");
+        });
     }
 
     fn send(db: &Db, method: &str, path: &str, body: Value) -> ApiResult<Value> {

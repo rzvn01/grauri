@@ -87,6 +87,10 @@ fn found() -> usize {
 
 /// Bytes that the process may use, if there is a limit.
 pub fn limit() -> Option<usize> {
+    #[cfg(test)]
+    if let Some((_, limit)) = tests::PRETENDED.get() {
+        return Some(limit);
+    }
     let s = SETUP.get()?;
     // The limit of a container can change while it runs.
     let limit = s.fixed.unwrap_or_else(|| cached(&LIMIT, s.begin, 10_000, found));
@@ -109,6 +113,10 @@ fn look() -> usize {
 
 /// Bytes in use, as the limit counts them.
 pub fn used() -> usize {
+    #[cfg(test)]
+    if let Some((used, _)) = tests::PRETENDED.get() {
+        return used;
+    }
     SETUP.get().map_or_else(look, |s| cached(&USED, s.begin, 20, look))
 }
 
@@ -382,8 +390,14 @@ impl Drop for Arriving {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Used memory and the limit, for this thread.
+        pub static PRETENDED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
 
     #[test]
     fn the_reserve_leaves_most_of_the_memory() {
