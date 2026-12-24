@@ -5,7 +5,7 @@ With PARTS=8, the newer one divides its collections. Every round has changes, a 
 about 300 requests that read. Then come larger collections: requests at the same time, limits,
 and the search index. LARGE is the number of points there, 0 leaves them out. PORT is the first
 of four ports."""
-import atexit, copy, http.client, json, os, random, subprocess, sys, tempfile, threading, time, uuid, warnings
+import atexit, copy, http.client, json, os, random, re, subprocess, sys, tempfile, threading, time, uuid, warnings
 
 # Both servers are here, but the client for gRPC would ask a proxy.
 os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
@@ -17,8 +17,8 @@ old, new = sys.argv[1:3]
 ROUNDS, SEED = (int(x) for x in (sys.argv[3:5] + ["4", "1"][len(sys.argv[3:5]):]))
 PARTS, PORT, LARGE = (int(os.environ.get(k, d)) for k, d in (("PARTS", 0), ("PORT", 8450), ("LARGE", 400_000)))
 KEY = "a-long-test-key"
-# What a formula says about a point that it cannot give a score to.
-FAILS = ("no value for", "is not a number", "is not a date", "is not a geo point", "not finite")
+# All that a formula says about a point that it cannot give a score to.
+FAILS = re.compile(r"no value for `[^`]+` in a payload nor in `defaults`|`[^`]+` is not a (number|date|geo point)|.+ gives a value that is not finite")
 R, N, CODES = random.Random(SEED), 400, 3000
 WORDS = "red green blue robot arm belt motor the".split()
 DENSE, NAMES = ["cos", "dot", "eu", "man", "half"], ["cos", "dot", "eu", "man", "half", "rows", "words", "plain"]
@@ -105,7 +105,7 @@ def compare(kind, a, b, what, words=False, formula=False):
     if words and a[0] == b[0] == 200 and alike(a[1], b[1], *words):
         return a
     # Older versions name any of several points that a formula fails for.
-    fails = lambda x: x[0] == 400 and any(f in str(x[1]) for f in FAILS)
+    fails = lambda x: x[0] == 400 and FAILS.fullmatch(x[1]["error"])
     if formula and fails(a) and fails(b):
         return a
     failed.append(kind)
