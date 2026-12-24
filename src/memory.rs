@@ -10,7 +10,7 @@ const MB: usize = 1 << 20;
 /// Somebody who waits longer has given up.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 /// Room for all uploads that are being read. More would not make them faster: they keep the
-/// processors busy, and only one at a time changes a collection.
+/// processors busy, and the changes of a collection are worked out one after the other.
 const UPLOADS: usize = 128 * MB;
 /// Below this limit, saving memory comes before speed.
 const LITTLE: usize = 1024 * MB;

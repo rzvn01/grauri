@@ -16,6 +16,7 @@ pub mod follow;
 mod formula;
 mod frame;
 mod fsio;
+mod gate;
 pub mod grpc;
 pub mod ha;
 mod hnsw;

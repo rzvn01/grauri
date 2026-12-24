@@ -144,3 +144,25 @@ pub fn publish_exclusive(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<boo
     let _ = fs::remove_file(tmp);
     Ok(won)
 }
+
+#[cfg(test)]
+pub mod tests {
+    use parking_lot::Mutex;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    type Hook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Calls `hook` whenever something was written to a log in this directory and is about to be
+    /// synced. An error counts as one of the sync.
+    pub fn on_sync(dir: &Path, hook: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
+        HOOKS.lock().push((dir.to_path_buf(), Arc::new(hook)));
+    }
+
+    pub fn before_sync(dir: &Path) -> io::Result<()> {
+        let hook = HOOKS.lock().iter().find(|h| h.0 == dir).map(|h| h.1.clone());
+        hook.map_or(Ok(()), |h| h())
+    }
+}

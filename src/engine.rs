@@ -796,6 +796,8 @@ impl Writer {
         crash_point("log-half-written");
         self.log.write_all(&buf[half..])?;
         crash_point("log-before-sync");
+        #[cfg(test)]
+        fsio::tests::before_sync(&self.dir)?;
         fsio::sync_log(&self.log)?;
         crash_point("log-after-sync");
         self.check_owner()?;

@@ -3,10 +3,12 @@ use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
-use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options};
+use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
+use crate::fsio::crash_point;
+use crate::gate::{Entry, Gate, Quiet};
 use crate::ha::Ha;
 use crate::index::{Field, FieldIndex};
 use crate::memory;
@@ -42,8 +44,8 @@ pub struct Collection {
     versions: RwLock<BTreeMap<String, u64>>,
     /// `on_disk` has the present meaning, see `parse_params`.
     pub small: AtomicBool,
-    /// Serialises changes; true once the collection is deleted.
-    dropped: Mutex<bool>,
+    /// The order of the changes. It is closed once the collection is deleted.
+    gate: Gate,
     operations: AtomicU64,
     /// `Inner::expected` when it was looked at last.
     expected: AtomicUsize,
@@ -119,11 +121,11 @@ impl Restore {
         }
         let _admin = db.admin.lock();
         let old = db.collections.read().get(&name).cloned();
-        let mut dropped = old.as_ref().map(|o| o.dropped.lock());
+        let quiet = old.as_ref().map(|o| o.gate.quiet());
         db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         db.collections.write().insert(name, Arc::new(c));
-        if let (Some(old), Some(dropped)) = (&old, &mut dropped) {
-            **dropped = true;
+        if let (Some(old), Some(quiet)) = (&old, &quiet) {
+            quiet.close();
             db.write(old.deletions())?;
         }
         Ok(())
@@ -134,14 +136,15 @@ pub struct Db {
     /// None while another instance leads.
     engine: RwLock<Option<Arc<Engine>>>,
     dir: PathBuf,
-    /// When the free room was looked at, and how much there was if it was too little.
-    checked: Mutex<(Option<Instant>, Option<u64>)>,
+    checked: Mutex<Room>,
     /// When memory was made free last because there was too little.
     relieved: Mutex<Option<Instant>>,
     /// Settings that need memory are checked and carried out one after the other. Others see
     /// here what the present one needs.
     turn: Mutex<()>,
     promised: AtomicUsize,
+    /// Memory for points that were handed over to the log and are not visible yet.
+    on_the_way: AtomicUsize,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
     /// Bytes of points that were written since then, maybe in place of older ones.
@@ -168,6 +171,42 @@ type PutFrame<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), Error>;
 
 /// The right to carry out settings that need memory. None if there is no limit.
 type Turn<'a> = Option<parking_lot::MutexGuard<'a, ()>>;
+
+/// The last look at the free room.
+#[derive(Default)]
+struct Room {
+    at: Option<Instant>,
+    /// How much there was if it was too little.
+    tight: Option<u64>,
+    /// Bytes that were accepted since then.
+    since: usize,
+}
+
+/// More is not written without another look at the free room.
+const LOOK_AGAIN: usize = 16 << 20;
+
+/// A write that was handed over to the log. To be kept until it is visible: the engine cannot
+/// end before, and the memory counts as used.
+struct Sent<'a> {
+    pending: Pending,
+    _engine: Arc<Engine>,
+    _memory: OnTheWay<'a>,
+}
+
+struct OnTheWay<'a>(&'a AtomicUsize, usize);
+
+impl<'a> OnTheWay<'a> {
+    fn new(sum: &'a AtomicUsize, bytes: usize) -> OnTheWay<'a> {
+        sum.fetch_add(bytes, Ordering::SeqCst);
+        OnTheWay(sum, bytes)
+    }
+}
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::SeqCst);
+    }
+}
 
 /// Memory for settings that are being carried out.
 struct Claim<'a> {
@@ -311,7 +350,7 @@ impl Collection {
             versions: RwLock::new(versions_of(meta)),
             small: AtomicBool::new(is_small(meta)),
             parts: parts?,
-            dropped: Mutex::new(false),
+            gate: Gate::default(),
             operations: AtomicU64::new(0),
             expected: AtomicUsize::new(0),
             recall: Default::default(),
@@ -598,6 +637,11 @@ pub struct Own {
 }
 
 impl Update {
+    /// Whether the result is the same whatever is stored now.
+    fn is_plain(&self) -> bool {
+        matches!(self, Update::Upsert { mode: Mode::Upsert, only: None, .. })
+    }
+
     /// Takes the points out of the update and gives them to their parts. What is left says what
     /// to do with them.
     pub fn split(&mut self, parts: usize) -> Vec<Own> {
@@ -741,6 +785,7 @@ impl Db {
             relieved: Mutex::default(),
             turn: Mutex::default(),
             promised: AtomicUsize::new(0),
+            on_the_way: AtomicUsize::new(0),
             untidy: AtomicBool::new(true),
             aged: AtomicUsize::new(0),
             early: Mutex::default(),
@@ -921,7 +966,7 @@ impl Db {
     /// Frees the old contents first, so that memory is not needed twice.
     fn clear(&self) {
         for c in std::mem::take(&mut *self.collections.write()).into_values() {
-            *c.dropped.lock() = true;
+            c.gate.quiet().close();
         }
         self.aliases.write().clear();
         self.early.lock().clear();
@@ -997,10 +1042,15 @@ impl Db {
     }
 
     /// Refuses new data before the disk is full, because then not even a restart works.
-    fn check_room(&self, engine: &Engine) -> ApiResult<()> {
+    fn check_room(&self, engine: &Engine, more: usize) -> ApiResult<()> {
         let mut checked = self.checked.lock();
-        if checked.0.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-            return checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()));
+        let recent = checked.at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        if let (true, Some(free)) = (recent, checked.tight) {
+            return Err(Error::Full(free).into());
+        }
+        checked.since += more;
+        if recent && checked.since < LOOK_AGAIN {
+            return Ok(());
         }
         if self.tight().is_some() {
             // What was deleted or replaced still takes up room in the files. Whether something was
@@ -1013,16 +1063,24 @@ impl Db {
                 engine.tidy()?;
             }
         }
-        *checked = (Some(Instant::now()), self.tight());
-        checked.1.map_or(Ok(()), |free| Err(Error::Full(free).into()))
+        *checked = Room { at: Some(Instant::now()), tight: self.tight(), since: 0 };
+        checked.tight.map_or(Ok(()), |free| Err(Error::Full(free).into()))
     }
 
-    /// Refuses new data before the process needs more memory than it may have.
-    fn check_memory(&self, engine: &Engine, more: usize) -> ApiResult<()> {
+    /// Refuses new data before the process needs more memory than it may have. Changes on their
+    /// way count too. If it is short only because of them, `settle` can wait until they are done.
+    fn check_memory(&self, engine: &Engine, more: usize, settle: &dyn Fn()) -> ApiResult<()> {
         let all: Vec<_> = self.collections.read().values().cloned().collect();
-        let expected =
-            || all.iter().map(|c| c.expected()).sum::<usize>() + self.promised.load(Ordering::SeqCst);
-        if memory::short(more).is_none() && memory::short(more + expected()).is_none() {
+        let expected = || {
+            let promised = self.promised.load(Ordering::SeqCst) + self.on_the_way.load(Ordering::SeqCst);
+            all.iter().map(|c| c.expected()).sum::<usize>() + promised
+        };
+        let fits = || memory::short(more).is_none() && memory::short(more + expected()).is_none();
+        if fits() {
+            return Ok(());
+        }
+        settle();
+        if fits() {
             return Ok(());
         }
         let mut last = self.relieved.lock();
@@ -1054,7 +1112,7 @@ impl Db {
         }
         if more > 0 {
             let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
-            self.check_memory(&engine, meanwhile.max(more))?;
+            self.check_memory(&engine, meanwhile.max(more), &|| {})?;
         } else if memory::lacks(meanwhile) {
             return Err(Error::Memory(memory::used(), memory::limit().unwrap_or(0)).into());
         }
@@ -1069,6 +1127,12 @@ impl Db {
     /// `more` is memory that will be needed besides the data itself, None if the data gets
     /// smaller.
     fn write_with(&self, ops: Vec<Op>, more: Option<usize>) -> ApiResult<()> {
+        Ok(self.hand_over(ops, more, &|| {})?.pending.wait()?)
+    }
+
+    /// The first half of `write_with`. After an error, nothing was written. `settle` waits for
+    /// what the caller has handed over before.
+    fn hand_over(&self, ops: Vec<Op>, more: Option<usize>, settle: &dyn Fn()) -> ApiResult<Sent<'_>> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         // Settings and accounts are small and may be needed to make room.
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
@@ -1077,23 +1141,24 @@ impl Db {
         if ops.iter().any(|op| matches!(op, Op::Put(_, v) if v.len() > 1 << 30)) {
             return Err(bad("a point may have at most 1 GB"));
         }
-        if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
-            self.check_room(&engine)?;
-        }
         let data = ops.iter().map(|op| match op {
             Op::Put(k, v) if k.starts_with(b"p/") => v.len() + 100,
             _ => 0,
         });
         let data = data.sum::<usize>();
+        if ops.iter().any(|op| matches!(op, Op::Put(k, v) if !k.starts_with(b"m/") || v.len() > 64 << 10)) {
+            self.check_room(&engine, data)?;
+        }
         if let (1.., Some(more)) = (data, more) {
             // Once in the pending changes, and once in the collection.
-            self.check_memory(&engine, data * 2 + more)?;
+            self.check_memory(&engine, data * 2 + more, settle)?;
         }
+        let memory = OnTheWay::new(&self.on_the_way, data * 2);
         self.aged.fetch_add(data, Ordering::SeqCst);
         if ops.iter().any(|op| matches!(op, Op::Delete(_))) {
             self.untidy.store(true, Ordering::SeqCst);
         }
-        Ok(engine.write(ops)?)
+        Ok(Sent { pending: engine.hand_over(ops)?, _engine: engine, _memory: memory })
     }
 
     /// Applies changes that the leader has written. After an error, everything has to be
@@ -1162,7 +1227,7 @@ impl Db {
             | Change::Delete(id)) = &x;
             own[part_of(*id, c.parts.len())].push(x);
         }
-        let _changes = c.dropped.lock();
+        let _changes = c.gate.quiet();
         c.apply(own);
         c.compact(memory::short(0).is_some(), false);
     }
@@ -1182,7 +1247,7 @@ impl Db {
         let old = self.collections.read().get(&name).cloned();
         let Some(v) = v else {
             self.collections.write().remove(&name);
-            old.into_iter().for_each(|c| *c.dropped.lock() = true);
+            old.into_iter().for_each(|c| c.gate.quiet().close());
             return Ok(());
         };
         let meta: Value = read_json(&v).ok_or_else(|| damaged(k))?;
@@ -1194,10 +1259,10 @@ impl Db {
                 c.load(&k, &v)?;
             }
             self.collections.write().insert(name, c);
-            old.into_iter().for_each(|c| *c.dropped.lock() = true);
+            old.into_iter().for_each(|c| c.gate.quiet().close());
             return Ok(());
         };
-        let _changes = c.dropped.lock();
+        let _changes = c.gate.quiet();
         let (dense, sparse) = self.names_in(&meta["config"], is_small(&meta)).map_err(|_| damaged(k))?;
         // The leader has stored the setting already. Loading fills the cache again.
         let ready: Result<Vec<_>, _> = c.parts.iter().map(|p| p.read().prepare_index(&dense)).collect();
@@ -1434,7 +1499,7 @@ impl Db {
         let Some(c) = self.collections.read().get(name).cloned() else {
             return Ok(false);
         };
-        let mut dropped = c.dropped.lock();
+        let quiet = c.gate.quiet();
         let mut aliases = self.aliases.read().clone();
         for old in aliases.iter().filter(|(_, to)| *to == name).map(|(a, _)| a.as_str()).chain([name]) {
             crate::snapshot::detach(self, old)?;
@@ -1444,7 +1509,7 @@ impl Db {
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         self.write(ops)?;
-        *dropped = true;
+        quiet.close();
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
         memory::freed();
@@ -1720,18 +1785,29 @@ impl Db {
         own.ok_or_else(|| ApiError::NotFound("Not found: the collection was just replaced".into()))
     }
 
-    fn lock<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<parking_lot::MutexGuard<'a, bool>> {
-        let guard = c.dropped.lock();
-        if *guard {
+    /// The right to hand over the next change of points.
+    fn enter<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Entry<'a>> {
+        let entry = c.gate.enter();
+        if c.gate.is_closed() {
             return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")));
         }
-        Ok(guard)
+        Ok(entry)
     }
 
-    /// Durable first, visible second. Searches are not blocked while syncing.
+    /// The collection for one change alone. All changes before are visible.
+    fn lock<'a>(&self, c: &'a Collection, name: &str) -> ApiResult<Quiet<'a>> {
+        Ok(self.enter(c, name)?.quiet())
+    }
+
+    /// Durable first, visible second. Searches are not blocked while syncing, and other changes
+    /// of the collection can join the same sync, see `gate`.
     pub fn update(&self, name: &str, update: Update) -> ApiResult<u64> {
         let c = self.get(name)?;
-        let _changes = self.lock(&c, name)?;
+        let entry = self.enter(&c, name)?;
+        if !update.is_plain() {
+            // It would be worked out from points that others are about to replace.
+            entry.settle();
+        }
         // These make points smaller, so they are welcome when memory is short.
         let grows = !matches!(
             update,
@@ -1753,11 +1829,21 @@ impl Db {
             let ops: Vec<Op> = ops.collect();
             if grows && ops.iter().any(|op| matches!(op, Op::Put(..))) && memory::short(0).is_some() {
                 // Points that were deleted before may make enough room.
+                let _hold = c.gate.hold();
                 c.compact(true, false);
             }
-            self.write_with(ops, grows.then_some(0))?;
+            let sent = self.hand_over(ops, grows.then_some(0), &|| entry.settle())?;
+            let ticket = entry.leave();
+            crash_point("handed-over");
+            let written = sent.pending.wait();
+            crash_point("written-before-visible");
+            // Taken after a failure as well: the ones behind it wait for this one.
+            let turn = ticket.turn();
+            written?;
             c.apply(changes);
             c.compact(memory::short(0).is_some(), false);
+            drop(turn);
+            crash_point("visible-before-answer");
         }
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
     }
@@ -1839,8 +1925,8 @@ fn tend(
     }
     payloads(part);
     if number == 0 && memory::short(0).is_some() {
-        let dropped = c.dropped.lock();
-        if !*dropped {
+        let _hold = c.gate.hold();
+        if !c.gate.is_closed() {
             c.compact(true, true);
         }
     }
@@ -1850,9 +1936,9 @@ fn tend(
     }
     loop {
         // Changes would shift the slots, so hold them off for one step.
-        let dropped = c.dropped.lock();
+        let _hold = c.gate.hold();
         let done = part.read().index_step(threads);
-        if *dropped || done.is_empty() {
+        if c.gate.is_closed() || done.is_empty() {
             return Some(());
         }
         write_soon(part).index_commit(done, threads);
@@ -1888,6 +1974,266 @@ fn index_loop(db: Weak<Db>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Access;
+    use crate::fsio;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    type Fault = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
+    /// Holds up every sync of the log until the test lets it go.
+    #[derive(Default)]
+    struct Storage {
+        begun: AtomicUsize,
+        allowed: AtomicUsize,
+        /// What happens at the next sync that goes on.
+        fault: Mutex<Option<Fault>>,
+    }
+
+    impl Storage {
+        fn of(db: &Db) -> Arc<Storage> {
+            let storage = Arc::new(Storage::default());
+            let own = storage.clone();
+            fsio::tests::on_sync(db.dir(), move || {
+                let number = own.begun.fetch_add(1, SeqCst) + 1;
+                until("nobody lets the sync go on", || own.allowed.load(SeqCst) >= number);
+                own.fault.lock().take().map_or(Ok(()), |f| f())
+            });
+            storage
+        }
+
+        /// Waits until so many syncs have begun.
+        fn begins(&self, number: usize) {
+            until("no sync begins", || self.begun.load(SeqCst) >= number);
+        }
+
+        fn allow(&self, more: usize) {
+            self.allowed.fetch_add(more, SeqCst);
+        }
+    }
+
+    fn send(db: &Db, method: &str, path: &str, body: Value) -> ApiResult<Value> {
+        let path: Vec<&str> = path.split('/').collect();
+        crate::api::handle(db, &Access::Full, method, &path, &[], body)
+    }
+
+    /// Writes points that say who wrote them.
+    fn put(db: &Db, ids: &[u64], by: u64) -> ApiResult<Value> {
+        let points: Vec<Value> =
+            ids.iter().map(|id| json!({"id": id, "vector": {}, "payload": {"by": by}})).collect();
+        send(db, "PUT", "collections/c/points", json!({"points": points}))
+    }
+
+    fn opened(dir: &Path) -> Arc<Db> {
+        let db = Db::open(dir).unwrap();
+        if db.find("c").is_err() {
+            db.create("c", json!({"vectors": {"v": {"size": 1, "distance": "Dot"}}})).unwrap();
+        }
+        db
+    }
+
+    type Stored = (Map<String, Value>, Vec<(String, Vector)>);
+
+    fn contents(db: &Db) -> BTreeMap<PointId, Stored> {
+        let c = db.find("c").unwrap();
+        let parts = c.read();
+        let inner = parts.settings();
+        let all = inner.scan(None, None).map(|s| inner.point(s));
+        all.map(|p| (p.id, (p.payload, p.vectors))).collect()
+    }
+
+    fn by(db: &Db, id: u64) -> Option<u64> {
+        contents(db).get(&PointId::Num(id)).map(|p| p.0["by"].as_u64().unwrap())
+    }
+
+    fn on_the_way(db: &Db) -> usize {
+        db.on_the_way.load(SeqCst)
+    }
+
+    #[test]
+    fn writes_of_one_collection_share_a_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
+        std::thread::scope(|s| {
+            let db = &db;
+            let mut all = vec![s.spawn(move || put(db, &[0], 0))];
+            storage.begins(1);
+            all.extend((1..=20).map(|n| s.spawn(move || put(db, &[n % 4, 100 + n], n))));
+            until("they wait for each other", || c.gate.handed() == 21);
+            assert!(contents(db).is_empty(), "nothing is durable yet");
+            assert!(on_the_way(db) > 21 * 100);
+            storage.allow(2);
+            all.into_iter().for_each(|t| drop(t.join().unwrap().unwrap()));
+        });
+        assert_eq!((storage.begun.load(SeqCst), on_the_way(&db)), (2, 0));
+        let seen = contents(&db);
+        assert_eq!(seen.len(), 24);
+        drop((c, db));
+        assert_eq!(contents(&opened(dir.path())), seen);
+    }
+
+    /// Each of these changes finds a point that is not visible yet when it arrives.
+    #[test]
+    fn a_change_that_depends_on_others_sees_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let storage = Storage::of(&db);
+        let old = json!({"must": [{"key": "by", "match": {"value": 1}}]});
+        let point = |by: u64| json!([{"id": 7, "vector": {}, "payload": {"by": by}}]);
+        let ids = json!([7]);
+        let cases = [
+            ("POST", "/payload", json!({"payload": {"x": 1}, "points": ids}), Some(json!({"by": 1, "x": 1}))),
+            ("POST", "/payload", json!({"payload": {"x": 1}, "filter": old}), Some(json!({"by": 1, "x": 1}))),
+            ("PUT", "/payload", json!({"payload": {"x": 1}, "points": ids}), Some(json!({"x": 1}))),
+            ("POST", "/payload/delete", json!({"keys": ["by"], "points": ids}), Some(json!({}))),
+            ("POST", "/payload/clear", json!({"points": ids}), Some(json!({}))),
+            ("POST", "/delete", json!({"points": ids}), None),
+            ("POST", "/delete", json!({"filter": old}), None),
+            ("PUT", "/vectors", json!({"points": [{"id": 7, "vector": {"v": [5.0]}}]}), Some(json!({"by": 1}))),
+            ("PUT", "", json!({"points": point(2), "update_mode": "update_only"}), Some(json!({"by": 2}))),
+            ("PUT", "", json!({"points": point(2), "update_filter": old}), Some(json!({"by": 2}))),
+            ("PUT", "", json!({"points": point(2), "update_mode": "insert_only"}), Some(json!({"by": 1}))),
+        ];
+        let mut syncs = 0;
+        for (method, path, body, want) in cases {
+            let name = format!("{method} {path} {body}");
+            std::thread::scope(|s| {
+                let db = &db;
+                let first = s.spawn(move || put(db, &[7], 1));
+                storage.begins(syncs + 1);
+                let second = s.spawn(move || send(db, method, &format!("collections/c/points{path}"), body));
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!second.is_finished(), "{name}: the answer came before the point was there");
+                // The first one, and the second one if it changes something.
+                storage.allow(2);
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+            let found = contents(&db).remove(&PointId::Num(7));
+            assert_eq!(found.as_ref().map(|p| Value::Object(p.0.clone())), want, "{name}");
+            assert_eq!(found.is_some_and(|p| !p.1.is_empty()), path == "/vectors", "{name}");
+            // The next case begins without the point.
+            storage.allow(100);
+            send(&db, "POST", "collections/c/points/delete", json!({"points": ids})).unwrap();
+            syncs = storage.begun.load(SeqCst);
+            storage.allowed.store(syncs, SeqCst);
+        }
+    }
+
+    /// Ten writes share a sync that fails, and so much of them is in the file.
+    fn fails_together(part: usize, of: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
+        storage.allow(1);
+        put(&db, &[0], 100).unwrap();
+        std::thread::scope(|s| {
+            let db = &db;
+            let durable = s.spawn(move || put(db, &[1], 101));
+            storage.begins(2);
+            let all: Vec<_> = (0..10).map(|n| s.spawn(move || put(db, &[0, 10 + n], n))).collect();
+            until("they wait for each other", || c.gate.handed() == 12);
+            storage.allow(1);
+            storage.begins(3);
+            durable.join().unwrap().unwrap();
+            let (log, start) = db.status().unwrap().at();
+            let log = dir.path().join(log);
+            *storage.fault.lock() = Some(Box::new(move || {
+                let log = std::fs::OpenOptions::new().write(true).open(log)?;
+                let added = log.metadata()?.len() - start;
+                log.set_len(start + added * part as u64 / of as u64)?;
+                Err(std::io::Error::other("on purpose"))
+            }));
+            storage.allow(100);
+            for t in all {
+                let r = t.join().unwrap();
+                assert!(matches!(r, Err(ApiError::Storage(Error::Io(_)))), "{r:?}");
+            }
+        });
+        assert!(matches!(put(&db, &[2], 102), Err(ApiError::Storage(Error::Stopped(_)))));
+        assert_eq!((contents(&db).len(), by(&db, 0), by(&db, 1)), (2, Some(100), Some(101)));
+        assert_eq!(on_the_way(&db), 0);
+        // Nobody waits for ever after a failure.
+        drop(c.gate.quiet());
+        drop((c, db));
+        let db = opened(dir.path());
+        let there: Vec<u64> = (0..10).filter(|n| by(&db, 10 + n) == Some(*n)).collect();
+        assert_eq!(there.len(), 10 * part / of);
+        assert_eq!(by(&db, 1), Some(101));
+        let last = by(&db, 0).unwrap();
+        assert!(if there.is_empty() { last == 100 } else { there.contains(&last) }, "{last}: {there:?}");
+    }
+
+    #[test]
+    fn a_sync_that_fails_takes_all_of_its_writes_with_it() {
+        for part in [0, 1, 4, 9, 10] {
+            fails_together(part, 10);
+        }
+    }
+
+    #[test]
+    fn a_new_leader_during_a_sync_ends_all_of_its_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
+        storage.allow(1);
+        put(&db, &[0], 100).unwrap();
+        let next = Arc::new(Mutex::new(None));
+        std::thread::scope(|s| {
+            let db = &db;
+            let mut all = vec![s.spawn(move || put(db, &[0, 10], 0))];
+            storage.begins(2);
+            all.extend((1..5).map(|n| s.spawn(move || put(db, &[0, 10 + n], n))));
+            until("they wait for each other", || c.gate.handed() == 6);
+            let (dir, next) = (dir.path().to_path_buf(), next.clone());
+            *storage.fault.lock() = Some(Box::new(move || {
+                *next.lock() = Some(Engine::open(dir, Options::default()));
+                Ok(())
+            }));
+            storage.allow(100);
+            for t in all {
+                let r = t.join().unwrap();
+                assert!(matches!(r, Err(ApiError::Storage(Error::Fenced))), "{r:?}");
+            }
+        });
+        assert_eq!((contents(&db).len(), by(&db, 0)), (1, Some(100)));
+        // The first of them was in the log when the next leader read it, the others came later.
+        let next = next.lock().take().unwrap().unwrap();
+        let there = |id| next.get(&point_key(c.number, PointId::Num(id))).is_some();
+        assert_eq!([0, 10, 11, 12, 13, 14].map(there), [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_collection_is_deleted_with_the_writes_on_their_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let (storage, c) = (Storage::of(&db), db.find("c").unwrap());
+        std::thread::scope(|s| {
+            let db = &db;
+            let all: Vec<_> = (0..5).map(|n| s.spawn(move || put(db, &[n], n))).collect();
+            until("they wait for each other", || c.gate.handed() == 5);
+            let gone = s.spawn(move || db.delete("c"));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!gone.is_finished() && db.find("c").is_ok());
+            storage.allow(100);
+            all.into_iter().for_each(|t| drop(t.join().unwrap().unwrap()));
+            assert!(gone.join().unwrap().unwrap());
+        });
+        // Somebody who found the collection before.
+        assert!(c.gate.is_closed() && matches!(db.lock(&c, "c"), Err(ApiError::NotFound(_))));
+        drop((c, db));
+        let engine = Engine::open(dir.path(), Options::default()).unwrap();
+        let left: Vec<_> = engine.take_values().into_keys().filter(|k| k.starts_with(b"p/")).collect();
+        assert!(left.is_empty(), "{} points stay in the files", left.len());
+    }
 
     /// Searches that begin while the indexer waits behind a long one.
     #[test]
