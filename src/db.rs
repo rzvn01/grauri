@@ -1606,7 +1606,6 @@ impl Db {
         ops.push(Op::Delete(format!("{META}{name}").into()));
         ops.push(Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap()));
         let _kept = self.write(ops)?;
-        crash_point("deleted-before-visible");
         quiet.close();
         *self.aliases.write() = aliases;
         self.collections.write().remove(name);
@@ -1845,6 +1844,7 @@ impl Db {
             }
         }
         let _kept = self.write(vec![Op::Put(ALIASES.into(), serde_json::to_vec(&aliases).unwrap())])?;
+        crash_point("aliases-before-visible");
         *self.aliases.write() = aliases;
         Ok(())
     }
@@ -2557,51 +2557,50 @@ mod tests {
         (Db::join(dir, ha.clone(), name).unwrap(), ha)
     }
 
-    /// The deletion is durable, but its thread stands still. Meanwhile the lead is handed over,
-    /// and the next leader makes a collection with the same name.
+    /// New aliases are durable, but their thread stands still. Meanwhile the lead is handed over,
+    /// and the next leader stores more of them.
     #[test]
-    fn a_late_deletion_does_not_meet_the_next_collection() {
+    fn a_late_change_does_not_undo_what_the_next_leader_stored() {
         let dir = tempfile::tempdir().unwrap();
         let ((a, first), (b, second)) = (joined(dir.path(), "a"), joined(dir.path(), "b"));
         a.create("c", json!({"vectors": {}})).unwrap();
-        put(&a, &[1, 2, 3], 1).unwrap();
+        let add = |db: &Db, name: &str| {
+            db.change_aliases(&json!([{"create_alias": {"alias_name": name, "collection_name": "c"}}]))
+                .unwrap()
+        };
         let (reached, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (db, here, on) = (a.clone(), reached.clone(), go.clone());
-        let deletes = std::thread::spawn(move || {
-            fsio::tests::stand_still("deleted-before-visible", move || {
+        let late = std::thread::spawn(move || {
+            fsio::tests::stand_still("aliases-before-visible", move || {
                 here.store(true, SeqCst);
                 until("nobody goes on", || on.load(SeqCst));
             });
-            db.delete("c").unwrap()
+            add(&db, "one")
         });
-        until("nothing is deleted", || reached.load(SeqCst));
+        until("nothing is stored", || reached.load(SeqCst));
         first.step_down();
         std::thread::sleep(Duration::from_millis(500));
-        let again = || {
-            until("the other one does not lead", || b.leads_now() && b.find("c").is_err());
-            b.create("c", json!({"vectors": {}})).unwrap();
-            put(&b, &[4, 5], 2).unwrap();
+        let next = || {
+            until("the other one does not lead", || b.leads_now() && b.aliases().contains_key("one"));
+            add(&b, "two");
+            std::thread::sleep(Duration::from_millis(200));
         };
         // It must not lead yet. If it does, the rest of the test shows what gets lost.
         let early = b.leads_now();
         if early {
-            again();
-            std::thread::sleep(Duration::from_millis(200));
+            next();
         }
         go.store(true, SeqCst);
-        assert!(deletes.join().unwrap());
+        late.join().unwrap();
         if !early {
-            again();
+            next();
         }
-        std::thread::sleep(Duration::from_millis(200));
         first.step_up();
         second.step_down();
         until("the first one does not lead again", || a.leads_now());
-        put(&a, &[6], 3).unwrap();
-        assert_eq!([4, 5, 6].map(|id| by(&a, id)), [Some(2), Some(2), Some(3)]);
-        let seen = contents(&a);
+        add(&a, "three");
         let last = Db::open(dir.path()).unwrap();
-        assert_eq!(contents(&last), seen, "points of the next collection are lost");
+        assert_eq!(last.aliases().into_keys().collect::<Vec<_>>(), ["one", "three", "two"]);
     }
 
     #[test]
