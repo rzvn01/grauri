@@ -81,7 +81,10 @@ for i in range(0, 14000, 1000):
     c.upsert("big", m.Batch(ids=list(range(i, i + 1000)), vectors=[[float(i + k)] + [0.5] * 767 for k in range(1000)]), wait=True)
 c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="many", alias_name="live"))])
 
-code, first = ask(7800)
+# On a slow computer, the backup after the start may still be running.
+while (r := ask(7800))[1] == "a backup is running":
+    time.sleep(0.5)
+code, first = r
 assert code == 200 and first["uploaded"] == first["size"] > 40_000_000, first
 assert first["collections"] == {"many": 1500, "empty": 0, "a": 0, "b": 0, "big": 14000}
 assert time.time() - metric(7800, "last_success_timestamp_seconds") < 60 and metric(7800, "failures_total") == 0

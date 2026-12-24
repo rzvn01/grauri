@@ -63,6 +63,7 @@ try:
     while (r := call("PUT", P + "/points?wait=true", batch(n)))[0] == 200:
         n += 1
     print("first refusal after", n, "batches:", r)
+    assert n > 100 and r[0] == 507, "refused before the disk was full"
     for port in ports:
         time.sleep(1.1)
         begin = time.time()
