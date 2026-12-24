@@ -8,7 +8,7 @@ NFS differs from a local disk in three ways: writes can be lost between the clie
 
 1. A write goes to an append-only log and is synced. Writes that arrive together are synced together.
 2. After the sync, Grauri reads the file `OWNER` again, directly from the server: a copy in the memory of the NFS client can be outdated. If another instance has taken over, the write is refused and the process stops. Only then is the write acknowledged.
-3. When the log reaches 64 MiB, its changes are written as an immutable, sorted segment. Segments of similar size are merged.
+3. When the log reaches 64 MiB, its changes are written as an immutable, sorted segment. Segments of similar size are merged in the background while writes go on; the result then takes their place in one step.
 4. A manifest lists the current segments and the log. Each version is created with a hard link, which fails on the server if that version exists, so two instances can never both publish. The versions before the last eight are removed, so an instance that publishes also checks that no later version exists. Otherwise one that stood still for long could publish an old version again.
 
 At start, an instance claims the directory with a new manifest version, writes its token to `OWNER` and then reads the log. Everything the previous instance acknowledged was synced before, so it is found.

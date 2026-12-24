@@ -16,10 +16,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -88,7 +88,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Options {
     /// Log size that triggers writing a segment.
     pub flush_bytes: u64,
-    /// Segment count that triggers a merge into one.
+    /// More segments than this are always merged.
     pub max_segments: usize,
     /// Upper bound for the data synced together.
     pub group_bytes: usize,
@@ -414,7 +414,24 @@ pub struct Writer {
     status: Arc<Status>,
     /// Files to remove once nobody reads them.
     unused: Vec<String>,
+    merge: Option<Merge>,
+    /// The segments have changed, or a merge was not possible: look again at this time.
+    look: Option<Instant>,
 }
+
+/// Segments that are being joined into a new one while writes go on. Segments never change, so
+/// that needs no lock. The writer replaces them when the new one is complete.
+struct Merge {
+    name: String,
+    from: Vec<String>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Result<()>>,
+}
+
+/// Without a limit, writes that are quicker than the merges could pile up segments.
+const MOST_SEGMENTS: usize = 64;
+/// A merge that failed is tried again after this time.
+const AGAIN: Duration = Duration::from_secs(30);
 
 impl Writer {
     fn open(
@@ -488,6 +505,8 @@ impl Writer {
             delta,
             next_file: 1,
             failed: None,
+            merge: None,
+            look: Some(Instant::now()),
         };
         // Serving starts only if this second commit wins as well.
         w.rotate(first_log, end, false)?;
@@ -497,7 +516,7 @@ impl Writer {
 
     fn run(mut self, rx: Receiver<Msg>, state: Arc<RwLock<Option<Map>>>) -> Writer {
         let mut held = None;
-        while let Some(msg) = held.take().or_else(|| rx.recv().ok()) {
+        while let Some(msg) = held.take().or_else(|| self.wait(&rx)) {
             let (first, done) = match msg {
                 Msg::Freeze(done) => {
                     self.status.pins.fetch_add(1, Ordering::SeqCst);
@@ -572,7 +591,122 @@ impl Writer {
                 memory::give_back();
             }
         }
+        self.end_merge(false);
         self
+    }
+
+    /// The next message. Takes care of merges meanwhile.
+    fn wait(&mut self, rx: &Receiver<Msg>) -> Option<Msg> {
+        loop {
+            self.care();
+            if self.merge.is_none() && self.look.is_none() {
+                return rx.recv().ok();
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(msg) => return Some(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    /// Publishes a merge that is complete, and starts the next one.
+    fn care(&mut self) {
+        if self.failed.is_some() {
+            self.end_merge(false);
+            self.look = None;
+            return;
+        }
+        if let Some(m) = self.merge.take_if(|m| m.thread.is_finished()) {
+            let done = m.thread.join().unwrap_or_else(|_| Err(Error::Io("the merge ended early".into())));
+            match done {
+                Ok(()) => drop(self.guarded(|w| w.replace(m.from, m.name))),
+                // Damage has to be known as soon as possible, so it stops the writes.
+                Err(e @ Error::Corrupt(_)) => drop(self.guarded(|_| Err(e))),
+                Err(e) => {
+                    if self.guarded(|w| w.check_owner()).is_ok() {
+                        eprintln!("merging files: {e}; trying again later");
+                    }
+                    self.look = Some(Instant::now() + AGAIN);
+                }
+            }
+        }
+        if self.failed.is_none() && self.merge.is_none() && self.look.is_some_and(|at| at <= Instant::now()) {
+            self.look = match self.begin_merge() {
+                Ok(true) => None,
+                // There is no room, or the files cannot be looked at.
+                Ok(false) | Err(_) => Some(Instant::now() + AGAIN),
+            };
+        }
+    }
+
+    /// Starts to join the newest segments if there are many of similar size. False if that has
+    /// to wait.
+    fn begin_merge(&mut self) -> Result<bool> {
+        let all = &self.manifest.segments;
+        let mut sizes = Vec::new();
+        for name in all {
+            sizes.push(fs::metadata(self.dir.join(name))?.len());
+        }
+        let Some(from) = merge_from(&sizes, self.options.max_segments) else { return Ok(true) };
+        let size = sizes[from..].iter().sum::<u64>();
+        // Old and new files exist side by side until the end.
+        if size + size / 8 > fsio::room(&self.dir)?.0 {
+            return Ok(false);
+        }
+        let from_start = from == 0;
+        let from = all[from..].to_vec();
+        let name = self.new_name("seg");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (dir, to, parts, halt) = (self.dir.clone(), name.clone(), from.clone(), stop.clone());
+        let work = move || {
+            #[cfg(test)]
+            tests::pause(&halt);
+            let file = dir.join(&to);
+            let mut out = SegmentWriter::create(&dir, &to)?;
+            let done = merged(&dir, &parts, &Delta::new(), &mut |k, v| {
+                if halt.load(Ordering::Relaxed) {
+                    return Err(Error::Stopped("the merge is not needed".into()));
+                }
+                match v {
+                    // Deletions matter only while an older segment can hold the key.
+                    None if from_start => Ok(()),
+                    v => out.add(k, v),
+                }
+            });
+            let done = done.and_then(|()| out.finish());
+            if done.is_err() || halt.load(Ordering::Relaxed) {
+                // No manifest will name it.
+                let _ = fs::remove_file(file);
+            }
+            done
+        };
+        let thread = std::thread::Builder::new().name("merge".into()).spawn(work)?;
+        self.merge = Some(Merge { name, from, stop, thread });
+        Ok(true)
+    }
+
+    /// Publishes a manifest with `name` in place of the segments that it was made from.
+    fn replace(&mut self, from: Vec<String>, name: String) -> Result<()> {
+        let mut next = self.manifest.clone();
+        let at = next.segments.windows(from.len()).position(|w| *w == from[..]);
+        let at = at.ok_or_else(|| Error::Io("the merged files are not in use".into()))?;
+        next.segments.splice(at..at + from.len(), [name]);
+        fsio::sync_dir(&self.dir)?;
+        crash_point("merged-before-commit");
+        self.publish(next, from, false)
+    }
+
+    /// Gives up a merge. It may still be syncing its file, which nobody has to wait for unless
+    /// the room is needed.
+    fn end_merge(&mut self, wait: bool) {
+        if let Some(m) = self.merge.take() {
+            m.stop.store(true, Ordering::Relaxed);
+            if wait {
+                let _ = m.thread.join();
+            }
+            self.look = Some(Instant::now());
+        }
     }
 
     /// After any failure the state of the file is unknown, so nothing more is
@@ -654,6 +788,12 @@ impl Writer {
         t.logs.iter().map(|l| l.name.clone()).collect()
     }
 
+    /// Logs that must stay because they were not copied to the backup storage.
+    fn held_logs(&self) -> Vec<String> {
+        let trail = self.status.trail.lock().unwrap();
+        trail.iter().flat_map(|t| &t.logs).map(|l| l.name.clone()).collect()
+    }
+
     fn check_owner(&self) -> Result<()> {
         let (path, token) = (self.dir.join("OWNER"), self.manifest.token.as_bytes());
         // Giving up is final, so that needs the thorough way of reading.
@@ -674,6 +814,7 @@ impl Writer {
 
     /// Writes everything into one segment without what was deleted, if that fits.
     fn tidy(&mut self) -> Result<()> {
+        self.end_merge(true);
         let mut need = 0;
         merged(&self.dir, &self.manifest.segments, &self.delta, &mut |k, v| {
             need += v.map_or(0, |v| k.len() + v.len() + 64) as u64;
@@ -704,39 +845,49 @@ impl Writer {
         let mut obsolete: Vec<String> = next.before.drain(..extra).map(|b| b.0).collect();
         if all || !self.delta.is_empty() {
             let name = self.new_name("seg");
-            let from = if all { 0 } else { self.merge_from(&next.segments)? };
-            if from < next.segments.len() {
-                let mut out = SegmentWriter::create(&self.dir, &name)?;
-                // Deletions matter only while an older segment can hold the key.
-                merged(&self.dir, &next.segments[from..], &self.delta, &mut |k, v| match v {
-                    None if from == 0 => Ok(()),
+            let mut out = SegmentWriter::create(&self.dir, &name)?;
+            if all {
+                merged(&self.dir, &next.segments, &self.delta, &mut |k, v| match v {
+                    None => Ok(()),
                     v => out.add(k, v),
                 })?;
-                out.finish()?;
-                obsolete.extend(next.segments.drain(from..));
+                obsolete.append(&mut next.segments);
             } else {
-                let mut out = SegmentWriter::create(&self.dir, &name)?;
+                // Merges go on beside the writes, see `Merge`.
                 for (k, v) in &self.delta {
                     out.add(k.clone(), v.clone())?;
                 }
-                out.finish()?;
             }
+            out.finish()?;
             next.segments.push(name);
         }
         fsio::sync_dir(&self.dir)?;
         crash_point("files-before-commit");
+        self.publish(next, obsolete, true)?;
+        while self.merge.is_some() && self.manifest.segments.len() > MOST_SEGMENTS {
+            std::thread::sleep(Duration::from_millis(20));
+            self.care();
+        }
+        Ok(())
+    }
+
+    /// Makes `next` the present state. `rotated` if it has a new log.
+    fn publish(&mut self, mut next: Manifest, mut obsolete: Vec<String>, rotated: bool) -> Result<()> {
         next.version += 1;
         if !commit(&self.dir, &next)? {
             return Err(Error::Fenced);
         }
         self.manifest = next;
-        self.delta.clear();
+        if rotated {
+            self.delta.clear();
+        }
         self.check_owner()?;
         *self.status.at.lock().unwrap() = (self.manifest.log.clone().unwrap_or_default(), self.log_len);
         self.status.version.store(self.manifest.version, Ordering::SeqCst);
         crash_point("committed-before-cleanup");
         self.unused.append(&mut obsolete);
-        let held = self.follow_trail();
+        let held = if rotated { self.follow_trail() } else { self.held_logs() };
+        self.look = Some(Instant::now());
         if self.status.pins.load(Ordering::SeqCst) == 0 {
             let all = std::mem::take(&mut self.unused);
             let (stay, gone): (Vec<_>, Vec<_>) = all.into_iter().partition(|n| held.contains(n));
@@ -749,32 +900,6 @@ impl Writer {
             let _ = fs::remove_file(self.dir.join(manifest_name(old)));
         }
         Ok(())
-    }
-
-    /// Index of the first segment to merge with the pending changes. Merging only
-    /// newer segments of similar size keeps large old ones from being rewritten.
-    fn merge_from(&self, segments: &[String]) -> Result<usize> {
-        let mut size: usize = self.delta.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len)).sum();
-        let mut from = segments.len();
-        while from > 0 {
-            let older = fs::metadata(self.dir.join(&segments[from - 1]))?.len() as usize;
-            if older > size.saturating_mul(2) {
-                break;
-            }
-            size += older;
-            from -= 1;
-        }
-        // Old and new files exist side by side until the end. Without room for that, more
-        // segments are better than a failure.
-        if (size + size / 8) as u64 > fsio::room(&self.dir)?.0 {
-            return Ok(segments.len());
-        }
-        let full = segments.len() >= self.options.max_segments;
-        Ok(match segments.len() - from {
-            _ if full => from.min(segments.len() - 1),
-            0..=2 => segments.len(),
-            _ => from,
-        })
     }
 
     /// Only files from earlier owners are candidates, so a stalled cleanup can
@@ -808,6 +933,22 @@ impl Writer {
         self.next_file += 1;
         format!("{kind}-{:020}-{n:010}", self.manifest.epoch)
     }
+}
+
+/// Index of the first segment to merge, up to the newest one. Merging only newer segments of
+/// similar size keeps large old ones from being written again and again.
+fn merge_from(sizes: &[u64], most: usize) -> Option<usize> {
+    let mut from = sizes.len().checked_sub(1)?;
+    let mut size = sizes[from];
+    while from > 0 && sizes[from - 1] <= size.saturating_mul(2) {
+        from -= 1;
+        size += sizes[from];
+    }
+    if sizes.len() > most.max(1) {
+        from = from.min(sizes.len() - 2);
+    }
+    let few = if sizes.len() > most.max(1) { 2 } else { 4 };
+    (sizes.len() - from >= few).then_some(from)
 }
 
 fn manifest_name(version: u64) -> String {
@@ -1110,6 +1251,126 @@ fn ops_size(ops: &[Op]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a merge waits before it begins, in ms.
+    static PAUSE: AtomicU64 = AtomicU64::new(0);
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    pub fn pause(stop: &AtomicBool) {
+        let end = Instant::now() + Duration::from_millis(PAUSE.load(Ordering::SeqCst));
+        while Instant::now() < end && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn segments(dir: &Path) -> Vec<String> {
+        read_manifest(dir, None).unwrap().unwrap().segments
+    }
+
+    /// Four segments of the same size, which are merged.
+    fn four(e: &Engine, from: u32) {
+        for n in from..from + 4 {
+            let ops = (0..100u32).map(|k| Op::Put((n * 60 + k).to_be_bytes().into(), n.to_be_bytes().into()));
+            e.write(ops.chain([Op::Delete(n.to_be_bytes().into())]).collect()).unwrap();
+            e.flush().unwrap();
+        }
+    }
+
+    fn until(what: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            assert!(Instant::now() < end, "takes too long");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn writes_go_on_while_segments_are_merged() {
+        let _one = ONE_AT_A_TIME.lock();
+        let dir = tempfile::tempdir().unwrap();
+        PAUSE.store(1500, Ordering::SeqCst);
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        let start = Instant::now();
+        four(&e, 0);
+        // The merge waits. Deletions and new values that come meanwhile must win over it.
+        e.write(vec![Op::Delete(70u32.to_be_bytes().into()), Op::Put(b"new".into(), b"1".into())]).unwrap();
+        e.flush().unwrap();
+        e.write(vec![Op::Put(b"log".into(), b"1".into())]).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(1400), "a write waited for the merge");
+        assert_eq!(segments(dir.path()).len(), 5);
+        until(|| segments(dir.path()).len() == 2);
+        PAUSE.store(0, Ordering::SeqCst);
+        let want = e.take_values();
+        drop(e);
+        let mut found = Map::new();
+        let again = Engine::open_with(dir.path(), Options::default(), &mut |k, v| {
+            found.insert(k, v);
+            Ok(())
+        });
+        assert!(again.is_ok() && found == want && !found.contains_key(&70u32.to_be_bytes()[..]));
+        assert!(found.contains_key(&b"new"[..]) && found.contains_key(&b"log"[..]));
+    }
+
+    #[test]
+    fn a_merge_ends_with_the_engine_and_leaves_nothing() {
+        let _one = ONE_AT_A_TIME.lock();
+        let dir = tempfile::tempdir().unwrap();
+        PAUSE.store(60_000, Ordering::SeqCst);
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        four(&e, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        // Everything anew: that needs the room of the merge.
+        e.tidy().unwrap();
+        assert_eq!(segments(dir.path()).len(), 1);
+        four(&e, 9);
+        drop(e);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        PAUSE.store(0, Ordering::SeqCst);
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        until(|| {
+            let there =
+                fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+            let there: std::collections::BTreeSet<_> = there.filter(|n| n.starts_with("seg-")).collect();
+            there == segments(dir.path()).into_iter().collect()
+        });
+        assert_eq!(e.get(&(9u32 * 60 + 99).to_be_bytes()), Some(10u32.to_be_bytes().into()));
+    }
+
+    #[test]
+    fn a_merge_of_a_replaced_leader_changes_nothing() {
+        let _one = ONE_AT_A_TIME.lock();
+        let dir = tempfile::tempdir().unwrap();
+        PAUSE.store(500, Ordering::SeqCst);
+        let old = Engine::open(dir.path(), Options::default()).unwrap();
+        four(&old, 0);
+        std::thread::sleep(Duration::from_millis(100));
+        PAUSE.store(60_000, Ordering::SeqCst);
+        let new = Engine::open(dir.path(), Options::default()).unwrap();
+        let before = segments(dir.path());
+        until(|| old.status().failed());
+        assert_eq!(segments(dir.path()), before);
+        new.write(vec![Op::Put(b"x".into(), b"1".into())]).unwrap();
+        PAUSE.store(0, Ordering::SeqCst);
+        assert_eq!(old.write(vec![]).unwrap_err().to_string(), Error::Fenced.to_string());
+    }
+
+    #[test]
+    fn segments_of_similar_size_are_merged() {
+        for (sizes, most, want) in [
+            (&[][..], 8, None),
+            (&[64, 64, 64], 8, None),
+            (&[64, 64, 64, 64], 8, Some(0)),
+            (&[900, 64, 64, 64, 64], 8, Some(1)),
+            // Old ones that are much larger stay, until there are too many.
+            (&[90_000, 9000, 900, 64], 8, None),
+            (&[90_000, 9000, 900, 64], 3, Some(2)),
+            (&[64, 64], 1, Some(0)),
+            (&[64], 0, None),
+        ] {
+            assert_eq!(merge_from(sizes, most), want, "{sizes:?}");
+        }
+    }
 
     #[test]
     fn a_removed_version_cannot_be_published_again() {

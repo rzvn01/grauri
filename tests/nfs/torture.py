@@ -21,7 +21,7 @@ ROOTS = os.environ.get("GRAURI_ROOTS", "/mnt/node1,/mnt/node2").split(",")
 ROOTS = (ROOTS * 2)[:2]
 POINTS = ["claimed", "owner-written", "manifest-before-link", "manifest-after-link",
           "log-half-written", "log-before-sync", "log-after-sync", "segment-half-written",
-          "files-before-commit", "committed-before-cleanup"]
+          "files-before-commit", "committed-before-cleanup", "merged-before-commit"]
 failures, rounds, acked_total, lock, writers = [], 0, 0, threading.Lock(), []
 
 
