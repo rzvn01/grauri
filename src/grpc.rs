@@ -75,7 +75,10 @@ impl Service {
         let work = move || {
             let _turn = turn;
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            let done = limits::run(reads, || api::handle(&db, &who, method, &path, &args, body));
+            // Large requests may have to begin again, so what they ask for is kept.
+            let mut body = Some(body);
+            let mut ask = || if reads { body.clone() } else { body.take() }.unwrap_or_default();
+            let done = limits::run_patiently(reads, || api::handle(&db, &who, method, &path, &args, ask()));
             memory::done(need);
             done
         };

@@ -517,7 +517,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         drop(bytes);
         let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let (v, held) = limits::run(reads, || api::handle(&work.db, &who, &method, &parts, &args, body));
+        // Large requests may have to begin again, so what they ask for is kept.
+        let mut body = Some(body);
+        let mut ask = || if reads { body.clone() } else { body.take() }.unwrap_or_default();
+        let (v, held) =
+            limits::run_patiently(reads, || api::handle(&work.db, &who, &method, &parts, &args, ask()));
         memory::done(need);
         Ok((v?, held))
     });

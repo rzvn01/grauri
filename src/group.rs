@@ -171,13 +171,25 @@ impl Group {
             log::replace(&own, "member", &serde_json::to_vec(&volume).expect("it is valid json"))?;
         }
         // The engine notices a second process, but the common log would be damaged before.
-        let lock = std::fs::File::open(&file)?;
-        let end = Instant::now() + Duration::from_secs(30);
-        while lock.try_lock().is_err() {
-            if Instant::now() > end {
-                return Err(fail("another process uses this volume".into()));
+        // NFS only locks files that are open for writing.
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(&file)?;
+        // An NFS server keeps the lock of a computer that has died for a while.
+        let end = Instant::now() + Duration::from_secs(180);
+        let mut told = false;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(Error::Io(format!("the volume cannot be locked: {e}")));
+                }
+                Err(_) if Instant::now() > end => {
+                    return Err(fail("another process uses this volume".into()));
+                }
+                Err(_) if !std::mem::replace(&mut told, true) => {
+                    println!("waiting for another process that uses this volume");
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         let volume: Volume = serde_json::from_slice(&std::fs::read(&file)?)
             .map_err(|_| Error::Corrupt("group/member".into()))?;

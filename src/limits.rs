@@ -31,6 +31,8 @@ fn is_full(more: usize, first: &mut bool) -> bool {
     full && !*first
 }
 const BUSY: &str = "too many large answers at the same time; try again in a moment";
+/// Time for others to finish before a large answer is refused.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// Small answers do not count together.
 const SMALL: usize = 4 << 20;
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -98,6 +100,24 @@ pub fn at_most(limit: usize, bytes: usize) -> usize {
         return limit;
     }
     limit.min(ONE / bytes + 1)
+}
+
+/// The same, but if only the memory of others is in the way, this waits until they are done and
+/// begins again. Nothing is held meanwhile: whoever waited with the lock of a collection would
+/// hold up its changes, and with them everybody else.
+pub fn run_patiently<T>(reads: bool, mut f: impl FnMut() -> ApiResult<T>) -> (ApiResult<T>, Held) {
+    let end = Instant::now() + PATIENCE;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        let (done, held) = run(reads, &mut f);
+        let busy = matches!(&done, Err(ApiError::BadRequest(m)) if m == BUSY);
+        if !busy || Instant::now() + pause > end {
+            return (done, held);
+        }
+        drop(held);
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(200));
+    }
 }
 
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
@@ -365,6 +385,35 @@ mod tests {
         let v = [&[0x0a, 0x80, 0x0c][..], &numbers].concat();
         let text = [&[0x12, 40][..], &b"four words and more ".repeat(2)].concat();
         assert_eq!(fields(&framed(&[v, text].concat()), 1 << 20), (2, 384));
+    }
+
+    #[test]
+    fn large_answers_wait_for_each_other() {
+        let _alone = ALONE.lock();
+        let (all, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..24 {
+                s.spawn(|| {
+                    let (r, _held) = run_patiently(true, || {
+                        let _kept = borrow(100 << 20);
+                        most.fetch_max(all.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        all.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    });
+                    r.unwrap();
+                });
+            }
+        });
+        // Two fit, and the one that may always go on.
+        assert!(most.load(Ordering::SeqCst) <= 3);
+        // What is too large by itself is refused at once.
+        let begin = Instant::now();
+        let (r, _held) = run_patiently(true, || {
+            spend(ONE + 1);
+            Ok(())
+        });
+        assert!(r.is_err() && begin.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
