@@ -22,8 +22,24 @@ function Card({ title, line, children }: { title: string; line?: string; childre
   )
 }
 
-export function SignIn({ first }: { first: boolean }) {
-  const [withKey, setWithKey] = useState(first)
+const refusals: Record<string, string> = {
+  group: 'Your account works, but none of its groups may use this server. Ask an administrator.',
+  taken: 'Somebody else already has your user name here. Ask an administrator.',
+  disabled: 'Your account is disabled here. Ask an administrator.',
+  expired: 'This sign-in took too long or began in another browser. Try again.',
+  unreachable: 'The sign-in service does not answer. Try again in a moment.',
+}
+
+/** Why the way back from the sign-in service ended here. Taken out of the address at once. */
+const refused = (() => {
+  const word = new URLSearchParams(location.search).get('signin')
+  if (word === null) return ''
+  history.replaceState(null, '', location.pathname + location.hash)
+  return refusals[word] ?? 'Signing in did not work. The log of the server says why.'
+})()
+
+export function SignIn({ first, company }: { first: boolean; company: string | null }) {
+  const [withKey, setWithKey] = useState(first && !company)
   const enter = useMutation({ mutationFn: (body: object) => call('POST', '/auth/login', body), onSuccess: () => client.resetQueries() })
   const submit = (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -33,16 +49,22 @@ export function SignIn({ first }: { first: boolean }) {
   return (
     <Card title="Grauri" line={withKey ? (first ? 'There are no users yet. Sign in with the API key of the server, then add them.' : 'The API key of the server gives full access.') : 'Sign in to your workspace'}>
       <form className="sign" onSubmit={submit} key={String(withKey)}>
-        {enter.error && <p className="wrong" role="alert">{messageOf(enter.error)}</p>}
+        {(enter.error || refused) && <p className="wrong" role="alert">{enter.error ? messageOf(enter.error) : refused}</p>}
+        {company && !withKey && (
+          <>
+            <a className="go" href="../auth/company">Sign in with {company}</a>
+            <p className="or">or with a user name</p>
+          </>
+        )}
         {withKey ? (
           <label>API key<input name="key" type="password" autoComplete="off" required autoFocus /></label>
         ) : (
           <>
-            <label>User name<input name="username" autoComplete="username" required maxLength={64} autoFocus /></label>
+            <label>User name<input name="username" autoComplete="username" required maxLength={64} autoFocus={!company} /></label>
             <label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label>
           </>
         )}
-        <button className="go" aria-disabled={enter.isPending || undefined}>{enter.isPending ? 'Signing in …' : 'Sign in'}</button>
+        <button className={company && !withKey ? 'go second' : 'go'} aria-disabled={enter.isPending || undefined}>{enter.isPending ? 'Signing in …' : 'Sign in'}</button>
         <button type="button" className="other" onClick={() => { enter.reset(); setWithKey(!withKey) }}>{withKey ? 'Use a user name' : 'Use the API key'}</button>
       </form>
     </Card>

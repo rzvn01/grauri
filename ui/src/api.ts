@@ -1,8 +1,9 @@
 import { QueryClient, useQuery } from '@tanstack/react-query'
 
 export type Role = 'admin' | 'editor' | 'reader'
-export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean }
-export interface Session { user: Me | null; open: boolean; users: boolean }
+export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean; company: boolean }
+/** `company`: name of the accounts from the identity provider, if there is one. */
+export interface Session { user: Me | null; open: boolean; users: boolean; company: string | null }
 export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number; disk?: { free: number; size: number; reserve: number } | null }
 export interface DenseVector { size: number; distance: string; datatype?: string; multivector_config?: object | null; hnsw_config?: object; quantization_config?: object }
 export interface Collection {
@@ -21,7 +22,7 @@ export interface Snapshot { name: string; size: number; creation_time: string; o
 /** `moment` and `until`: every time between them can be restored. Backups of older versions do not have them. */
 export interface BackupEntry { name: string; size: number; collections: Record<string, number>; check: { time: string; result: string; problem: string | null } | null; moment?: string; until?: string }
 export interface Limits { role: Role; collections: string[] | null; documents: Record<string, unknown> }
-export interface Account extends Limits { username: string; name: string; disabled: boolean; mustChange: boolean; locked: boolean; created: number; lastLogin: number | null }
+export interface Account extends Limits { username: string; name: string; disabled: boolean; mustChange: boolean; locked: boolean; company: boolean; created: number; lastLogin: number | null }
 export interface ApiKey extends Limits { id: string; name: string; by: string; created: number; expires: number | null }
 
 export class SignedOutError extends Error {}

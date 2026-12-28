@@ -138,9 +138,13 @@ impl Keys {
 
 /// The session of a browser, as text.
 pub fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
+    cookie_of(headers, accounts::COOKIE)
+}
+
+pub fn cookie_of<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
     let all = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok());
     let mut parts = all.flat_map(|v| v.split(';')).filter_map(|p| p.trim().split_once('='));
-    parts.find(|(k, _)| *k == accounts::COOKIE).map(|(_, v)| v)
+    parts.find(|(k, _)| *k == name).map(|(_, v)| v)
 }
 
 /// Requests that only read are small. Their JSON needs many times its size in memory.

@@ -6,6 +6,7 @@ use axum::serve::ListenerExt;
 use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
 use grauri::accounts;
 use grauri::backup::{Backup, Plan};
+use grauri::company::{self, Company, Refused};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
@@ -57,6 +58,8 @@ struct App {
     /// Connections are encrypted by this server itself.
     tls: bool,
     limit: usize,
+    /// Signing in with an account of the company.
+    company: Option<Company>,
 }
 
 /// Values of JSON that may be in work at the same time.
@@ -136,13 +139,17 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
     if req.method() == "GET" && what == "me" {
         let me = person.map(|p| {
             json!({"username": p.username, "name": p.name, "role": p.role, "collections": p.collections,
-                "mustChange": p.must_change})
+                "mustChange": p.must_change, "company": p.company})
         });
+        let company = app.company.as_ref().map(|c| &c.settings.label);
         let any = !app.db.accounts.read().users.is_empty();
         return reply(
             StatusCode::OK,
-            &json!({"result": {"user": me, "open": open, "users": any}, "status": "ok"}),
+            &json!({"result": {"user": me, "open": open, "users": any, "company": company}, "status": "ok"}),
         );
+    }
+    if req.method() == "GET" && app.company.is_some() && ["company", "company/callback"].contains(&&*what) {
+        return with_company(app, req, what == "company").await;
     }
     if req.method() != "POST" || !req.headers().contains_key(PAGE) {
         return say(StatusCode::NOT_FOUND, "unknown path");
@@ -239,6 +246,116 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
         }
         _ => say(StatusCode::INTERNAL_SERVER_ERROR, "signing in failed, see the server log"),
     }
+}
+
+/// Sends a browser to the provider of the company, or lets in who comes back from there.
+async fn with_company(app: Arc<App>, req: Request<Body>, begin: bool) -> Response {
+    let c = app.company.as_ref().expect("checked by the caller");
+    let home = format!("{}/dashboard/", c.settings.url);
+    let secure = if home.starts_with("https:") { "; Secure" } else { "" };
+    // The way back begins at another site, and a strict cookie would stay at home.
+    let flow = |v: &str, seconds: u64| {
+        format!("{}={v}; Path=/; HttpOnly; SameSite=Lax; Max-Age={seconds}{secure}", company::COOKIE)
+    };
+    let go = |to: &str, cookies: &[String]| {
+        let mut r = (StatusCode::SEE_OTHER, [(header::CACHE_CONTROL, "no-store")]).into_response();
+        if let Ok(to) = to.parse() {
+            r.headers_mut().insert(header::LOCATION, to);
+        }
+        for c in cookies.iter().filter_map(|c| c.parse().ok()) {
+            r.headers_mut().append(header::SET_COOKIE, c);
+        }
+        r
+    };
+    let no = |why: Refused| {
+        eprintln!("sign-in with the company account: {}", why.1);
+        go(&format!("{home}?signin={}", why.0), &[flow("", 0)])
+    };
+    // Only the leader can store the account, and a code works only once.
+    if app.db.ha.as_ref().is_some_and(|h| !h.state().leading) {
+        return elsewhere("no");
+    }
+    let failed = |e: ApiError| match e {
+        ApiError::Standby => elsewhere("no"),
+        e => no(Refused("failed", format!("{e:?}"))),
+    };
+    if begin {
+        let work = app.clone();
+        let made = tokio::task::spawn_blocking(move || {
+            let db = &work.db;
+            if db.accounts.read().need_secret().is_some() {
+                db.change_accounts(|a| Ok(((), a.need_secret().unwrap_or_default())))?;
+            }
+            Ok(())
+        });
+        match made.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return failed(e),
+            Err(e) => return no(Refused("failed", e.to_string())),
+        }
+        return match c.begin().await {
+            Err(why) => no(why),
+            Ok((to, kept)) => match app.db.accounts.read().start_flow(&kept, company::PATIENCE) {
+                Ok(v) => go(&to, &[flow(&v, company::PATIENCE)]),
+                Err(e) => no(Refused("failed", format!("{e:?}"))),
+            },
+        };
+    }
+    let kept = grauri::access::cookie_of(req.headers(), company::COOKIE);
+    let kept = kept.and_then(|v| app.db.accounts.read().flow(v)).unwrap_or_default();
+    let plain = |s: &str| decode(&s.replace('+', " "));
+    let args = req.uri().query().unwrap_or("").split('&').filter_map(|p| p.split_once('='));
+    let args: Vec<(String, String)> = args.map(|(k, v)| (plain(k), plain(v))).collect();
+    let who = match c.finish(&args, &kept).await {
+        Ok(who) => who,
+        Err(why) => return no(why),
+    };
+    let work = app.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let entered = work.db.change_accounts(|a| Ok(a.enter(&who)))?;
+        Ok(match entered {
+            Ok(name) => Ok(work.db.accounts.read().start(&name)?),
+            Err(why) => Err(why),
+        })
+    });
+    match done.await {
+        Ok(Ok(Ok(session))) => {
+            let name = accounts::COOKIE;
+            let own = format!(
+                "{name}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+                accounts::SESSION
+            );
+            go(&home, &[own, flow("", 0)])
+        }
+        Ok(Ok(Err(why))) => no(why),
+        Ok(Err(e)) => failed(e),
+        Err(e) => no(Refused("failed", e.to_string())),
+    }
+}
+
+/// Settings for signing in with an account of the company.
+fn company_settings(with_key: bool) -> Option<Company> {
+    let issuer = env("GRAURI_OIDC_ISSUER")?;
+    if !with_key {
+        fail("GRAURI_OIDC_ISSUER needs a GRAURI_API_KEY", 2);
+    }
+    let need = |n: &str| env(n).unwrap_or_else(|| fail(format!("GRAURI_OIDC_ISSUER needs {n}"), 2));
+    let or = |n: &str, other: &str| env(n).unwrap_or_else(|| other.into());
+    let roles = company::roles_of(&need("GRAURI_OIDC_ROLES"));
+    let settings = company::Settings {
+        issuer,
+        client: need("GRAURI_OIDC_CLIENT_ID"),
+        secret: env("GRAURI_OIDC_CLIENT_SECRET"),
+        url: need("GRAURI_OIDC_URL"),
+        scopes: or("GRAURI_OIDC_SCOPES", "openid profile email"),
+        username: or("GRAURI_OIDC_USERNAME", "preferred_username"),
+        groups: or("GRAURI_OIDC_GROUPS", "groups"),
+        roles: roles.unwrap_or_else(|e| fail(format!("GRAURI_OIDC_ROLES: {e}"), 2)),
+        label: or("GRAURI_OIDC_LABEL", "company account"),
+        ca: env("GRAURI_OIDC_CA"),
+        proxy: env("GRAURI_OIDC_PROXY"),
+    };
+    Some(Company::new(settings).unwrap_or_else(|e| fail(format!("GRAURI_OIDC_*: {e}"), 2)))
 }
 
 /// Without an API key, any page in a browser could send requests to this server.
@@ -748,6 +865,7 @@ async fn run() {
         (Some(c), Some(k)) => Some(Tls::new(c.into(), k.into()).unwrap_or_else(|e| fail(e, 2))),
         _ => fail("GRAURI_TLS_CERT and GRAURI_TLS_KEY must be set together", 2),
     };
+    let company = company_settings(keys.full.is_some());
     let limit = match env("GRAURI_MAX_BODY_MB").map(|v| v.parse::<usize>()) {
         None => 64,
         Some(Ok(n)) if (1..=4096).contains(&n) => n,
@@ -841,7 +959,7 @@ async fn run() {
         }
         b.schedule(Arc::downgrade(&db));
     }
-    let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit });
+    let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit, company });
     memory::give_back();
     if let Some(limit) = memory::limit() {
         println!("{} of {} MB of memory are in use", memory::used() >> 20, limit >> 20);

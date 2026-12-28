@@ -18,6 +18,37 @@
     "imagePullSecrets": {"type": "array", "items": {"type": "object"}},
     "existingSecret": {"type": "string"},
     "tokens": {"type": "boolean"},
+    "oidc": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "issuer": {"type": "string", "pattern": "^(https://.+)?$"},
+        "clientId": {"type": "string"},
+        "existingSecret": {"type": "string"},
+        "secretKeyName": {"type": "string", "minLength": 1},
+        "url": {"type": "string", "pattern": "^(https://.+)?$"},
+        "roles": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {"enum": ["admin", "editor", "reader"]},
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["role"],
+                "properties": {"role": {"enum": ["admin", "editor", "reader"]}, "collections": {"type": "array", "minItems": 1, "items": {"type": "string"}}}
+              }
+            ]
+          }
+        },
+        "groups": {"type": "string", "minLength": 1},
+        "username": {"type": "string", "minLength": 1},
+        "scopes": {"type": "string", "pattern": "(^| )openid( |$)"},
+        "label": {"type": "string", "minLength": 1, "maxLength": 40},
+        "proxy": {"type": "string", "pattern": "^(http://.+)?$"},
+        "caConfigMap": {"type": "string"}
+      }
+    },
     "auth": {"type": "boolean"},
     "storage": {
       "type": "object",

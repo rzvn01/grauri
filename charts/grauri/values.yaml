@@ -16,6 +16,32 @@ existingSecret: ""
 auth: true
 # Also accept signed tokens (JWT) with rights for single collections.
 tokens: false
+# Sign in to the dashboard with an account of the company, through any provider of OpenID Connect.
+# Allow this address there: <url>/auth/company/callback
+oidc:
+  # Address of the provider, exactly as it names itself. Empty: only users of Grauri.
+  issuer: ""
+  clientId: ""
+  # Secret with the client secret, and the name of its entry. Empty for a client without one.
+  existingSecret: ""
+  secretKeyName: client-secret
+  # Address of Grauri in the browser, https://grauri.example.org
+  url: ""
+  # What the groups may do: admin, editor or reader, or an object with role and collections.
+  # Whoever is in none of them does not get in.
+  roles: {}
+    # db-admins: admin
+    # search-team: {role: reader, collections: [articles]}
+  # Claims with the groups and with the user name. Dots lead into objects: realm_access.roles
+  groups: groups
+  username: preferred_username
+  scopes: openid profile email
+  # The button says "Sign in with <label>".
+  label: company account
+  # http://server:port, if the provider is only reached through a proxy.
+  proxy: ""
+  # ConfigMap with ca.pem, for a provider with a certificate of a private authority.
+  caConfigMap: ""
 storage:
   size: 10Gi
   # Empty uses the default class of the cluster. NFS and block storage both work.

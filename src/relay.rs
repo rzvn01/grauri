@@ -114,6 +114,8 @@ impl Relay {
         let path = r.uri().path();
         path == "/users"
             || path.starts_with("/backups")
+            // A code of the provider works only once, and the account is stored.
+            || path.starts_with("/auth/company")
             || query.split('&').any(|p| p.starts_with("consistency="))
             || r.headers().contains_key(NEWEST)
     }

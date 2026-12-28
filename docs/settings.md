@@ -8,6 +8,17 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_API_KEY` | Secret, `api-key` | empty | Key for all requests, sent as `api-key` or `Authorization: Bearer`. Without it, everyone has full access |
 | `GRAURI_READ_ONLY_API_KEY` | Secret, `read-only-api-key` | empty | A second key that can search and read but not change anything. Needs `GRAURI_API_KEY` |
 | `GRAURI_TOKENS` | `tokens` | `false` | `true` also accepts signed tokens with rights for single collections, see [Security](../SECURITY.md#tokens). Needs `GRAURI_API_KEY` |
+| `GRAURI_OIDC_ISSUER` | `oidc.issuer` | empty | Turns on signing in to the dashboard with accounts of a company, see [Security](../SECURITY.md#accounts-of-a-company). The address of the OpenID Connect provider, exactly as it names itself. Needs `GRAURI_API_KEY` and the next three |
+| `GRAURI_OIDC_CLIENT_ID` | `oidc.clientId` | empty | Name of Grauri at the provider |
+| `GRAURI_OIDC_URL` | `oidc.url` | empty | Address of Grauri in the browser. The provider has to allow `<this address>/auth/company/callback` |
+| `GRAURI_OIDC_ROLES` | `oidc.roles` | empty | What the groups may do, as JSON: `{"admins": "admin", "team": {"role": "reader", "collections": ["docs"]}}` |
+| `GRAURI_OIDC_CLIENT_SECRET` | `oidc.existingSecret` | empty | Secret of the client. Empty for a public client |
+| `GRAURI_OIDC_GROUPS` | `oidc.groups` | `groups` | Claim of the ID token with the groups. Dots lead into objects: `realm_access.roles` |
+| `GRAURI_OIDC_USERNAME` | `oidc.username` | `preferred_username` | Claim with the user name. If it is missing, `email` is taken, then `sub` |
+| `GRAURI_OIDC_SCOPES` | `oidc.scopes` | `openid profile email` | What is asked for |
+| `GRAURI_OIDC_LABEL` | `oidc.label` | `company account` | The button says "Sign in with" and this |
+| `GRAURI_OIDC_PROXY` | `oidc.proxy` | empty | `http://server:port`, if the provider is only reached through a proxy |
+| `GRAURI_OIDC_CA` | `oidc.caConfigMap` | empty | Certificate authority of the provider (PEM), in addition to the public ones |
 | `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY` |
 | `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |

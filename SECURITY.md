@@ -22,6 +22,21 @@ Readers and editors can be limited to some collections. They then see nothing of
 - Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
 
+## Accounts of a company
+
+People can sign in to the dashboard with the account they have already, through any provider of OpenID Connect such as Keycloak or Microsoft Entra ID. The password stays at the provider. Set the variables that begin with `GRAURI_OIDC_` (Helm: `oidc`), see [Settings](docs/settings.md).
+
+1. Register Grauri at the provider as a web application with the authorization code flow, and allow the address `https://<your Grauri>/auth/company/callback`.
+2. Let the provider put the groups into the ID token. In Keycloak, add a mapper of the kind "Group Membership" to the client. In Entra ID, add the groups claim to the ID token; it contains the object IDs of the groups, not their names.
+3. Give each group a role in `GRAURI_OIDC_ROLES`.
+
+- Whoever is in none of these groups does not get in. In several of them, the strongest role counts, with the collections of all groups that give this role.
+- A person is recognised by the identifier that never changes at the provider, not by the name. If the name belongs to somebody else in Grauri, the sign-in is refused.
+- Rights are read at every sign-in. A session lasts up to 12 hours, also if somebody loses a group or their account at the provider meanwhile. Disable the user in Grauri to end it at once.
+- These users appear under Users, where they can be disabled. Their name, password and rights are changed at the provider only.
+- Users with a password and the API key go on working beside it. Applications use keys or tokens.
+- The connection to the provider must be encrypted. Grauri checks signature, issuer, audience, times and nonce of the ID token, and uses PKCE. The log says why a sign-in was refused.
+
 ## Tokens
 
 A token gives access to some collections only, and can expire. Turn tokens on with `GRAURI_TOKENS=true` (Helm: `tokens: true`). They are JSON Web Tokens signed with HS256 and the API key, and are sent in place of the key. Everyone who knows the API key can create them:

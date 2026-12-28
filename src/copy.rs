@@ -44,7 +44,7 @@ impl Server {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err(format!("{url}: addresses start with http:// or https://"));
         }
-        let client = Client::builder(TokioExecutor::new()).build(Connector { tls: roots(ca)? });
+        let client = Client::builder(TokioExecutor::new()).build(Connector { tls: roots(ca)?, proxy: None });
         let key = std::env::var(key).ok().filter(|k| !k.is_empty());
         Ok(Server { url: url.trim_end_matches('/').to_string(), key, client })
     }

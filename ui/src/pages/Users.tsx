@@ -30,7 +30,8 @@ export function Users() {
     if (await ask({ title: `Give ${u.username} a new temporary password?`, text: 'The current password stops working, and open sessions end.', ok: 'Reset password' })) await change({ action: 'reset', username: u.username }, 'Password reset')
   }
   const remove = async (u: Account) => {
-    if (await ask({ title: `Delete ${u.username}?`, text: 'They are signed out at once.', ok: 'Delete user' })) await change({ action: 'delete', username: u.username }, 'User deleted')
+    const text = u.company ? 'They are signed out at once, but can sign in again with the company account. Disable the user to keep them out.' : 'They are signed out at once.'
+    if (await ask({ title: `Delete ${u.username}?`, text, ok: 'Delete user' })) await change({ action: 'delete', username: u.username }, 'User deleted')
   }
   const own = session?.user?.username
   return (
@@ -54,20 +55,20 @@ export function Users() {
             <tbody>
               {data.users.map((u) => (
                 <Row key={u.username}>
-                  <Cell className="font-semibold" title={u.username}>{u.username}<SecondLine>{statusOf(u)}</SecondLine></Cell>
+                  <Cell className="font-semibold" title={u.username}>{u.username}<SecondLine>{statusOf(u)}{u.company && ', company account'}</SecondLine></Cell>
                   <Cell className="max-desk:hidden" title={u.name}>{u.name || '–'}</Cell>
                   <Cell>{roleNames[u.role]}</Cell>
                   <Cell className="text-muted max-desk:hidden" title={collectionsText(u)}>{collectionsText(u)}</Cell>
-                  <Cell className="max-sm:hidden"><Badge tone={u.disabled || u.locked ? 'bad' : u.mustChange ? 'warn' : 'good'}>{statusOf(u)}</Badge></Cell>
+                  <Cell className="max-sm:hidden"><Badge tone={u.disabled || u.locked ? 'bad' : u.mustChange ? 'warn' : 'good'}>{statusOf(u)}</Badge>{u.company && <span className="ml-2 text-muted">Company</span>}</Cell>
                   <Cell className="text-muted max-desk:hidden" title={moment(u.lastLogin)}>{ago(u.lastLogin)}</Cell>
                   <Cell>
                     <span className="flex flex-wrap justify-end gap-x-3">
                       {u.locked && <Button variant="link" onClick={() => act(u, { unlock: true }, 'User unlocked')}>Unlock</Button>}
                       {!!Object.keys(u.documents).length && <Button variant="link" aria-label={'Rules of ' + u.username} onClick={() => setReading(u)}>Rules</Button>}
-                      <Button variant="link" onClick={() => setEditing(u)}>Edit</Button>
+                      {!u.company && <Button variant="link" onClick={() => setEditing(u)}>Edit</Button>}
                       {u.username !== own && (
                         <>
-                          <Button variant="link" onClick={() => void reset(u).catch(report)}>Reset password</Button>
+                          {!u.company && <Button variant="link" onClick={() => void reset(u).catch(report)}>Reset password</Button>}
                           <Button variant="link" onClick={() => act(u, { disabled: !u.disabled }, u.disabled ? 'User enabled' : 'User disabled')}>{u.disabled ? 'Enable' : 'Disable'}</Button>
                           <Button variant="link" onClick={() => void remove(u).catch(report)}>Delete</Button>
                         </>

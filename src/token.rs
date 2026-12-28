@@ -41,7 +41,18 @@ pub struct Token {
     rules: Option<Arc<Rules>>,
 }
 
-fn decode(text: &str) -> Option<Vec<u8>> {
+/// Base64 as in addresses and tokens, without `=` at the end.
+pub fn encode(bytes: &[u8]) -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 3);
+    for c in bytes.chunks(3) {
+        let v = c.iter().fold(0u32, |v, b| v << 8 | *b as u32) << (8 * (3 - c.len()));
+        (0..=c.len()).for_each(|i| out.push(LETTERS[(v >> (18 - 6 * i)) as usize & 63] as char));
+    }
+    out
+}
+
+pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut bits, mut have) = (0u32, 0);
     for c in text.trim_end_matches('=').bytes() {
@@ -293,6 +304,15 @@ mod tests {
 
     // The example of RFC 7515, appendix A.1, without its claims being understood.
     const SAMPLE: &str = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    #[test]
+    fn bytes_become_text_and_come_back() {
+        for (bytes, text) in [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v"), ("foob", "Zm9vYg")] {
+            assert_eq!(encode(bytes.as_bytes()), text);
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert!((0..=256).all(|n| decode(&encode(&all[..n])).unwrap() == all[..n]));
+    }
 
     #[test]
     fn signatures_are_checked() {

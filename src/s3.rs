@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -95,7 +96,7 @@ impl S3 {
                     .into(),
             );
         }
-        let connector = Connector { tls: roots(settings.ca.as_deref())? };
+        let connector = Connector { tls: roots(settings.ca.as_deref())?, proxy: None };
         let client =
             Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(20)).build(connector);
         let (base, bucket, prefix) = (format!("{scheme}://{host}"), bucket.to_string(), format!("{folder}/"));
@@ -291,6 +292,25 @@ pub fn roots(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
 #[derive(Clone)]
 pub struct Connector {
     pub tls: Arc<rustls::ClientConfig>,
+    /// Encrypted connections go through this server.
+    pub proxy: Option<(String, u16)>,
+}
+
+/// Asks a proxy for a connection to another server.
+async fn through(tcp: &mut TcpStream, host: &str, port: u16) -> std::io::Result<()> {
+    let ask = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    tcp.write_all(ask.as_bytes()).await?;
+    let mut head = Vec::new();
+    // Not a byte more than the head belongs to the proxy.
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+        head.push(tcp.read_u8().await?);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let first = text.lines().next().unwrap_or_default();
+    if first.split(' ').nth(1).is_some_and(|code| code.len() == 3 && code.starts_with('2')) {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!("the proxy answered: {first}")))
 }
 
 impl tower::Service<Uri> for Connector {
@@ -303,7 +323,7 @@ impl tower::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let tls = self.tls.clone();
+        let (tls, proxy) = (self.tls.clone(), self.proxy.clone());
         Box::pin(async move {
             let secure = uri.scheme_str() == Some("https");
             let host = uri.host().unwrap_or_default().to_string();
@@ -311,8 +331,13 @@ impl tower::Service<Uri> for Connector {
             let late = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
             let bare = host.trim_matches(['[', ']']).to_string();
             let connect = async {
-                let tcp = TcpStream::connect((bare.as_str(), port)).await?;
+                let proxy = proxy.filter(|_| secure);
+                let to = proxy.as_ref().map_or((bare.as_str(), port), |(host, port)| (host, *port));
+                let mut tcp = TcpStream::connect(to).await?;
                 tcp.set_nodelay(true)?;
+                if proxy.is_some() {
+                    through(&mut tcp, &host, port).await?;
+                }
                 if !secure {
                     return Ok(Io(TokioIo::new(Stream::Plain(tcp))));
                 }

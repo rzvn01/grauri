@@ -6,6 +6,7 @@ pub mod backup;
 mod codes;
 pub mod collection;
 mod column;
+pub mod company;
 pub mod copy;
 pub mod db;
 mod distance;

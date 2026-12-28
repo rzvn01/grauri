@@ -31,7 +31,9 @@ export function Profile() {
   return (
     <>
       <PageHeader title={user.name} about={`${roleNames[user.role]}, ${user.collections ? 'collections: ' + user.collections.join(', ') : 'all collections'}`} />
-      {user.username ? (
+      {user.company ? (
+        <Part title="Signed in with the company account" about="Your name, password and rights come from there. New groups count from your next sign-in." />
+      ) : user.username ? (
         <Part title="Change password" about="Other browsers that are signed in with your account have to sign in again.">
           <form className="grid max-w-96 gap-3 px-(--edge) pb-6" onSubmit={submit}>
             <Field name="Current password"><Input name="old" type="password" autoComplete="current-password" required /></Field>

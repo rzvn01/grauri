@@ -40,7 +40,7 @@ def sign_in(user, password, port=PORTS[0]):
 
 
 both = [start(p) for p in PORTS]
-assert send("GET", "/auth/me")[1] == {"open": False, "user": None, "users": False}
+assert send("GET", "/auth/me")[1] == {"open": False, "user": None, "users": False, "company": None}
 assert send("POST", "/auth/login", {"key": "wrong"})[0] == 401
 code, _, root = send("POST", "/auth/login", {"key": MAIN})
 assert code == 200 and send("GET", "/auth/me", cookie=root)[1]["user"]["role"] == "admin"

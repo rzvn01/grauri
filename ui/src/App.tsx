@@ -27,7 +27,7 @@ export function App() {
     document.getElementById('boot')?.remove()
   }, [ready])
   if (!data) return error ? <Nothing>{messageOf(error)}</Nothing> : null
-  if (!data.open && !data.user) return <SignIn first={!data.users} />
+  if (!data.open && !data.user) return <SignIn first={!data.users} company={data.company} />
   if (data.user?.mustChange) return <FirstPassword user={data.user} />
   return (
     <div className="grid h-dvh grid-rows-[auto_minmax(0,1fr)] desk:grid-cols-[auto_minmax(0,1fr)] desk:grid-rows-1">

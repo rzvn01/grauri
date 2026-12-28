@@ -1,5 +1,6 @@
 //! People who sign in to the dashboard, and API keys for single applications.
 //! Both are stored with the data, so every instance knows them.
+use crate::company::{Identity, Refused};
 use crate::rights::{self, Documents};
 use crate::token::Token;
 use crate::types::{ApiError, ApiResult};
@@ -34,6 +35,13 @@ pub enum Role {
     Reader,
 }
 
+/// Who somebody is for the provider of the company.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Link {
+    issuer: String,
+    subject: String,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct User {
     #[serde(default)]
@@ -45,7 +53,10 @@ pub struct User {
     /// Further collections of which only some points are shown.
     #[serde(default, skip_serializing_if = "Documents::is_empty")]
     pub documents: Documents,
+    /// Empty for somebody who signs in with an account of the company.
     password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<Link>,
     #[serde(default)]
     pub disabled: bool,
     /// The password is temporary.
@@ -92,6 +103,8 @@ pub struct Person {
     pub role: Role,
     pub collections: Option<Vec<String>>,
     pub must_change: bool,
+    /// Has no password here.
+    pub company: bool,
     pub rights: Arc<Token>,
 }
 
@@ -294,17 +307,69 @@ impl Accounts {
             role: u.role,
             collections: rights::all(&u.collections, &u.documents),
             must_change: u.must_change,
+            company: u.company.is_some(),
             rights: Arc::new(Token::of(u.role, u.collections.as_deref()).with(&u.documents)),
         })
     }
 
-    /// The person of a session, or None if it is not valid any more.
-    pub fn session(&self, cookie: &str) -> Option<Person> {
+    /// What `sign` was given, until its end.
+    fn signed(&self, cookie: &str) -> Option<Value> {
         let secret = session_key(self.secret.as_ref()?);
         let (text, mac) = cookie.rsplit_once('.')?;
         hmac::verify(&secret, text.as_bytes(), &unhex(mac)?).ok()?;
         let v: Value = serde_json::from_slice(&unhex(text)?).ok()?;
-        if v["until"].as_u64()? <= now() || v["id"].as_str().is_some_and(|i| self.ended.contains_key(i)) {
+        (v["until"].as_u64()? > now()).then_some(v)
+    }
+
+    /// What a browser keeps while its person is at the provider of the company.
+    pub fn start_flow(&self, flow: &Value, seconds: u64) -> ApiResult<String> {
+        self.sign(&json!({"flow": flow, "until": now() + seconds}))
+    }
+
+    pub fn flow(&self, cookie: &str) -> Option<Value> {
+        self.signed(cookie)?.get("flow").cloned()
+    }
+
+    /// Lets in somebody whom the provider has confirmed. The rights are those that the groups
+    /// give now. Also returns what to store, even if the answer is no.
+    pub fn enter(&self, who: &Identity) -> (Result<String, Refused>, Save) {
+        let link = Link { issuer: who.issuer.clone(), subject: who.subject.clone() };
+        // The name can change at the provider. The person is still the same.
+        let known = self.users.iter().find(|(_, u)| u.company.as_ref() == Some(&link));
+        let username = known.map_or(&who.username, |k| k.0);
+        let no = |word, why: &str| Err(Refused(word, format!("{username}: {why}")));
+        if known.is_none() && self.users.contains_key(username) {
+            return (no("taken", "somebody else has this user name here"), Vec::new());
+        }
+        let Some(rights) = &who.rights else {
+            // Whoever has left all groups has no use for older sessions either.
+            let ended =
+                known.map(|(_, u)| stored("user", username, &User { stamp: u.stamp + 1, ..u.clone() }));
+            return (no("group", "none of the groups has a role here"), ended.into_iter().collect());
+        };
+        if known.is_some_and(|(_, u)| u.disabled) {
+            return (no("disabled", "the account is disabled here"), Vec::new());
+        }
+        let user = User {
+            name: who.name.clone(),
+            role: rights.role,
+            collections: rights.collections.clone(),
+            documents: Documents::new(),
+            password: String::new(),
+            company: Some(link),
+            disabled: false,
+            must_change: false,
+            stamp: known.map_or_else(now, |(_, u)| u.stamp),
+            created: known.map_or_else(now, |(_, u)| u.created),
+            last_login: Some(now()),
+        };
+        (Ok(username.clone()), vec![stored("user", username, &user)])
+    }
+
+    /// The person of a session, or None if it is not valid any more.
+    pub fn session(&self, cookie: &str) -> Option<Person> {
+        let v = self.signed(cookie)?;
+        if v["id"].as_str().is_some_and(|i| self.ended.contains_key(i)) {
             return None;
         }
         let username = v["user"].as_str()?;
@@ -317,6 +382,7 @@ impl Accounts {
                 role: Role::Admin,
                 collections: None,
                 must_change: false,
+                company: false,
                 rights: Arc::new(Token::of(Role::Admin, None)),
             });
         }
@@ -379,6 +445,7 @@ impl Accounts {
             json!({"username": username, "name": u.name, "role": u.role,
                 "collections": rights::all(&u.collections, &u.documents), "documents": u.documents,
                 "disabled": u.disabled, "mustChange": u.must_change, "locked": locked_anywhere(username),
+                "company": u.company.is_some(),
                 "created": u.created, "lastLogin": u.last_login})
         };
         json!({"users": self.users.iter().map(one).collect::<Vec<_>>()})
@@ -418,6 +485,7 @@ impl Accounts {
                     collections: None,
                     documents: Documents::new(),
                     password: hash(&password),
+                    company: None,
                     disabled: false,
                     must_change: true,
                     stamp: now(),
@@ -443,6 +511,12 @@ impl Accounts {
             }
             _ => return Err(bad("`action` must be create, update, reset or delete")),
         };
+        let given = |k: &&str| ask.get(*k).is_some();
+        if user.company.is_some()
+            && (ask["action"] == "reset" || ["name", "role", "collections", "documents"].iter().any(given))
+        {
+            return Err(bad("name, password and rights of this person come from the account of the company"));
+        }
         if let Some(name) = ask["name"].as_str() {
             user.name = name.trim().chars().take(120).collect();
         }
@@ -531,7 +605,8 @@ impl Accounts {
         let user = self.users.get(username);
         // Takes as long for a name that does not exist.
         const NOBODY: &str = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
-        let right = verify(password, user.map_or(NOBODY, |u| &u.password));
+        let own = user.map(|u| u.password.as_str()).filter(|p| !p.is_empty());
+        let right = verify(password, own.unwrap_or(NOBODY)) && own.is_some();
         let Some(user) = user.filter(|u| right && !u.disabled) else {
             count_wrong(username, from);
             return Err(wrong());
@@ -549,6 +624,9 @@ impl Accounts {
 
     pub fn change_password(&self, username: &str, old: &str, new: &str) -> ApiResult<Save> {
         let user = self.users.get(username).ok_or_else(|| bad("this sign-in has no password"))?;
+        if user.company.is_some() {
+            return Err(bad("this account has no password here"));
+        }
         if locked(username, "own") || !verify(old, &user.password) {
             count_wrong(username, "own");
             return Err(bad("the current password is wrong"));
@@ -607,6 +685,68 @@ mod tests {
         save(&mut a, s);
         assert!(a.session(&session).is_none(), "a disabled user must be out");
         assert!(a.check("anna", "a much longer one", "x").is_err());
+    }
+
+    #[test]
+    fn a_person_of_the_company_is_known_by_the_subject_and_not_by_the_name() {
+        use crate::company::Rights;
+        let mut a = Accounts::default();
+        let s = a.need_secret().unwrap();
+        save(&mut a, s);
+        let ask = json!({"action": "create", "username": "anna", "role": "admin"});
+        let s = a.change_user(&ask, "").unwrap().1;
+        save(&mut a, s);
+        let who = |subject: &str, name: &str, role: Option<Role>| Identity {
+            issuer: "i".into(),
+            subject: subject.into(),
+            username: name.into(),
+            name: "N".into(),
+            rights: role.map(|role| Rights { role, collections: None }),
+        };
+        // Nobody becomes a user who exists already by taking the name.
+        let (r, s) = a.enter(&who("1", "anna", Some(Role::Reader)));
+        assert_eq!((r.unwrap_err().0, s.len()), ("taken", 0));
+        let (r, s) = a.enter(&who("2", "bea", None));
+        assert_eq!((r.unwrap_err().0, s.len()), ("group", 0));
+        let (r, s) = a.enter(&who("2", "bea", Some(Role::Reader)));
+        assert_eq!(r.unwrap(), "bea");
+        save(&mut a, s);
+        assert_eq!(a.enter(&who("3", "bea", Some(Role::Admin))).0.unwrap_err().0, "taken");
+        assert!(a.check("bea", "", "x").is_err() && a.change_password("bea", "", "a long password").is_err());
+        let session = a.start("bea").unwrap();
+        assert!(a.session(&session).is_some_and(|p| p.role == Role::Reader && p.company));
+        // Another name and another role at the provider.
+        let (r, s) = a.enter(&who("2", "beatrix", Some(Role::Editor)));
+        assert_eq!(r.unwrap(), "bea");
+        save(&mut a, s);
+        assert!(a.session(&session).unwrap().role == Role::Editor && a.users.len() == 2);
+        for ask in [
+            json!({"action": "reset", "username": "bea"}),
+            json!({"action": "update", "username": "bea", "role": "admin"}),
+            json!({"action": "update", "username": "bea", "collections": null}),
+        ] {
+            assert!(a.change_user(&ask, "anna").is_err(), "{ask}");
+        }
+        // Whoever is in no group any more is out at once.
+        let (r, s) = a.enter(&who("2", "bea", None));
+        assert_eq!(r.unwrap_err().0, "group");
+        save(&mut a, s);
+        assert!(a.session(&session).is_none());
+        let ask = json!({"action": "update", "username": "bea", "disabled": true});
+        let s = a.change_user(&ask, "anna").unwrap().1;
+        save(&mut a, s);
+        assert_eq!(a.enter(&who("2", "bea", Some(Role::Admin))).0.unwrap_err().0, "disabled");
+    }
+
+    #[test]
+    fn a_flow_is_no_session_and_a_session_is_no_flow() {
+        let mut a = Accounts::default();
+        let s = a.need_secret().unwrap();
+        save(&mut a, s);
+        let flow = a.start_flow(&json!({"state": "x"}), 60).unwrap();
+        assert_eq!(a.flow(&flow).unwrap(), json!({"state": "x"}));
+        assert!(a.session(&flow).is_none() && a.flow(&a.start_with_key("k").unwrap()).is_none());
+        assert!(a.flow(&a.start_flow(&json!({}), 0).unwrap()).is_none() && a.flow("7b7d.00").is_none());
     }
 
     #[test]
