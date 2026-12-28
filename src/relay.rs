@@ -469,7 +469,9 @@ impl ServerCertVerifier for Pinned {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(cert) == self.expected {
+        // During a renewal, two of them are right.
+        let own = fingerprint(cert);
+        if self.expected.split(',').any(|e| e == own) {
             return Ok(ServerCertVerified::assertion());
         }
         Err(rustls::Error::General("this is not the certificate of the leader".into()))

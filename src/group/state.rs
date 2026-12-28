@@ -263,7 +263,9 @@ pub mod tests {
         let raw = std::fs::read(&path).unwrap();
         assert_eq!(raw.len() as u64, end);
         // A hole with later parts behind it is possible too: the disk writes in any order.
-        for (cut, hole) in [(raw.len(), None), (raw.len() / 2, None), (30, None), (raw.len(), Some(raw.len() / 3))] {
+        for (cut, hole) in
+            [(raw.len(), None), (raw.len() / 2, None), (30, None), (raw.len(), Some(raw.len() / 3))]
+        {
             let own = tempfile::tempdir().unwrap();
             for f in std::fs::read_dir(d.path()).unwrap().flatten().filter(|f| f.path().is_file()) {
                 std::fs::copy(f.path(), own.path().join(f.file_name())).unwrap();

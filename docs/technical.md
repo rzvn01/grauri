@@ -68,6 +68,7 @@ How it works:
 
 A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
 
+- More or fewer pods: change `replicas` to 3, 5 or 7. New pods get everything first, and pods that are gone lose their vote. Remove two at a time only while all are running.
 - **Never set back a single volume** to an older copy, for example with a snapshot of the storage. It has forgotten what it acknowledged, and nobody can notice that. Delete it instead.
 - If most of the volumes are lost, the rest does not go on by itself, because acknowledged writes may be missing there. Restore a backup into a new installation.
 - An installation with a shared volume cannot be changed into one with a volume for each pod. Move the data with a backup or `grauri copy`.

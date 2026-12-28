@@ -257,8 +257,14 @@ impl Group {
         Some(self.raft.get()?.metrics().borrow_watched().clone())
     }
 
-    pub fn renew_certificate(&self, fingerprint: &str) {
-        fingerprint.clone_into(&mut self.fingerprint.lock().unwrap());
+    /// The pods see a new certificate one after the other. Until all have it, the last one counts
+    /// as well.
+    pub fn renew_certificate(&self, new: &str) {
+        let mut own = self.fingerprint.lock().unwrap();
+        let last = own.split(',').next().unwrap_or_default().to_string();
+        if last != new {
+            *own = format!("{new},{last}");
+        }
     }
 
     /// Waits until the engine has changed since `seen`, or for the time.
@@ -341,7 +347,9 @@ impl Group {
                 let leader = leader.and_then(|id| self.where_is(id).map(|m| (id, m.address)));
                 if let Some((id, address)) = leader {
                     println!("asking the leader at {address} to be let in");
-                    let time = Duration::from_secs(3600);
+                    // Not for ever, because the leader may stand still. The next question goes on
+                    // where this one ended.
+                    let time = Duration::from_secs(60);
                     if let Err(e) = self.ask::<_, bool>("join", id, &address, &self.hello(), time).await {
                         eprintln!("not let in: {e}; trying again");
                     }
@@ -386,8 +394,7 @@ impl Group {
             .map(|(id, _)| *id)
             .collect();
         let add = raft.add_learner(other.id, other.member.clone(), true);
-        let add = tokio::time::timeout(Duration::from_secs(3600), add).await;
-        add.map_err(|_| "it did not catch up in an hour")?.map_err(|e| text(&e))?;
+        add.await.map_err(|e| text(&e))?;
         voters.retain(|id| !old.contains(id));
         voters.insert(other.id);
         raft.change_membership(voters, false).await.map_err(|e| text(&e))?;
@@ -402,10 +409,29 @@ impl Group {
         Ok(())
     }
 
+    /// Takes the vote of pods that are not in the list any more. Otherwise they would count as
+    /// pods that have failed.
+    async fn dismiss(&self) {
+        let Some(m) = self.metrics().filter(|m| m.current_leader == Some(self.id)) else { return };
+        let config = m.membership_config.membership();
+        let listed = |name: &str| name == self.own.name || self.others.iter().any(|a| pod(a) == name);
+        let voters: BTreeSet<u64> = config.voter_ids().collect();
+        let gone = config.nodes().filter(|(id, m)| voters.contains(id) && !listed(&m.name));
+        // One after the other, so that a wrong list does less harm.
+        let Some((id, member)) = gone.map(|(id, m)| (*id, m.name.clone())).next() else { return };
+        let _one = self.joining.lock().await;
+        println!("{member} is not in the list of the group and leaves it");
+        let rest: BTreeSet<u64> = voters.into_iter().filter(|v| *v != id).collect();
+        if let Err(e) = self.raft().change_membership(rest, false).await {
+            eprintln!("{member} cannot leave: {e}");
+        }
+    }
+
     /// Removes old files of the common log once the engine has what is in them.
     async fn tidy(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
+            self.dismiss().await;
             let (size, Some(last)) = self.log.old() else { continue };
             let applied = self.metrics().and_then(|m| m.last_applied).map_or(0, |i| i.index);
             let all = crate::fsio::room(&self.dir).map_or(u64::MAX, |r| r.1);
