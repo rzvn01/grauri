@@ -166,7 +166,11 @@ impl Group {
         let work = async {
             let answer = self.client.request(request).await.map_err(|e| {
                 let text = format!("{address}: {e}");
-                if e.is_connect() { Trouble::Away(text) } else { Trouble::Broken(text) }
+                if e.is_connect() {
+                    Trouble::Away(text)
+                } else {
+                    Trouble::Broken(text)
+                }
             })?;
             let status = answer.status();
             let head = |n: &str| answer.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
@@ -283,9 +287,7 @@ impl Group {
             }
             "vote" => Ok(json(&raft.vote(read(body)?).await.map_err(|e| text(&e))?)),
             "pre-vote" => Ok(json(&raft.pre_vote(read(body)?).await.map_err(|e| text(&e))?)),
-            "lead" => {
-                Ok(json(&raft.handle_transfer_leader(read(body)?).await.map_err(|e| text(&e))?))
-            }
+            "lead" => Ok(json(&raft.handle_transfer_leader(read(body)?).await.map_err(|e| text(&e))?)),
             "join" => {
                 let other: Hello = read(body)?;
                 self.met(&other);
@@ -298,7 +300,8 @@ impl Group {
 
     /// Takes over everything from the leader.
     async fn receive(&self, meta: &str, nonce: &str, body: Body) -> Result<Vec<u8>, String> {
-        let (vote, meta): (Vote, SnapshotMeta<_, _>) = serde_json::from_str(meta).map_err(|e| e.to_string())?;
+        let (vote, meta): (Vote, SnapshotMeta<_, _>) =
+            serde_json::from_str(meta).map_err(|e| e.to_string())?;
         let raft = self.raft.get().ok_or("this member is just starting")?;
         let engine = self.engine.get().ok_or("this member is just starting")?;
         let _one = self.receiving.try_lock().map_err(|_| "the contents are on their way already")?;
@@ -525,9 +528,11 @@ impl Group {
                 out.extend_from_slice(sign_part(&key, &own, number, part).as_ref());
                 number += 1;
                 // Nobody waits for ever for a member that stands still.
-                let sent = runtime
-                    .block_on(tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(out.into()))));
-                sent.ok().and_then(Result::ok).ok_or_else(|| Error::Io("the other member stopped reading".into()))
+                let sent =
+                    runtime.block_on(tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(out.into()))));
+                sent.ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| Error::Io("the other member stopped reading".into()))
             };
             let (mut ops, mut size) = (Vec::new(), 0);
             contents.visit(&mut |k, v| {

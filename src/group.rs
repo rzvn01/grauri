@@ -428,12 +428,8 @@ impl Group {
             return None;
         }
         let leader = self.newest()?.0;
-        let turn = Turn {
-            group: self.clone(),
-            leader,
-            over: AtomicBool::new(false),
-            asked: Mutex::new(None),
-        };
+        let turn =
+            Turn { group: self.clone(), leader, over: AtomicBool::new(false), asked: Mutex::new(None) };
         Some(Arc::new(turn))
     }
 

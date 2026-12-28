@@ -268,9 +268,9 @@ pub mod tests {
         drop(two);
         let (two, _) = open(b.path());
         assert_eq!(contents(&two, b.path()), want);
-        let left = std::fs::read_dir(b.path()).unwrap().filter(|f| {
-            f.as_ref().unwrap().file_name().to_string_lossy().contains("-in-")
-        });
+        let left = std::fs::read_dir(b.path())
+            .unwrap()
+            .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains("-in-"));
         assert!(left.count() <= 1);
     }
 }

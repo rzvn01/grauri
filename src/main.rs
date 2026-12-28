@@ -743,7 +743,9 @@ fn metrics(app: &App) -> String {
         if let Some(m) = ha.group().and_then(|g| g.metrics()) {
             let config = m.membership_config.membership();
             let (voters, learners) = (config.voter_ids().count(), config.non_write_voter_ids().count());
-            for (name, v) in [("voters", voters as u64), ("learners", learners as u64), ("term", m.current_term)] {
+            for (name, v) in
+                [("voters", voters as u64), ("learners", learners as u64), ("term", m.current_term)]
+            {
                 out += &format!("# TYPE grauri_group_{name} gauge\ngrauri_group_{name} {v}\n");
             }
         }
