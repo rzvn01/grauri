@@ -219,6 +219,7 @@ enum Msg {
     Write(Vec<Op>, Sender<Result<()>>),
     Flush(Sender<Result<()>>),
     Tidy(Sender<Result<()>>),
+    Adopt(String, Sender<Result<()>>),
 }
 
 /// What others may know about the writer.
@@ -274,7 +275,22 @@ impl Status {
     }
 }
 
+/// Whoever has to agree before a change is final, see `group`.
+pub trait Lead: Send + Sync {
+    fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending>;
+    fn leads(&self) -> bool;
+}
+
+/// The way that changes take.
+enum Way {
+    /// Straight into the own log.
+    Own,
+    /// Through a group. None while another member leads.
+    Group(Option<Arc<dyn Lead>>),
+}
+
 pub struct Engine {
+    way: RwLock<Way>,
     state: Arc<RwLock<Option<Map>>>,
     tx: Option<Sender<Msg>>,
     writer: Option<JoinHandle<Writer>>,
@@ -311,7 +327,8 @@ impl Engine {
         let (status, dir, token) = (writer.status.clone(), writer.dir.clone(), writer.manifest.token.clone());
         let handle =
             std::thread::Builder::new().name("log-writer".into()).spawn(move || writer.run(rx, shared))?;
-        Ok(Engine { state, tx: Some(tx), writer: Some(handle), status, dir, token })
+        let way = RwLock::new(Way::Own);
+        Ok(Engine { way, state, tx: Some(tx), writer: Some(handle), status, dir, token })
     }
 
     pub fn status(&self) -> Arc<Status> {
@@ -324,7 +341,16 @@ impl Engine {
 
     /// False once another process has taken over.
     pub fn is_owner(&self) -> bool {
-        owned_by(&self.dir, &self.token)
+        let agreed = match &*self.way.read().unwrap() {
+            Way::Own => true,
+            Way::Group(lead) => lead.as_ref().is_some_and(|l| l.leads()),
+        };
+        agreed && owned_by(&self.dir, &self.token)
+    }
+
+    /// From now on, changes need the group, and are refused without `lead`.
+    pub(crate) fn follow_group(&self, lead: Option<Arc<dyn Lead>>) {
+        *self.way.write().unwrap() = Way::Group(lead);
     }
 
     /// Stops writing. None if the contents of the log are uncertain.
@@ -343,6 +369,16 @@ impl Engine {
         self.hand_over(ops)?.wait()
     }
 
+    /// The same without asking the group: what it has agreed on.
+    pub(crate) fn write_final(&self, ops: Vec<Op>) -> Result<()> {
+        self.tell(|done| Msg::Write(ops, done)).map(Pending::Own)?.wait()
+    }
+
+    /// Replaces everything by the contents of a segment that `Incoming` has made.
+    pub(crate) fn adopt(&self, name: String) -> Result<()> {
+        self.send(|done| Msg::Adopt(name, done))
+    }
+
     /// Gives the operations to the writer. They come into the log in the order of these calls,
     /// and those that are there together are synced together. After an error here, nothing was
     /// written.
@@ -351,7 +387,14 @@ impl Engine {
         if ops_size(&ops) > 3 << 30 {
             return Err(Error::TooLarge);
         }
-        self.tell(|done| Msg::Write(ops, done)).map(Pending)
+        let lead = match &*self.way.read().unwrap() {
+            Way::Own => None,
+            Way::Group(lead) => Some(lead.clone().ok_or(Error::Fenced)?),
+        };
+        match lead {
+            Some(l) => l.propose(ops),
+            None => self.tell(|done| Msg::Write(ops, done)).map(Pending::Own),
+        }
     }
 
     pub fn freeze(&self) -> Result<Frozen> {
@@ -412,12 +455,18 @@ fn gone() -> Error {
 
 /// A write that was handed over. Once one of them fails, all later ones fail too.
 #[must_use = "nobody knows yet whether it is durable"]
-pub struct Pending(Receiver<Result<()>>);
+pub enum Pending {
+    Own(Receiver<Result<()>>),
+    Group(Box<dyn FnOnce() -> Result<()> + Send>),
+}
 
 impl Pending {
     /// Returns once the write is durable and nobody else owned the directory after that.
     pub fn wait(self) -> Result<()> {
-        self.0.recv().map_err(|_| gone())?
+        match self {
+            Pending::Own(done) => done.recv().map_err(|_| gone())?,
+            Pending::Group(wait) => wait(),
+        }
     }
 }
 
@@ -580,6 +629,11 @@ impl Writer {
                 }
                 Msg::Tidy(done) => {
                     let r = self.guarded(Self::tidy);
+                    let _ = done.send(r);
+                    continue;
+                }
+                Msg::Adopt(name, done) => {
+                    let r = self.guarded(|w| w.adopt(name));
                     let _ = done.send(r);
                     continue;
                 }
@@ -904,6 +958,20 @@ impl Writer {
         self.rotate(name, end, true)
     }
 
+    /// Goes on with one segment that holds everything. Standbys have to load it again.
+    fn adopt(&mut self, name: String) -> Result<()> {
+        self.end_merge(true);
+        let (log, _) = self.next_log()?;
+        self.log.sync_all()?;
+        let mut next = self.manifest.clone();
+        let mut obsolete = std::mem::replace(&mut next.segments, vec![name]);
+        obsolete.extend(next.log.replace(log));
+        obsolete.extend(next.before.drain(..).map(|b| b.0));
+        fsio::sync_dir(&self.dir)?;
+        crash_point("adopt-before-commit");
+        self.publish(next, obsolete, true)
+    }
+
     /// Goes on in a new log. Returns its name and the end of the last one.
     fn next_log(&mut self) -> Result<(String, u64)> {
         let name = self.new_name("log");
@@ -1161,6 +1229,48 @@ fn new_log(path: &Path) -> Result<(File, u64, u64)> {
     let mut log = fsio::create_new(path)?;
     log.write_all(&start)?;
     Ok((log, start.len() as u64, seed))
+}
+
+/// A segment that comes from another member, in the directory where it is needed. It is removed
+/// unless it is adopted.
+pub struct Incoming {
+    out: Option<SegmentWriter>,
+    path: PathBuf,
+    name: String,
+}
+
+impl Incoming {
+    pub(crate) fn new(dir: &Path, epoch: u64) -> Result<Incoming> {
+        // Named like others of this owner, so that the next one removes what a crash left behind.
+        let name = format!("seg-{epoch:020}-in-{}", new_token()?);
+        let out = Some(SegmentWriter::create(dir, &name)?);
+        Ok(Incoming { out, path: dir.join(&name), name })
+    }
+
+    /// Keys must come in ascending order.
+    pub(crate) fn add(&mut self, k: Vec<u8>, v: Vec<u8>) -> Result<()> {
+        self.out.as_mut().ok_or_else(gone)?.add(k, Some(v))
+    }
+
+    /// Syncs the file. Nothing can be added after that.
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.out.take().ok_or_else(gone)?.finish()
+    }
+
+    pub(crate) fn hand_to(mut self, engine: &Engine) -> Result<()> {
+        if self.out.is_some() {
+            return Err(Error::Io("the contents are not complete".into()));
+        }
+        engine.adopt(std::mem::take(&mut self.name))
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct SegmentWriter {

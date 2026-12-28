@@ -13,6 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 http-body-util = "0.1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server", "server-auto", "server-graceful", "service", "tokio"] }
+futures-util = { version = "0.3", default-features = false }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
@@ -20,6 +21,7 @@ mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 prost = "0.14"
 prost-types = "0.14"
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
 percent-encoding = "2"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

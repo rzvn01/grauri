@@ -338,9 +338,10 @@ fn mark(headers: &mut HeaderMap, at: &Position) {
 }
 
 #[derive(Clone)]
-struct Connector {
-    expected: Arc<Mutex<String>>,
-    grpc: bool,
+pub(crate) struct Connector {
+    /// Certificate that the other side has to show. Empty: no encryption.
+    pub expected: Arc<Mutex<String>>,
+    pub grpc: bool,
 }
 
 pub enum Stream {

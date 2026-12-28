@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Three servers with a directory each, faults at random, while others write and search.
+usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with network namespaces
+
+  kill      kill the leader and start it again
+  stop      stop the leader as an upgrade would
+  freeze    halt the leader's process, then let it continue
+  cut       drop all packets of the leader, then restore them
+  standby   the same three for a standby
+  wipe      kill one, remove all it has, start it again: a new volume
+  two       kill two at once: nobody may acknowledge anything until one is back
+  behind    kill one, write more than the others keep in their log, start it again
+
+Every acknowledged write must be on all servers afterwards. A write must be visible on the server
+that acknowledged it, and values never go backwards. A write is all or nothing."""
+import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
+
+BIN, SECONDS = sys.argv[1], int(sys.argv[2])
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "two"]
+NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
+ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
+IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
+SPACE = {n: f"g{BASE}{n}" for n in NODES}
+procs, wrong, removed = {}, [], set()
+acked, sent = [0] * WRITERS, [0] * WRITERS
+stats = {"writes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
+finished, gap, kept = threading.Event(), {"longest": 0.0}, threading.local()
+run = lambda *a: subprocess.run(a, check=True, stdout=subprocess.DEVNULL)
+
+
+def network():
+    run("ip", "link", "add", f"g{BASE}", "type", "bridge")
+    run("ip", "addr", "add", f"10.{BASE}.0.100/24", "dev", f"g{BASE}")
+    run("ip", "link", "set", f"g{BASE}", "up")
+    for n in NODES:
+        s = SPACE[n]
+        run("ip", "netns", "add", s)
+        run("ip", "link", "add", s, "type", "veth", "peer", "name", "eth0", "netns", s)
+        run("ip", "link", "set", s, "master", f"g{BASE}", "up")
+        run("ip", "-n", s, "addr", "add", IP[n] + "/24", "dev", "eth0")
+        run("ip", "-n", s, "link", "set", "eth0", "up")
+        run("ip", "-n", s, "link", "set", "lo", "up")
+        # Names of the pods, as a headless service gives them.
+        os.makedirs(f"/etc/netns/{s}", exist_ok=True)
+        open(f"/etc/netns/{s}/hosts", "w").write("127.0.0.1 localhost\n" + "".join(f"{IP[x]} {x}.group\n" for x in NODES))
+
+
+def clean():
+    [p.kill() for p in procs.values()], [p.wait() for p in procs.values()]
+    for n in NODES:
+        subprocess.run(["ip", "netns", "del", SPACE[n]], stderr=subprocess.DEVNULL)
+        shutil.rmtree(f"/etc/netns/{SPACE[n]}", ignore_errors=True)
+    subprocess.run(["ip", "link", "del", f"g{BASE}"], stderr=subprocess.DEVNULL)
+    if not wrong and not error:
+        shutil.rmtree(ROOT)
+
+
+def start(n):
+    env = {"GRAURI_DATA": f"{ROOT}/{n}", "GRAURI_CACHE": f"{ROOT}/cache-{n}", "GRAURI_ADVERTISE": IP[n], "GRAURI_TAKEOVER_SECONDS": "2", "HOSTNAME": n, "GRAURI_API_KEY": KEY,
+           "GRAURI_GROUP": ",".join(f"{x}.group:7000" for x in NODES), "GRAURI_ADDRESS": "0.0.0.0:7000", "GRAURI_GRPC_ADDRESS": "0.0.0.0:7001", **{k: v for k, v in os.environ.items() if k in ("GRAURI_FLUSH_BYTES", "RUST_BACKTRACE")}}
+    log = open(f"{ROOT}/{n}.log", "ab")
+    procs[n] = subprocess.Popen(["ip", "netns", "exec", SPACE[n], BIN], env={**env, "PATH": os.environ["PATH"]}, stdout=log, stderr=log)
+
+
+def call(n, method, path, body=None, timeout=30):
+    """Connections are kept, as real clients do."""
+    if not hasattr(kept, "all"):
+        kept.all = {}
+    c = kept.all.pop(n, None) or http.client.HTTPConnection(IP[n], 7000, timeout=timeout)
+    if c.sock:
+        c.sock.settimeout(timeout)
+    try:
+        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY})
+        r = c.getresponse()
+        raw = r.read()
+    except (OSError, http.client.HTTPException) as e:
+        c.close()
+        raise e if isinstance(e, OSError) else OSError(repr(e))
+    kept.all[n] = c
+    if r.status != 200:
+        raise OSError(f"{r.status} {raw[:200]}")
+    return json.loads(raw)["result"] if path.startswith("/collections") else raw.decode()
+
+
+def leaders():
+    found = []
+    for n in NODES:
+        try:
+            if "grauri_leader 1" in call(n, "GET", "/metrics", timeout=1):
+                found.append(n)
+        except OSError:
+            pass
+    return found
+
+
+def leader(patience=60, among=NODES):
+    end = time.time() + patience
+    while time.time() < end:
+        found = [n for n in leaders() if n in among]
+        if found:
+            return found[0]
+        time.sleep(0.05)
+    raise AssertionError("nobody leads")
+
+
+def ready(n, patience=90):
+    end = time.time() + patience
+    while time.time() < end:
+        try:
+            return call(n, "GET", "/readyz", timeout=1)
+        except OSError:
+            assert procs[n].poll() is None, f"server {n} ended with {procs[n].poll()}"
+            time.sleep(0.05)
+    raise AssertionError(f"server {n} is not ready")
+
+
+C = "/collections/f"
+
+
+def write(t):
+    r, n = random.Random(R.random()), 0
+    while not finished.is_set():
+        n += 1
+        sent[t] = n
+        begin = time.time()
+        while not finished.is_set():
+            on = r.choice(NODES)
+            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)]
+            try:
+                call(on, "PUT", C + "/points?wait=true", {"points": points}, timeout=8)
+            except (OSError, http.client.HTTPException):
+                stats["unanswered"] += 1
+                time.sleep(0.05)
+                continue
+            acked[t] = n
+            stats["writes"] += 1
+            gap["longest"] = max(gap["longest"], time.time() - begin)
+            try:
+                got = call(on, "GET", f"{C}/points/{t * 100}", timeout=3)["payload"]["n"]
+                if got < n:
+                    wrong.append(f"server {on} acknowledged {n} and then showed {got}")
+            except (OSError, http.client.HTTPException):
+                pass
+            break
+        time.sleep(0.005)
+
+
+def read():
+    r = random.Random(R.random())
+    while not finished.is_set():
+        on, t = r.choice(NODES), r.randrange(WRITERS)
+        try:
+            floor = acked[t]
+            rows = call(on, "POST", C + "/points", {"ids": [t * 100 + i for i in range(10)], "with_vector": True}, timeout=3)
+            stats["reads"] += 1
+            values = {p["payload"]["n"] for p in rows} | {p["vector"][0] for p in rows}
+            if len(values) > 1:
+                wrong.append(f"server {on} shows half of a write: {values}")
+            strict = call(on, "GET", C + "/points/%d?consistency=all" % (t * 100), timeout=3)["payload"]["n"] if r.random() < 0.2 and floor else floor
+            if strict < floor:
+                wrong.append(f"strict read on {on} shows {strict} after {floor} was acknowledged")
+        except (OSError, http.client.HTTPException):
+            stats["failed reads"] += 1
+            time.sleep(0.1)
+        time.sleep(0.01)
+
+
+def cut(n, on):
+    run("ip", "link", "set", SPACE[n], "down" if on else "up")
+
+
+def end(n, how):
+    p = procs[n]
+    # The process below `ip netns exec` is the server itself: it replaces the command.
+    p.send_signal(how)
+    code = p.wait(30)
+    assert how == signal.SIGKILL or code == 0, f"server {n} did not stop cleanly: {code}"
+
+
+def compare(patience=60):
+    """All servers must agree and hold every acknowledged write."""
+    floor, until = list(acked), time.time() + patience
+    while True:
+        try:
+            dumps = [{p["id"]: p["payload"]["n"] for p in call(n, "POST", C + "/points/scroll", {"limit": 1000})["points"] if p["id"] < 100 * WRITERS} for n in NODES]
+            behind = [(n, t, d.get(t * 100, 0), floor[t]) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]]
+        except OSError as e:
+            behind = repr(e)
+        if not behind:
+            return
+        assert time.time() < until, f"acknowledged writes are missing (server, writer, has, acknowledged): {behind}"
+        time.sleep(0.1)
+
+
+def number(n):
+    return json.load(open(f"{ROOT}/{n}/group/member"))["id"]
+
+
+def silence():
+    """With two of three away, nothing may be acknowledged."""
+    before = list(acked)
+    time.sleep(3)
+    late = [t for t in range(WRITERS) if acked[t] > before[t]]
+    assert not late, f"writers {late} got an answer without a majority"
+
+
+def carry_out(fault):
+    first = leader()
+    others = [n for n in NODES if n != first]
+    victim = first if fault not in ("standby", "wipe", "behind") else R.choice(others if fault != "wipe" else NODES)
+    kind = R.choice(("kill", "freeze", "cut", "stop")) if fault == "standby" else fault
+    if kind in ("kill", "stop"):
+        end(victim, signal.SIGKILL if kind == "kill" else signal.SIGTERM)
+        assert leader() != victim
+        time.sleep(R.uniform(0, 1.5))
+        start(victim)
+    elif kind == "freeze":
+        procs[victim].send_signal(signal.SIGSTOP)
+        time.sleep(R.uniform(1, 6))
+        procs[victim].send_signal(signal.SIGCONT)
+    elif kind == "cut":
+        cut(victim, True)
+        try:
+            time.sleep(R.uniform(1, 6))
+        finally:
+            cut(victim, False)
+    elif kind == "wipe":
+        old = number(victim)
+        end(victim, signal.SIGKILL)
+        shutil.rmtree(f"{ROOT}/{victim}")
+        time.sleep(R.uniform(0, 2))
+        start(victim)
+        ready(victim)
+        assert number(victim) != old, "an empty volume must be a new member"
+        # From now on it counts: another one may go.
+        members(3)
+    elif kind == "two":
+        both = R.sample(NODES, 2)
+        [end(n, signal.SIGKILL) for n in both]
+        time.sleep(2.5)
+        silence()
+        start(both[0])
+        leader()
+        time.sleep(R.uniform(0, 1))
+        start(both[1])
+    elif kind == "behind":
+        end(victim, signal.SIGKILL)
+        big = "x" * 200_000
+        for i in range(300):
+            on = R.choice([n for n in NODES if n != victim])
+            call(on, "PUT", C + "/points?wait=true", {"points": [{"id": 10_000 + i * 10 + j % 3, "vector": [1, 1], "payload": {"n": 0, "big": big}} for j in range(8)]}, timeout=60)
+        start(victim)
+    return kind
+
+
+def members(want, patience=60):
+    until = time.time() + patience
+    while time.time() < until:
+        try:
+            text = call(leader(), "GET", "/metrics", timeout=2)
+            if f"grauri_group_voters {want}\n" in text and "grauri_group_learners 0\n" in text:
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"the group does not have {want} members again")
+
+
+error = None
+atexit.register(clean)
+network()
+[start(n) for n in NODES]
+try:
+    [ready(n) for n in NODES]
+    leader()
+    call("a", "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})
+    call("b", "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
+except Exception as e:
+    error = f"start: {type(e).__name__}: {e}"
+threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(3)]
+[t.start() for t in threads if not error]
+rounds, pauses, until, fault = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS, "start"
+try:
+    while time.time() < until and not wrong and not error:
+        fault = min(FAULTS, key=lambda f: rounds[f] + R.random())
+        gap["longest"] = 0.0
+        carry_out(fault)
+        [ready(n) for n in NODES]
+        before, late = list(acked), time.time() + 30
+        while any(a <= b for a, b in zip(acked, before)):
+            assert time.time() < late, "writes do not continue"
+            time.sleep(0.05)
+        compare()
+        rounds[fault] += 1
+        pauses[fault].append(gap["longest"])
+except Exception as e:
+    error = f"{fault}: {type(e).__name__}: {e}"
+finished.set()
+[t.join() for t in threads if t.ident]
+try:
+    if not error and not wrong:
+        [ready(n) for n in NODES]
+        compare()
+        dumps = [json.dumps(call(n, "POST", C + "/points/scroll", {"limit": 5000, "with_vector": True}), sort_keys=True) for n in NODES]
+        if len(set(dumps)) > 1:
+            wrong.append("the servers have different contents at the end")
+except Exception as e:
+    error = f"end: {type(e).__name__}: {e}"
+for f in FAULTS:
+    if pauses[f]:
+        s = sorted(pauses[f])
+        print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
+text = "".join(open(f"{ROOT}/{n}.log", errors="replace").read() for n in NODES)
+wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
+print(f"group: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
+for w in ([error] if error else []) + wrong[:5]:
+    print("  " + w)
+if error or wrong:
+    print("  logs: " + ROOT)
+    for n in NODES:
+        print(f"--- {n}\n" + "".join(open(f"{ROOT}/{n}.log", errors="replace").readlines()[-12:]))
+sys.exit(bool(error or wrong))

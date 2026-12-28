@@ -3,6 +3,7 @@ use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
+use crate::group::state::{self, At};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
 use crate::filter::Filter;
 use crate::follow::Follower;
@@ -147,6 +148,8 @@ pub struct Db {
     admitting: Mutex<()>,
     /// Memory for points that were handed over to the log and are not visible yet.
     on_the_way: Arc<AtomicUsize>,
+    /// Changes that were begun and are not visible yet.
+    changing: Arc<AtomicUsize>,
     /// Something was deleted since the files were last written anew.
     untidy: AtomicBool,
     /// Bytes of points that were written since then, maybe in place of older ones.
@@ -162,6 +165,8 @@ pub struct Db {
     aliases: RwLock<BTreeMap<String, String>>,
     admin: Mutex<u64>,
     pub accounts: RwLock<Accounts>,
+    /// In a group: how far these contents are.
+    pub(crate) at: Mutex<At>,
 }
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -203,6 +208,7 @@ struct Sent {
 #[must_use = "the change has to become visible first"]
 struct Kept {
     _engine: Arc<Engine>,
+    _change: OnTheWay,
     memory: OnTheWay,
 }
 
@@ -255,6 +261,7 @@ struct Contents {
     by_number: BTreeMap<u64, Arc<Collection>>,
     early: Early,
     accounts: Accounts,
+    at: At,
 }
 
 fn check_name(name: &str) -> ApiResult<()> {
@@ -277,7 +284,9 @@ pub(crate) fn number_of(k: &[u8]) -> Result<u64, Error> {
 impl Contents {
     /// Entries arrive in key order, settings before points.
     fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
-        if k == ALIASES {
+        if k == state::KEY {
+            self.at = At::read(&v)?;
+        } else if k == ALIASES {
             self.aliases = read_json(&v).ok_or_else(|| damaged(&k))?;
         } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
             let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
@@ -850,6 +859,7 @@ impl Db {
             promised: AtomicUsize::new(0),
             admitting: Mutex::default(),
             on_the_way: Arc::default(),
+            changing: Arc::default(),
             untidy: AtomicBool::new(true),
             aged: AtomicUsize::new(0),
             early: Mutex::default(),
@@ -861,6 +871,7 @@ impl Db {
             aliases: RwLock::default(),
             admin: Mutex::new(0),
             accounts: RwLock::default(),
+            at: Mutex::default(),
         })
     }
 
@@ -1046,6 +1057,7 @@ impl Db {
         *self.early.lock() = new.early;
         *self.collections.write() = new.collections;
         *self.accounts.write() = new.accounts;
+        *self.at.lock() = new.at;
         // Reading the log and the segments needed much for a moment.
         memory::give_back();
     }
@@ -1091,6 +1103,11 @@ impl Db {
         let known: HashSet<String> = owners.collect();
         stored::clean(&self.dir, &|owner| known.contains(owner));
         Ok(())
+    }
+
+    /// Number of changes that are not visible yet.
+    pub(crate) fn changing(&self) -> usize {
+        self.changing.load(Ordering::SeqCst)
     }
 
     pub(crate) fn stop_leading(&self) {
@@ -1231,6 +1248,8 @@ impl Db {
     /// The first half of `write_with`. After an error, nothing was written. `settle` waits for
     /// what the caller has handed over before.
     fn hand_over(&self, ops: Vec<Op>, more: Option<usize>, settle: &dyn Fn()) -> ApiResult<Sent> {
+        // Counted first: whoever has stopped leading waits for all who still found the engine.
+        let _change = OnTheWay::new(&self.changing, 1);
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         // Settings and accounts are small and may be needed to make room.
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
@@ -1259,7 +1278,7 @@ impl Db {
         if deletes {
             self.untidy.store(true, Ordering::SeqCst);
         }
-        Ok(Sent { pending, kept: Kept { _engine: engine, memory } })
+        Ok(Sent { pending, kept: Kept { _engine: engine, _change, memory } })
     }
 
     /// Applies changes that the leader has written. After an error, everything has to be
@@ -1334,6 +1353,11 @@ impl Db {
     }
 
     fn absorb_settings(&self, k: &[u8], v: Option<Vec<u8>>) -> Result<(), Error> {
+        if k == state::KEY {
+            // It comes last in its batch, so everything before it is there.
+            *self.at.lock() = v.map(|v| At::read(&v)).transpose()?.unwrap_or_default();
+            return Ok(());
+        }
         if k == ALIASES {
             let new = v.map(|v| serde_json::from_slice(&v).map_err(|_| damaged(k))).transpose()?;
             *self.aliases.write() = new.unwrap_or_default();
@@ -1947,7 +1971,7 @@ impl Db {
         crash_point("handed-over");
         let written = sent.pending.wait();
         crash_point("written-before-visible");
-        let Kept { _engine, memory } = sent.kept;
+        let Kept { _engine, _change, memory } = sent.kept;
         let change = written.is_ok().then_some(Durable { changes, _memory: memory });
         // After a failure as well: the ones behind it wait for this one.
         ticket.finish(change, |ready| {

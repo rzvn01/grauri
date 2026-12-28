@@ -5,11 +5,12 @@
 use crate::db::Db;
 use crate::engine::{owned_by, Engine, Error, Status};
 use crate::follow::{Beat, Follower, Takeover};
+use crate::group::{Group, Turn};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const BEAT: Duration = Duration::from_millis(400);
@@ -52,21 +53,32 @@ pub struct Ha {
     term: Mutex<Option<Arc<Term>>>,
     /// SHA-256 of the own certificate, empty without TLS.
     pub fingerprint: Mutex<String>,
+    /// Set if each instance has its own directory.
+    group: OnceLock<Arc<Group>>,
 }
 
 /// One period of leading.
-pub struct Term {
-    dir: PathBuf,
-    token: String,
-    status: Arc<Status>,
+pub enum Term {
+    Shared { dir: PathBuf, token: String, status: Arc<Status> },
+    Group(Arc<Turn>),
+}
+
+/// The place in the common log of a group.
+fn place(index: u64) -> Position {
+    ("group".into(), index)
 }
 
 impl Term {
-    /// Asks the shared directory whether nobody else leads. Gives the position
+    /// Asks the shared directory or the group whether nobody else leads. Gives the position
     /// of the newest write, also when this instance has just stopped leading.
     pub fn confirm(&self) -> Option<Position> {
-        let at = self.status.at();
-        owned_by(&self.dir, &self.token).then_some(at)
+        match self {
+            Term::Shared { dir, token, status } => {
+                let at = status.at();
+                owned_by(dir, token).then_some(at)
+            }
+            Term::Group(turn) => turn.confirm().map(place),
+        }
     }
 }
 
@@ -90,7 +102,17 @@ impl Ha {
             stop: AtomicBool::new(false),
             term: Mutex::default(),
             fingerprint: Mutex::default(),
+            group: OnceLock::new(),
         }
+    }
+
+    /// Every instance has its own directory, and the group decides who leads.
+    pub fn join(&self, group: Arc<Group>) {
+        let _ = self.group.set(group);
+    }
+
+    pub fn group(&self) -> Option<&Arc<Group>> {
+        self.group.get()
     }
 
     pub fn state(&self) -> State {
@@ -121,6 +143,9 @@ impl Ha {
     }
 
     pub(crate) fn run(&self, db: &Arc<Db>, ready: SyncSender<()>) {
+        if let Some(group) = self.group.get() {
+            return self.run_in_group(group, db, ready);
+        }
         let mut follower = None;
         let mut told = false;
         loop {
@@ -272,8 +297,8 @@ impl Ha {
             db.stop_leading();
             return None;
         }
-        let term =
-            Term { dir: db.dir().to_path_buf(), token: engine.token().to_string(), status: status.clone() };
+        let (dir, token) = (db.dir().to_path_buf(), engine.token().to_string());
+        let term = Term::Shared { dir, token, status: status.clone() };
         *self.term.lock() = Some(Arc::new(term));
         {
             let mut s = self.state.lock();
@@ -323,6 +348,148 @@ impl Ha {
             println!("handed over");
             return follower;
         }
+        eprintln!("no longer leading");
+        None
+    }
+}
+
+impl Ha {
+    /// The same with a directory for each instance. What is final comes into the own engine, and
+    /// its log is followed like that of a leader elsewhere.
+    fn run_in_group(&self, group: &Arc<Group>, db: &Arc<Db>, ready: SyncSender<()>) {
+        let stop = |what: &str, e: &dyn std::fmt::Display| -> ! {
+            eprintln!("{what}: {e}; stopping");
+            std::process::exit(5);
+        };
+        let engine = match db.load_as_leader(false) {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                eprintln!("cannot open {}: {e}", db.dir().display());
+                std::process::exit(3);
+            }
+        };
+        let status = engine.status();
+        // Before the group writes into it.
+        let mut follower = Follower::beside(db.dir(), &status).ok();
+        let at = db.at.lock().clone();
+        if let Err(e) = group.start(engine.clone(), at) {
+            stop("the group cannot start", &e);
+        }
+        // The addresses answer from now on; others need them to begin the group.
+        let _ = ready.send(());
+        let mut seen = 0;
+        loop {
+            let mut f = match follower.take().map_or_else(|| self.load(db), Ok) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.state.lock().ready = false;
+                    eprintln!("loading: {}; trying again", e.map_or("no data".into(), |e| e.to_string()));
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+            };
+            loop {
+                if let Some(e) = group.broken() {
+                    stop("the group has ended here", &e);
+                }
+                if status.failed() {
+                    stop("the own data cannot be written", &"see above");
+                }
+                if let Err(e) = f.poll(status.version()).and_then(|batches| db.absorb(batches)) {
+                    eprintln!("following: {e}; loading again");
+                    self.state.lock().ready = false;
+                    break;
+                }
+                self.tell(group, db);
+                if !self.stopping() {
+                    if let Some(turn) = group.begin() {
+                        // Nobody writes now: this member leads and has not begun.
+                        let rest = f.poll(status.version()).and_then(|batches| db.absorb(batches));
+                        if let Err(e) = rest {
+                            eprintln!("following: {e}; loading again");
+                            self.state.lock().ready = false;
+                            break;
+                        }
+                        follower = self.lead_group(group, db, &engine, turn);
+                        break;
+                    }
+                }
+                group.wait(&mut seen, Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Notes how far this instance is, and who leads.
+    fn tell(&self, group: &Group, db: &Db) {
+        let (at, m) = (db.at.lock().index(), group.metrics());
+        let mut s = self.state.lock();
+        s.at = place(at);
+        s.leader = group.leader();
+        // With a leader, it is known how much there is. Before that, much may be missing.
+        let all = m.filter(|m| m.current_leader.is_some()).and_then(|m| m.cluster_committed);
+        s.ready |= all.is_some_and(|all| at >= all.index);
+    }
+
+    /// Returns a follower if the lead was handed over on purpose.
+    fn lead_group(
+        &self,
+        group: &Arc<Group>,
+        db: &Arc<Db>,
+        engine: &Arc<Engine>,
+        turn: Arc<Turn>,
+    ) -> Option<Follower> {
+        engine.follow_group(Some(turn.clone()));
+        let began = db.start_leading(engine.clone());
+        let status = engine.status();
+        if began.is_ok() {
+            *self.term.lock() = Some(Arc::new(Term::Group(turn.clone())));
+            {
+                let mut s = self.state.lock();
+                (s.leading, s.ready) = (true, true);
+                s.at = place(u64::MAX);
+                s.leader = group.leader();
+            }
+            println!("leading");
+            while !self.stopping() && !status.failed() && engine.is_owner() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        {
+            let mut s = self.state.lock();
+            (s.leading, s.leader) = (false, None);
+            s.at = place(0);
+        }
+        db.stop_leading();
+        engine.follow_group(None);
+        let planned = began.is_ok() && self.stopping() && !status.failed();
+        if !planned {
+            turn.end();
+        }
+        // Changes on their way become visible first. The group and this function have the engine.
+        let end = Instant::now() + Duration::from_secs(3);
+        while db.changing() > 0 {
+            if Instant::now() > end {
+                turn.end();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if planned && Instant::now() < end {
+            // The same before and after: nobody has written meanwhile.
+            let at = turn.confirm();
+            let follower = Follower::beside(db.dir(), &status).ok();
+            let applied = group.applied();
+            let same = at.is_some() && turn.confirm() == at && at == applied.id.map(|i| i.index);
+            if let (Some(f), true) = (follower, same) {
+                self.state.lock().at = place(applied.index());
+                *db.at.lock() = applied;
+                turn.end();
+                group.hand_over();
+                println!("handed over");
+                return Some(f);
+            }
+        }
+        turn.end();
+        self.state.lock().ready = false;
         eprintln!("no longer leading");
         None
     }

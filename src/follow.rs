@@ -5,7 +5,7 @@
 //! over too early stops the old leader but loses nothing.
 use crate::engine::{
     commit, merged, new_token, read_manifest, remember, write_owner, Delta, Engine, Error, Manifest, Op,
-    Options, Result, Writer,
+    Options, Result, Status, Writer,
 };
 use crate::frame;
 use crate::fsio::{self, crash_point};
@@ -97,6 +97,17 @@ impl Follower {
         delta: Delta,
     ) -> Follower {
         Follower { dir, manifest, log, offset, delta }
+    }
+
+    /// Follows an engine of this process from its present end on. Nothing may be written until
+    /// this returns.
+    pub(crate) fn beside(dir: &Path, status: &Status) -> Result<Follower> {
+        let (log, offset) = status.at();
+        let manifest = read_manifest(dir, Some(status.version()))?.ok_or(Error::Behind)?;
+        if manifest.log.as_ref() != Some(&log) {
+            return Err(Error::Behind);
+        }
+        Ok(Follower { dir: dir.to_path_buf(), manifest, log, offset, delta: Delta::new() })
     }
 
     pub fn position(&self) -> (String, u64) {

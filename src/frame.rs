@@ -108,21 +108,22 @@ pub fn read(from: &mut impl Read) -> std::io::Result<Option<(u64, Vec<u8>)>> {
     Ok(Some((kind, raw)))
 }
 
-/// Reads a log. An invalid tail is dropped only if no later frame proves that
-/// it had been synced. Also returns the length of the valid part.
-pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
-    let mut batches = Vec::new();
+/// (start, end) of each frame.
+pub type Frames = Vec<(usize, usize)>;
+
+/// Finds the frames of a log. An invalid tail is dropped only if no later
+/// frame proves that it had been synced. Also returns the length of the valid part, and the
+/// number that belongs to the log.
+pub fn frames(buf: &[u8], name: &str) -> Result<(Frames, u64, u64)> {
+    let mut all = Vec::new();
     let (mut at, mut seed) = (0, 0);
     while at < buf.len() {
         match decode(buf, at) {
-            Some((durable, payload, next)) => {
+            Some((durable, _, next)) => {
                 if at == 0 {
                     seed = durable;
                 }
-                let ops = decode_ops(payload).ok_or_else(|| Error::Corrupt(name.into()))?;
-                if !ops.is_empty() {
-                    batches.push(ops);
-                }
+                all.push((at, next));
                 at = next;
             }
             None => {
@@ -133,7 +134,20 @@ pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
             }
         }
     }
-    Ok((batches, at as u64))
+    Ok((all, at as u64, seed))
+}
+
+/// Reads a log. Also returns the length of the valid part.
+pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
+    let (all, end, _) = frames(buf, name)?;
+    let mut batches = Vec::new();
+    for (at, next) in all {
+        let ops = decode_ops(&buf[at + HEADER..next]).ok_or_else(|| Error::Corrupt(name.into()))?;
+        if !ops.is_empty() {
+            batches.push(ops);
+        }
+    }
+    Ok((batches, end))
 }
 
 pub fn encode_ops(ops: &[Op]) -> Result<Vec<u8>> {

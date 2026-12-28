@@ -7,6 +7,7 @@ use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
 use grauri::accounts;
 use grauri::backup::{Backup, Plan};
 use grauri::company::{self, Company, Refused};
+use grauri::group::{self, Group};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
@@ -739,6 +740,13 @@ fn metrics(app: &App) -> String {
     }
     if let Some(ha) = &app.db.ha {
         out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", ha.state().leading as u8);
+        if let Some(m) = ha.group().and_then(|g| g.metrics()) {
+            let config = m.membership_config.membership();
+            let (voters, learners) = (config.voter_ids().count(), config.non_write_voter_ids().count());
+            for (name, v) in [("voters", voters as u64), ("learners", learners as u64), ("term", m.current_term)] {
+                out += &format!("# TYPE grauri_group_{name} gauge\ngrauri_group_{name} {v}\n");
+            }
+        }
     }
     if let Some(b) = app.db.backup.get().filter(|_| app.db.still_leads()) {
         for (name, kind, v) in [
@@ -939,8 +947,36 @@ async fn run() {
                 fail("the certificate cannot be read again", 2);
             }
         }
+        if let Some(all) = env("GRAURI_GROUP") {
+            let need = |n: &str| env(n).unwrap_or_else(|| fail(format!("GRAURI_GROUP needs {n}"), 2));
+            let all: Vec<String> = all.split(',').map(|a| a.trim().to_string()).collect();
+            if all.len() < 3 || all.len().is_multiple_of(2) || all.iter().any(|a| !a.contains(':')) {
+                fail("GRAURI_GROUP must name an odd number of pods, 3 or more, each as name.service:port", 2);
+            }
+            if env("GRAURI_BACKUP_LOG_SECONDS").is_some_and(|n| n != "0") {
+                fail("GRAURI_BACKUP_LOG_SECONDS does not work with GRAURI_GROUP", 2);
+            }
+            let own = group::Member {
+                name: need("HOSTNAME"),
+                address: format!("{host}:{}", port(&address)),
+                grpc: format!("{host}:{}", port(&grpc_address)),
+            };
+            let settings = group::Settings {
+                own,
+                all,
+                secret: need("GRAURI_API_KEY"),
+                timeout: std::time::Duration::from_secs(seconds),
+                fingerprint: ha.fingerprint.lock().clone(),
+            };
+            let runtime = tokio::runtime::Handle::current();
+            let group = Group::open(dir.as_ref(), settings, runtime);
+            ha.join(group.unwrap_or_else(|e| fail(format!("GRAURI_GROUP: {e}"), 3)));
+        }
         (ha, host)
     });
+    if ha.is_none() && env("GRAURI_GROUP").is_some() {
+        fail("GRAURI_GROUP needs GRAURI_ADVERTISE", 2);
+    }
     let opened = match &ha {
         Some((ha, host)) => {
             // The name of a pod stays when its address changes.
@@ -975,9 +1011,23 @@ async fn run() {
     if let Some(relay) = relay {
         rest = rest.layer(axum::middleware::from_fn(move |r, next| relay.clone().handle(r, next)));
     }
+    if let Some(group) = ha.as_ref().and_then(|h| h.group().cloned()) {
+        // Not through the relay: these are for this instance, whoever leads.
+        let answer = move |axum::extract::Path(what): axum::extract::Path<String>, request| {
+            let group = group.clone();
+            async move { group.answer(what, request).await }
+        };
+        let own = axum::routing::post(answer).layer(DefaultBodyLimit::disable());
+        rest = axum::Router::new().route("/group/{what}", own).fallback_service(rest);
+    }
     if let Some(tls) = tls.clone() {
         let ha = ha.clone();
-        let notice = Box::new(move |f| ha.iter().for_each(|h| h.fingerprint.lock().clone_from(&f)));
+        let notice = Box::new(move |f: String| {
+            if let Some(h) = &ha {
+                h.fingerprint.lock().clone_from(&f);
+                h.group().iter().for_each(|g| g.renew_certificate(&f));
+            }
+        });
         tokio::spawn(tls.renew(std::time::Duration::from_secs(60), notice));
     }
     tokio::join!(listen(&address, rest, tls.clone(), ha.clone()), listen(&grpc_address, grpc, tls, ha));

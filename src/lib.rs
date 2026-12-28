@@ -18,6 +18,7 @@ mod formula;
 mod frame;
 mod fsio;
 mod gate;
+pub mod group;
 pub mod grpc;
 pub mod ha;
 mod hnsw;
