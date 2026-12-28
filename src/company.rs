@@ -409,7 +409,8 @@ impl Company {
             return Err(Refused("expired", "the answer belongs to no sign-in of this browser".into()));
         }
         if !arg("error").is_empty() {
-            let cut = |n: &str| arg(n).chars().take(300).collect::<String>();
+            // Any visitor can send this. It must not look like other lines of the log.
+            let cut = |n: &str| arg(n).chars().filter(|c| !c.is_control()).take(300).collect::<String>();
             return Err(Refused("refused", format!("{} {}", cut("error"), cut("error_description"))));
         }
         if arg("code").is_empty() {

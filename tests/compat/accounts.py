@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Users, sessions and API keys, on two instances. usage: accounts.py <grauri binary>"""
-import http.client, json, os, signal, subprocess, sys, tempfile, time, warnings
+import atexit, http.client, json, os, signal, subprocess, sys, tempfile, time, warnings
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
@@ -12,6 +12,7 @@ def start(port):
     env = {"GRAURI_DATA": data, "GRAURI_ADDRESS": f"127.0.0.1:{port}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port + 1}", "GRAURI_CACHE": f"/tmp/accounts-{port}",
            "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": MAIN}
     p = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=open(f"/tmp/accounts-{port}.log", "w"))
+    atexit.register(p.kill)
     for _ in range(100):
         try:
             if send("GET", "/readyz", port=port)[0] == 200:
