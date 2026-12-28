@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Like compare.py, for the less common features.
 usage: features.py <reference url> <grauri url>"""
-import json, urllib.error, urllib.request, uuid
+import json, os, urllib.error, urllib.request, uuid
 from common import *
 
 T = "g" if G else "r"  # Both interfaces can be tested at the same time.
@@ -93,7 +93,7 @@ def batch(c, bad):
         return [([p.id.num or p.id.uuid for p in x.result], x.error.code if x.HasField("error") else None, x.error.point_id.num) for x in r.result]
     url = sys.argv[1 if c is A else 2]
     body = {"on_error": "fail_query", "searches": [json.loads(x.model_dump_json(exclude_none=True, by_alias=True)) for x in (good, bad, good)]}
-    r = urllib.request.Request(f"{url}/collections/{DOCS}/points/query/batch", method="POST", data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    r = urllib.request.Request(f"{url}/collections/{DOCS}/points/query/batch", method="POST", data=json.dumps(body).encode(), headers={"content-type": "application/json", **({} if c is A else {"api-key": os.environ.get("GRAURI_API_KEY", "")})})
     try:
         answer = json.loads(urllib.request.urlopen(r).read())["result"]
     except urllib.error.HTTPError as e:

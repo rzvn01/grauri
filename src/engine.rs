@@ -229,6 +229,8 @@ pub struct Status {
     failed: AtomicBool,
     /// The engine is about to end.
     ending: AtomicBool,
+    /// Somebody else keeps the changes until they are in a segment, so the log is not synced.
+    kept_elsewhere: AtomicBool,
     /// Readers of segments; see `Frozen`.
     pins: AtomicU64,
     at: Mutex<(String, u64)>,
@@ -348,8 +350,10 @@ impl Engine {
         agreed && owned_by(&self.dir, &self.token)
     }
 
-    /// From now on, changes need the group, and are refused without `lead`.
+    /// From now on, changes need the group, and are refused without `lead`. After a crash, the last
+    /// ones can be missing: the common log of the group still has them.
     pub(crate) fn follow_group(&self, lead: Option<Arc<dyn Lead>>) {
+        self.status.kept_elsewhere.store(true, Ordering::SeqCst);
         *self.way.write().unwrap() = Way::Group(lead);
     }
 
@@ -491,6 +495,8 @@ pub struct Writer {
     manifest: Manifest,
     log: File,
     log_len: u64,
+    /// As much of the log is on the disk for certain.
+    synced: u64,
     /// Number that belongs to this log, see `frame`.
     seed: u64,
     delta: Delta,
@@ -575,6 +581,7 @@ impl Writer {
             version: AtomicU64::new(claimed.version),
             failed: AtomicBool::new(false),
             ending: AtomicBool::new(false),
+            kept_elsewhere: AtomicBool::new(false),
             pins: AtomicU64::new(0),
             at: Mutex::new((first_log.clone(), 0)),
             trail: Mutex::new(None),
@@ -587,6 +594,7 @@ impl Writer {
             manifest: claimed,
             log,
             log_len,
+            synced: 0,
             seed,
             delta,
             next_file: 1,
@@ -851,7 +859,7 @@ impl Writer {
     fn append(&mut self, group: &[(Vec<Op>, Sender<Result<()>>)]) -> Result<()> {
         let mut buf = Vec::new();
         for (ops, _) in group {
-            frame::encode(&mut buf, self.log_len ^ self.seed, &frame::encode_ops(ops)?)?;
+            frame::encode(&mut buf, self.synced ^ self.seed, &frame::encode_ops(ops)?)?;
         }
         let half = buf.len() / 2;
         self.log.write_all(&buf[..half])?;
@@ -860,7 +868,10 @@ impl Writer {
         crash_point("log-before-sync");
         #[cfg(test)]
         fsio::tests::before_sync(&self.dir)?;
-        fsio::sync_log(&self.log)?;
+        if !self.status.kept_elsewhere.load(Ordering::SeqCst) {
+            fsio::sync_log(&self.log)?;
+            self.synced = self.log_len + buf.len() as u64;
+        }
         crash_point("log-after-sync");
         self.check_owner()?;
         self.log_len += buf.len() as u64;
@@ -963,6 +974,7 @@ impl Writer {
         self.end_merge(true);
         let (log, _) = self.next_log()?;
         self.log.sync_all()?;
+        self.synced = self.log_len;
         let mut next = self.manifest.clone();
         let mut obsolete = std::mem::replace(&mut next.segments, vec![name]);
         obsolete.extend(next.log.replace(log));
@@ -977,6 +989,7 @@ impl Writer {
         let name = self.new_name("log");
         let end = self.log_len;
         (self.log, self.log_len, self.seed) = new_log(&self.dir.join(&name))?;
+        self.synced = 0;
         Ok((name, end))
     }
 
@@ -984,6 +997,7 @@ impl Writer {
     /// the new, empty log.
     fn rotate(&mut self, log_name: String, end: u64, all: bool) -> Result<()> {
         self.log.sync_all()?;
+        self.synced = self.log_len;
         let mut next = self.manifest.clone();
         next.before.extend(next.log.replace(log_name).map(|old| (old, end)));
         let extra = next.before.len().saturating_sub(KEEP_LOGS);

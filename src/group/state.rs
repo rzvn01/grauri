@@ -193,6 +193,7 @@ pub mod tests {
     use crate::engine::Options;
     use crate::group::log::Log;
     use openraft::testing::log::{StoreBuilder, Suite};
+    use openraft::vote::RaftLeaderId;
     use openraft::StorageError;
     use std::path::Path;
 
@@ -236,6 +237,45 @@ pub mod tests {
         })
         .unwrap();
         all
+    }
+
+    /// After a crash of the computer, the engine says truly how far it is, whatever is missing.
+    #[test]
+    fn what_was_not_synced_is_not_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let (engine, _) = open(d.path());
+        let at = |n: u64| {
+            let leader = <Kind as openraft::RaftTypeConfig>::LeaderId::new(1, 1);
+            At { id: Some(Id::new(leader.to_committed(), n)), members: Members::default() }
+        };
+        let write = |from: u64, to: u64| {
+            for n in from..to {
+                let own = Op::Put(format!("p/{n:03}").into(), vec![n as u8; 300]);
+                engine.write_final(vec![own, at(n).write()]).unwrap();
+            }
+        };
+        write(1, 20);
+        engine.flush().unwrap();
+        write(20, 60);
+        let (name, end) = engine.status().at();
+        drop(engine);
+        let path = d.path().join(name);
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len() as u64, end);
+        // A hole with later parts behind it is possible too: the disk writes in any order.
+        for (cut, hole) in [(raw.len(), None), (raw.len() / 2, None), (30, None), (raw.len(), Some(raw.len() / 3))] {
+            let own = tempfile::tempdir().unwrap();
+            for f in std::fs::read_dir(d.path()).unwrap().flatten().filter(|f| f.path().is_file()) {
+                std::fs::copy(f.path(), own.path().join(f.file_name())).unwrap();
+            }
+            let mut bytes = raw[..cut].to_vec();
+            hole.iter().for_each(|h| bytes[*h..*h + 100].fill(0));
+            std::fs::write(own.path().join(path.file_name().unwrap()), bytes).unwrap();
+            let (engine, at) = open(own.path());
+            let n = contents(&engine, own.path()).len() as u64 - 1;
+            assert_eq!(at.index(), n, "{cut} {hole:?}");
+            assert!((19..60).contains(&n) && (n == 59) == (cut == raw.len() && hole.is_none()), "{n}");
+        }
     }
 
     #[test]

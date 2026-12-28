@@ -24,7 +24,9 @@ A.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(c
 
 
 def copy(a, b, *more, code=0):
-    p = subprocess.run([binary, "copy", a, b, *more], capture_output=True, text=True, timeout=120)
+    key = os.environ.get("GRAURI_API_KEY", "")
+    keys = {k: key for k, url in (("FROM_API_KEY", a), ("TO_API_KEY", b)) if url == sys.argv[2]}
+    p = subprocess.run([binary, "copy", a, b, *more], capture_output=True, text=True, timeout=120, env={**os.environ, **keys})
     assert p.returncode == code, (p.returncode, p.stdout, p.stderr)
     return p.stdout + p.stderr
 

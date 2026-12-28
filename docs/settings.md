@@ -22,6 +22,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY` |
 | `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
+| `GRAURI_GROUP` | `storage.perPod` | empty | Every pod has its own volume, see [High availability](technical.md#a-volume-for-each-pod). The fixed names of all pods with their port, the same list everywhere: `grauri-0.pods:6333,grauri-1.pods:6333,grauri-2.pods:6333`. Needs 3, 5 or 7 pods, `GRAURI_ADVERTISE`, `GRAURI_API_KEY`, and the name of the own pod in `HOSTNAME` |
 | `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
 | `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections and for payloads with `on_disk_payload`. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space |
 | `GRAURI_MODELS` | `models.existingClaim` | empty | Directory with embedding models, see [Technical notes](technical.md#models-in-the-server) |
@@ -32,7 +33,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_BACKUP_HOURS` | `backup.hours` | `24` | Hours between two backups, 1 to 744 |
 | `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | 1 to 3650. Older backups are removed, except the newest three |
 | `GRAURI_BACKUP_CHECK_HOURS` | `backup.checkHours` | `168` | The newest backup is restored for a check when the last check is this many hours old, 1 to 744. `0` turns it off. It downloads the whole backup and needs that much free space in the cache directory, see [Technical notes](technical.md#checks) |
-| `GRAURI_BACKUP_LOG_SECONDS` | `backup.logSeconds` | `0` | The logs are copied to the backup storage this often, 5 to 3600 seconds, so that any time can be restored, see [Technical notes](technical.md#restoring-a-chosen-time). `0` turns it off |
+| `GRAURI_BACKUP_LOG_SECONDS` | `backup.logSeconds` | `0` | Not with `GRAURI_GROUP`. The logs are copied to the backup storage this often, 5 to 3600 seconds, so that any time can be restored, see [Technical notes](technical.md#restoring-a-chosen-time). `0` turns it off |
 | `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |
 | `GRAURI_MAX_BODY_MB` | `maxBodyMb` | `64` | Largest request in MiB, 1 to 4096. Requests that only read may have 8 MiB. Uploaded snapshots are not limited |
 | `GRAURI_MEMORY_MB` | `memoryMb` | empty | Memory in MiB that the process may use, at least 64. Close to it, new data is refused with status 507, see [Technical notes](technical.md#when-memory-is-short). Empty takes the limit of the container, or the memory of the machine if there is none. `0` turns this off |

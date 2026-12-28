@@ -46,6 +46,34 @@ Measured on Kubernetes with NFS storage and clients that wrote and searched all 
 
 All instances depend on the one volume. High availability does not replace backups.
 
+### A volume for each pod
+
+With `GRAURI_GROUP` (Helm: `storage.perPod: true`, `replicas: 3`), every pod has its own volume with a full copy of the data. This needs no shared storage: local disks and block storage work too.
+
+| | One shared volume | A volume for each pod |
+| --- | --- | --- |
+| Pods | 1 or more | 3, 5 or 7 |
+| Storage | ReadWriteMany (NFS) for several pods | Any |
+| Survives the loss of | All pods but one, not of the volume | One of 3 pods with its volume, two of 5 |
+| Room | The data once | The data on every volume, and up to 320 MB for the common log |
+| A write waits for | One sync of the volume | A sync on most of the volumes, and the network between them |
+
+How it works:
+
+- The pods agree on one common log with the protocol Raft, through the library [openraft](https://github.com/databendlabs/openraft). A write is acknowledged once most of the pods have synced it. So every leader that can be chosen later has it.
+- Each pod puts what is final into its own engine, whose files are the same as those on a shared volume.
+- Without a majority, nothing is acknowledged. The pods that are left still answer searches. If the pod is restarted then, it answers again once there is a leader, because it cannot know what it has missed.
+- A read with `consistency` asks a majority whether the leader still leads.
+- The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate.
+
+A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
+
+- **Never set back a single volume** to an older copy, for example with a snapshot of the storage. It has forgotten what it acknowledged, and nobody can notice that. Delete it instead.
+- If most of the volumes are lost, the rest does not go on by itself, because acknowledged writes may be missing there. Restore a backup into a new installation.
+- An installation with a shared volume cannot be changed into one with a volume for each pod. Move the data with a backup or `grauri copy`.
+- Snapshots of single collections are files on the volume of the pod that leads at that time. Use backups for everything that has to last.
+- Copying the logs to the backup storage does not work, so a restore brings back the time of a backup.
+
 ## Running it
 
 - With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
@@ -327,6 +355,9 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
 | `tests/compat/memory.py` | Servers in containers with little memory, alone and as a pair: loads until new data is refused, deletes, loads again, restarts and changes the leader. Nothing may be lost, and the system must never end the process (needs root) |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
+| `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
+| `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
+| `tests/compat/company.py` | Sign-in through a provider that also cheats |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
 | `tests/compat/snapshots.py` | Backup, restore and damaged snapshots |
 | `tests/compat/regress.py` | The same random requests to two versions of Grauri |
