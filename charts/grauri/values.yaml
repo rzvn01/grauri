@@ -1,5 +1,6 @@
 # Two pods share one volume: one leads, the other answers searches and takes over. Every pod
-# holds all data in memory. Use 1 where the storage cannot be mounted by several nodes.
+# holds all data in memory. Where the storage cannot be mounted by several nodes, use 3 with
+# storage.perPod, or 1.
 replicas: 2
 # Seconds without a sign of life after which another pod takes over.
 takeoverSeconds: 5
@@ -49,6 +50,10 @@ storage:
   # Empty: ReadWriteMany (NFS) for several pods, ReadWriteOncePod for one. Use ReadWriteOnce if the
   # storage driver does not know ReadWriteOncePod.
   accessMode: ""
+  # Every pod has a volume of its own and a full copy of the data. A write is acknowledged once most
+  # of the pods have stored it, so one of 3 can fail together with its volume. Needs replicas 3, 5 or
+  # 7 and works with any storage, also local disks. Only for new installations.
+  perPod: false
   # Use a claim that exists already.
   existingClaim: ""
 # Original vectors of quantized collections. They are copied here at start and need no backup.

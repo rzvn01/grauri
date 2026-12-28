@@ -1,4 +1,14 @@
-{{- if and (gt (int .Values.replicas) 1) (not .Values.storage.existingClaim) (ne (include "grauri.accessMode" .) "ReadWriteMany") }}
+{{- if .Values.storage.perPod }}
+{{- if not (has (int .Values.replicas) (list 3 5 7)) }}
+{{- fail "storage.perPod needs replicas: 3 (or 5 or 7), so that a majority is left when one fails" }}
+{{- end }}
+{{- if or .Values.storage.existingClaim (not .Values.auth) }}
+{{- fail "storage.perPod needs auth, and makes its own volumes: leave storage.existingClaim empty" }}
+{{- end }}
+{{- if .Values.backup.logSeconds }}
+{{- fail "storage.perPod does not work with backup.logSeconds" }}
+{{- end }}
+{{- else if and (gt (int .Values.replicas) 1) (not .Values.storage.existingClaim) (ne (include "grauri.accessMode" .) "ReadWriteMany") }}
 {{- fail "several replicas need storage.accessMode ReadWriteMany; use replicas: 1 for other storage" }}
 {{- end }}
 {{- $scheme := ternary "HTTPS" "HTTP" (ne .Values.tlsSecret "") }}
@@ -13,6 +23,23 @@ spec:
   replicas: {{ .Values.replicas }}
   podManagementPolicy: Parallel
   revisionHistoryLimit: 3
+  {{- if .Values.storage.perPod }}
+  # Uninstalling the chart keeps the data.
+  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "grauri.selector" . | nindent 10 }}
+      spec:
+        accessModes: [{{ include "grauri.accessMode" . }}]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "grauri.selector" . | nindent 6 }}
@@ -77,6 +104,10 @@ spec:
                   fieldPath: status.podIP
             - name: GRAURI_TAKEOVER_SECONDS
               value: {{ .Values.takeoverSeconds | quote }}
+            {{- end }}
+            {{- if .Values.storage.perPod }}
+            - name: GRAURI_GROUP
+              value: {{ include "grauri.group" . | quote }}
             {{- end }}
             {{- if .Values.auth }}
             - name: GRAURI_API_KEY
@@ -185,7 +216,8 @@ spec:
           # The ports open once all data is loaded.
           startupProbe:
             httpGet:
-              path: /readyz
+              # Of pods with their own volumes, one alone waits for the others. A restart would not help.
+              path: {{ ternary "/livez" "/readyz" .Values.storage.perPod }}
               port: http
               scheme: {{ $scheme }}
             periodSeconds: 5
@@ -233,9 +265,11 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if not .Values.storage.perPod }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ .Values.storage.existingClaim | default (printf "%s-data" .Release.Name) }}
+        {{- end }}
         {{- with .Values.cache.nodeDiskSize }}
         - name: cache
           emptyDir:

@@ -15,7 +15,16 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
 {{- define "grauri.accessMode" -}}
-{{ .Values.storage.accessMode | default (ternary "ReadWriteMany" "ReadWriteOncePod" (gt (int .Values.replicas) 1)) }}
+{{ .Values.storage.accessMode | default (ternary "ReadWriteOnce" (ternary "ReadWriteMany" "ReadWriteOncePod" (gt (int .Values.replicas) 1)) .Values.storage.perPod) }}
+{{- end -}}
+
+{{- /* Every pod by its fixed name, for each other. */ -}}
+{{- define "grauri.group" -}}
+{{- $all := list }}
+{{- range $i := until (int .Values.replicas) }}
+{{- $all = append $all (printf "%s-%d.%s-pods.%s.svc:6333" $.Release.Name $i $.Release.Name $.Release.Namespace) }}
+{{- end }}
+{{- join "," $all }}
 {{- end -}}
 
 {{- define "grauri.secret" -}}

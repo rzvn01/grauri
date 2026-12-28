@@ -57,6 +57,7 @@
         "size": {"type": "string", "pattern": "^[0-9.]+(Mi|Gi|Ti)$"},
         "className": {"type": "string"},
         "accessMode": {"enum": ["", "ReadWriteOncePod", "ReadWriteOnce", "ReadWriteMany"]},
+        "perPod": {"type": "boolean"},
         "existingClaim": {"type": "string"}
       }
     },

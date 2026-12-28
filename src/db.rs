@@ -921,6 +921,16 @@ impl Db {
         self.engine.read().is_some()
     }
 
+    /// In a group, nobody else uses this directory.
+    fn is_alone_here(&self) -> bool {
+        self.ha.as_ref().is_some_and(|h| h.group().is_some())
+    }
+
+    /// Whether files beside those of the engine may be changed here.
+    fn owns_files(&self) -> bool {
+        self.is_alone_here() || self.leads_now() && self.still_leads()
+    }
+
     pub fn still_leads(&self) -> bool {
         self.engine.read().clone().is_some_and(|e| !e.status().failed() && e.is_owner())
     }
@@ -1098,11 +1108,16 @@ impl Db {
             engine.write(chunk.to_vec())?;
         }
         *self.engine.write() = Some(engine);
+        self.clean_files();
+        Ok(())
+    }
+
+    /// Removes index files of collections that do not exist any more.
+    pub(crate) fn clean_files(&self) {
         let all: Vec<_> = self.collections.read().values().cloned().collect();
         let owners = all.iter().flat_map(|c| (0..c.parts.len()).map(|i| c.owner(i)));
         let known: HashSet<String> = owners.collect();
         stored::clean(&self.dir, &|owner| known.contains(owner));
-        Ok(())
     }
 
     /// Number of changes that are not visible yet.
@@ -1155,6 +1170,10 @@ impl Db {
             .room()
             .map_or(LOOK_AGAIN, |(free, _, reserve)| free.saturating_sub(reserve + coming()).min(LOOK_AGAIN));
         *checked = Room { at: Some(Instant::now()), tight: tight(), spare: spare.saturating_sub(more) };
+        if checked.tight.is_none() {
+            // What is accepted here has to fit on the volumes of the others as well.
+            checked.tight = self.ha.as_ref().and_then(|h| h.group()?.short_of_room());
+        }
         checked.tight.map_or(Ok(()), |free| Err(Error::Full(free).into()))
     }
 
@@ -2046,7 +2065,7 @@ fn tend(
     if outdated {
         let names = write_soon(part).graphs_outdated();
         // Standbys read the files of the leader and leave them alone.
-        if db.upgrade().is_some_and(|db| db.leads_now() && db.still_leads()) {
+        if db.upgrade().is_some_and(|db| db.owns_files()) {
             names.iter().for_each(|name| stored::remove(dir, owner, name));
         }
     }
@@ -2066,7 +2085,7 @@ fn tend(
     let grown = part.read().graphs_grown();
     for name in grown {
         let db = db.upgrade()?;
-        if !db.leads_now() {
+        if !db.leads_now() && !db.is_alone_here() {
             break;
         }
         if db.tight().is_some() {
@@ -2074,7 +2093,7 @@ fn tend(
             write_soon(part).graph_is_left(&name);
             continue;
         }
-        let leads = || db.still_leads();
+        let leads = || db.owns_files();
         match stored::save(dir, owner, part, &name, &leads) {
             Ok(true) => write_soon(part).graph_is_stored(&name),
             Ok(false) => {}

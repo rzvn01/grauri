@@ -82,9 +82,11 @@ pub type Entry = openraft::alias::EntryOf<Kind>;
 pub type Members = openraft::alias::StoredMembershipOf<Kind>;
 type Leader = openraft::alias::CommittedLeaderIdOf<Kind>;
 
-/// The common log may take this much room before the oldest files go. A member that was away for
-/// longer gets everything anew.
-const KEEP: u64 = 256 << 20;
+/// The common log may have this many old files before they go, or take a tenth of the volume. A
+/// member that was away for longer gets everything anew.
+const KEEP: u64 = 4;
+/// What a member said about itself counts for this time.
+const RECENT: Duration = Duration::from_secs(20);
 
 pub struct Settings {
     pub own: Member,
@@ -120,9 +122,11 @@ pub struct Group {
     raft: OnceLock<Raft<Kind, Machine>>,
     engine: OnceLock<Arc<Engine>>,
     /// Present addresses. Those in the common log can be old.
-    known: Mutex<HashMap<u64, Member>>,
+    known: Mutex<HashMap<u64, (Hello, Instant)>>,
     receiving: tokio::sync::Mutex<()>,
     joining: tokio::sync::Mutex<()>,
+    /// Held as long as this process lives.
+    _lock: std::fs::File,
     changes: Mutex<u64>,
     changed: Condvar,
 }
@@ -166,6 +170,15 @@ impl Group {
             let volume = Volume { id, name: s.own.name.clone() };
             log::replace(&own, "member", &serde_json::to_vec(&volume).expect("it is valid json"))?;
         }
+        // The engine notices a second process, but the common log would be damaged before.
+        let lock = std::fs::File::open(&file)?;
+        let end = Instant::now() + Duration::from_secs(30);
+        while lock.try_lock().is_err() {
+            if Instant::now() > end {
+                return Err(fail("another process uses this volume".into()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let volume: Volume = serde_json::from_slice(&std::fs::read(&file)?)
             .map_err(|_| Error::Corrupt("group/member".into()))?;
         if volume.name != s.own.name {
@@ -192,6 +205,7 @@ impl Group {
             known: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
             joining: tokio::sync::Mutex::default(),
+            _lock: lock,
             changes: Mutex::new(0),
             changed: Condvar::new(),
         }))
@@ -270,16 +284,33 @@ impl Group {
     }
 
     pub fn where_is(&self, id: u64) -> Option<Member> {
-        self.known.lock().get(&id).cloned()
+        self.known.lock().get(&id).map(|(h, _)| h.member.clone())
+    }
+
+    /// Free bytes of another member that has too few for new data.
+    pub fn short_of_room(&self) -> Option<u64> {
+        let known = self.known.lock();
+        known.values().filter(|(_, at)| at.elapsed() < RECENT).filter_map(|(h, _)| h.short).min()
     }
 
     fn hello(&self) -> Hello {
-        let leader = self.metrics().and_then(|m| m.current_leader);
-        Hello { id: self.id, member: self.own.clone(), fresh: self.log.is_fresh(), leader }
+        let m = self.metrics();
+        let leader = m.as_ref().and_then(|m| m.current_leader);
+        let voters = m.filter(|_| leader.is_some()).map(|m| m.membership_config.voter_ids().collect());
+        let room = crate::fsio::room(&self.dir).ok();
+        let short = room.filter(|(free, all)| *free < crate::fsio::reserve(*all)).map(|r| r.0);
+        Hello {
+            id: self.id,
+            member: self.own.clone(),
+            fresh: self.log.is_fresh(),
+            leader,
+            voters: voters.unwrap_or_default(),
+            short,
+        }
     }
 
     fn met(&self, other: &Hello) {
-        self.known.lock().insert(other.id, other.member.clone());
+        self.known.lock().insert(other.id, (other.clone(), Instant::now()));
     }
 
     async fn greet(&self) -> Vec<Hello> {
@@ -296,13 +327,18 @@ impl Group {
         let mut told = Instant::now();
         loop {
             let all = self.greet().await;
-            if !self.log.is_fresh() {
+            let fresh = self.log.is_fresh();
+            // Also a volume that got everything, but whose leader died before it could vote, and
+            // one that comes back after another one has taken its place.
+            let without = all.iter().find(|h| h.leader.is_some() && !h.voters.contains(&self.id));
+            if !fresh && without.is_none() {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
-            if let Some(old) = all.iter().find(|h| !h.fresh) {
+            if let Some(old) = without.or_else(|| all.iter().find(|h| !h.fresh)) {
                 // There is a group already, so this volume is a new member of it.
-                let leader = old.leader.and_then(|id| self.where_is(id).map(|m| (id, m.address)));
+                let leader = old.leader.filter(|id| *id != self.id);
+                let leader = leader.and_then(|id| self.where_is(id).map(|m| (id, m.address)));
                 if let Some((id, address)) = leader {
                     println!("asking the leader at {address} to be let in");
                     let time = Duration::from_secs(3600);
@@ -369,16 +405,17 @@ impl Group {
     /// Removes old files of the common log once the engine has what is in them.
     async fn tidy(self: Arc<Self>) {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             let (size, Some(last)) = self.log.old() else { continue };
             let applied = self.metrics().and_then(|m| m.last_applied).map_or(0, |i| i.index);
-            if size <= KEEP || applied < last {
+            let all = crate::fsio::room(&self.dir).map_or(u64::MAX, |r| r.1);
+            if size <= (KEEP * log::file_size()).min(all / 10) || applied < last {
                 continue;
             }
             // The library only lets go of what it has seen in contents of this member.
             let raft = self.raft();
             if raft.trigger().snapshot().await.is_ok() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = raft.trigger().purge_log(last).await;
             }
         }

@@ -33,6 +33,9 @@ const FROM: &str = "x-grauri-from";
 /// Number of the member that a message is for. 0 if it is not known.
 const TO: &str = "x-grauri-to";
 const META: &str = "x-grauri-meta";
+/// Length of the body, and a signature for it. Nobody else can make this server read much.
+const SIZE: &str = "x-grauri-size";
+const SIZE_SIGN: &str = "x-grauri-size-sign";
 /// One entry can be as large as a request, which takes more room as an entry.
 const LARGEST: usize = 3 << 30;
 /// Parts of the contents that are sent to a new member.
@@ -126,6 +129,12 @@ pub struct Hello {
     /// It has never belonged to a group.
     pub fresh: bool,
     pub leader: Option<u64>,
+    /// The members with a vote, if it knows the leader.
+    #[serde(default)]
+    pub voters: Vec<u64>,
+    /// Free bytes of its volume, if they are too few for new data.
+    #[serde(default)]
+    pub short: Option<u64>,
 }
 
 impl Group {
@@ -135,22 +144,24 @@ impl Group {
         what: &str,
         to: u64,
         address: &str,
-        meta: Option<String>,
-        body: (Body, String),
+        body: Vec<u8>,
         time: Duration,
     ) -> Result<Bytes, Trouble> {
         let nonce = log_hex(&super::random::<16>());
         let (from, to) = (self.id.to_string(), to.to_string());
-        let (body, body_hash) = body;
-        let meta = meta.unwrap_or_default();
-        let sign = sign(&self.key, &[what, &from, &to, &nonce, &meta, &body_hash]);
+        let size = body.len().to_string();
+        let signs = (
+            sign(&self.key, &["size", what, &from, &to, &nonce, &size]),
+            sign(&self.key, &[what, &from, &to, &nonce, "", &hash(&body)]),
+        );
         let request = Request::post(format!("http://{address}/group/{what}"))
             .header(FROM, &from)
             .header(TO, &to)
             .header(NONCE, &nonce)
-            .header(META, &meta)
-            .header(SIGN, sign)
-            .body(body)
+            .header(SIZE, size)
+            .header(SIZE_SIGN, signs.0)
+            .header(SIGN, signs.1)
+            .body(body.into())
             .map_err(|e| Trouble::Away(e.to_string()))?;
         let work = async {
             let answer = self.client.request(request).await.map_err(|e| {
@@ -185,9 +196,7 @@ impl Group {
         q: &Q,
         time: Duration,
     ) -> Result<A, Trouble> {
-        let body = json(q);
-        let sum = hash(&body);
-        let raw = self.send(what, to, address, None, (body.into(), sum), time).await?;
+        let raw = self.send(what, to, address, json(q), time).await?;
         serde_json::from_slice(&raw).map_err(|e| Trouble::Broken(format!("{address}: {e}")))
     }
 
@@ -218,10 +227,12 @@ impl Group {
                 Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.into_bytes()),
             };
         }
-        if given.len() != 64 || nonce.len() != 32 {
+        let (size, size_sign) = (head(SIZE), head(SIZE_SIGN));
+        if !signed(&self.key, &["size", &what, &from, &to, &nonce, &size], &size_sign) {
             return stranger();
         }
-        let Ok(body) = Limited::new(body, LARGEST).collect().await else { return stranger() };
+        let size = size.parse::<usize>().unwrap_or(0).min(LARGEST);
+        let Ok(body) = Limited::new(body, size).collect().await else { return stranger() };
         let body = body.to_bytes();
         if !right(&hash(&body)) {
             return stranger();
@@ -325,6 +336,7 @@ impl Group {
         if at.and_then(|a| a.id) != meta.last_log_id {
             return Err("the contents do not belong to their number".into());
         }
+        println!("received all contents from the leader, {number} parts");
         crate::fsio::crash_point("contents-received");
         let snapshot = Snapshot { meta, snapshot: Contents::Came(new.expect("it was put back")) };
         let done = raft.install_full_snapshot(vote, snapshot).await.map_err(|e| e.to_string())?;
@@ -432,8 +444,7 @@ impl RaftNetworkV2<Kind> for Link {
         q.entries.iter().for_each(|e| pack(&mut body, &log::encode(e)));
         // Large entries take a while, also on the disk of the other member.
         let time = o.soft_ttl() + Duration::from_millis(body.len() as u64 >> 13);
-        let sum = hash(&body);
-        let raw = self.group.send("append", self.to, &self.address(), None, (body.into(), sum), time).await?;
+        let raw = self.group.send("append", self.to, &self.address(), body, time).await?;
         let done = serde_json::from_slice(&raw).map_err(|e| Trouble::Broken(e.to_string()))?;
         Ok(match done {
             Appended::Yes(id) => Ok(id),

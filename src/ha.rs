@@ -377,7 +377,8 @@ impl Ha {
         }
         // The addresses answer from now on; others need them to begin the group.
         let _ = ready.send(());
-        let mut seen = 0;
+        db.clean_files();
+        let (mut seen, mut tidied) = (0, Instant::now());
         loop {
             let mut f = match follower.take().map_or_else(|| self.load(db), Ok) {
                 Ok(f) => f,
@@ -401,6 +402,13 @@ impl Ha {
                     break;
                 }
                 self.tell(group, db);
+                // The leader does this for itself when it refuses new data.
+                if tidied.elapsed() > Duration::from_secs(60) {
+                    tidied = Instant::now();
+                    if db.tight().is_some() {
+                        let _ = engine.tidy();
+                    }
+                }
                 if !self.stopping() {
                     if let Some(turn) = group.begin() {
                         // Nobody writes now: this member leads and has not begun.

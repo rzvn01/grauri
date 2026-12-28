@@ -1,4 +1,4 @@
-{{- if not .Values.storage.existingClaim }}
+{{- if not (or .Values.storage.existingClaim .Values.storage.perPod) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

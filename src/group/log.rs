@@ -22,8 +22,12 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::oneshot;
 
-/// A file that is larger is followed by a new one.
-const FILE: u64 = 64 << 20;
+/// A file that is larger is followed by a new one. Tests make them small, so that they see many.
+pub fn file_size() -> u64 {
+    static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
+    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_GROUP_FILE_BYTES").ok()?.parse().ok());
+    given.unwrap_or(64 << 20)
+}
 /// Contents of entries that stay in memory for those who read them soon.
 const KEPT: usize = 32 << 20;
 /// Entries that are sent together, unless one alone is larger.
@@ -275,7 +279,7 @@ impl Log {
         let s = self.0.seen.lock();
         let Some(last) = s.files.last() else { return (0, None) };
         let before = s.places.iter().take_while(|(_, p)| !Arc::ptr_eq(&p.file, last)).last();
-        ((s.files.len() as u64 - 1) * FILE, before.map(|(n, _)| *n))
+        ((s.files.len() as u64 - 1) * file_size(), before.map(|(n, _)| *n))
     }
 
     fn tell(&self, w: Work) -> io::Result<()> {
@@ -554,7 +558,7 @@ impl RaftLogStorage<Kind> for Log {
         if before.is_some_and(|b| b + 1 != first) {
             return Err(failed(format!("entry {first} does not follow {before:?}")));
         }
-        if s.files.is_empty() || s.end >= FILE {
+        if s.files.is_empty() || s.end >= file_size() {
             let path = self.0.dir.join(name(first));
             s.files.push(Arc::new(LogFile { path, open: OnceLock::new() }));
             s.end = HEADER as u64;
@@ -717,7 +721,7 @@ mod tests {
                 .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("log-"))
                 .count()
         };
-        assert_eq!((files(), log.old().0), (3, 2 * FILE));
+        assert_eq!((files(), log.old().0), (3, 2 * file_size()));
         // The first ones come from the disk. Not too many at once.
         let part = log.limited_get_log_entries(0, 90).await.unwrap();
         assert_eq!((part.len(), part[1].log_id.index), (2, 1));

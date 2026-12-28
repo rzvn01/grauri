@@ -8,7 +8,9 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
   cut       drop all packets of the leader, then restore them
   standby   the same three for a standby
   wipe      kill one, remove all it has, start it again: a new volume
+  late      the same, and the leader dies while the new volume gets everything
   two       kill two at once: nobody may acknowledge anything until one is back
+  crash     let one end by itself in the middle of writing a file
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
@@ -16,7 +18,7 @@ that acknowledged it, and values never go backwards. A write is all or nothing."
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "two"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "two", "crash"]
 NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
@@ -55,9 +57,14 @@ def clean():
         shutil.rmtree(ROOT)
 
 
-def start(n):
+POINTS = ("group-file-written", "group-file-removed", "group-log-made", "group-log-half-written", "group-log-before-sync", "group-log-after-sync", "adopt-before-commit", "contents-received",
+          "log-half-written", "log-before-sync", "log-after-sync", "files-before-commit", "committed-before-cleanup", "segment-half-written", "written-before-visible", "visible-before-answer")
+reached = {}
+
+
+def start(n, **more):
     env = {"GRAURI_DATA": f"{ROOT}/{n}", "GRAURI_CACHE": f"{ROOT}/cache-{n}", "GRAURI_ADVERTISE": IP[n], "GRAURI_TAKEOVER_SECONDS": "2", "HOSTNAME": n, "GRAURI_API_KEY": KEY,
-           "GRAURI_GROUP": ",".join(f"{x}.group:7000" for x in NODES), "GRAURI_ADDRESS": "0.0.0.0:7000", "GRAURI_GRPC_ADDRESS": "0.0.0.0:7001", **{k: v for k, v in os.environ.items() if k in ("GRAURI_FLUSH_BYTES", "RUST_BACKTRACE")}}
+           "GRAURI_GROUP": ",".join(f"{x}.group:7000" for x in NODES), "GRAURI_ADDRESS": "0.0.0.0:7000", "GRAURI_GRPC_ADDRESS": "0.0.0.0:7001", **{k: v for k, v in os.environ.items() if k in ("GRAURI_FLUSH_BYTES", "GRAURI_GROUP_FILE_BYTES", "RUST_BACKTRACE")}, **more}
     log = open(f"{ROOT}/{n}.log", "ab")
     procs[n] = subprocess.Popen(["ip", "netns", "exec", SPACE[n], BIN], env={**env, "PATH": os.environ["PATH"]}, stdout=log, stderr=log)
 
@@ -207,7 +214,7 @@ def silence():
 def carry_out(fault):
     first = leader()
     others = [n for n in NODES if n != first]
-    victim = first if fault not in ("standby", "wipe", "behind") else R.choice(others if fault != "wipe" else NODES)
+    victim = first if fault not in ("standby", "wipe", "late", "behind") else R.choice(others if fault != "wipe" else NODES)
     kind = R.choice(("kill", "freeze", "cut", "stop")) if fault == "standby" else fault
     if kind in ("kill", "stop"):
         end(victim, signal.SIGKILL if kind == "kill" else signal.SIGTERM)
@@ -234,6 +241,31 @@ def carry_out(fault):
         assert number(victim) != old, "an empty volume must be a new member"
         # From now on it counts: another one may go.
         members(3)
+    elif kind == "late":
+        end(victim, signal.SIGKILL)
+        shutil.rmtree(f"{ROOT}/{victim}")
+        start(victim)
+        time.sleep(R.uniform(0.2, 2))
+        end(first, signal.SIGKILL)
+        time.sleep(R.uniform(0, 1))
+        start(first)
+        members(3)
+    elif kind == "crash":
+        point = R.choice(POINTS)
+        end(victim, signal.SIGKILL)
+        if point in ("contents-received", "adopt-before-commit"):
+            shutil.rmtree(f"{ROOT}/{victim}")
+        start(victim, GRAURI_CRASH_AT=f"{point}:{1 if 'adopt' in point or 'contents' in point else R.randint(1, 30)}")
+        until = time.time() + 10
+        while procs[victim].poll() is None and time.time() < until:
+            time.sleep(0.05)
+        code = procs[victim].poll()
+        assert code in (None, -signal.SIGABRT), f"server {victim} ended with {code} at {point}"
+        reached[point] = reached.get(point, 0) + (code is not None)
+        # Without the crash point, which could still be reached later.
+        if code is None:
+            end(victim, signal.SIGKILL)
+        start(victim)
     elif kind == "two":
         both = R.sample(NODES, 2)
         [end(n, signal.SIGKILL) for n in both]
@@ -266,6 +298,15 @@ def members(want, patience=60):
     raise AssertionError(f"the group does not have {want} members again")
 
 
+def strangers():
+    """Without the key, nobody gets an answer that a member would believe."""
+    for what in ("hello", "append", "vote", "contents", "join"):
+        c = http.client.HTTPConnection(IP["a"], 7000, timeout=5)
+        c.request("POST", "/group/" + what, b"{}", {"api-key": KEY, "x-grauri-from": "1", "x-grauri-to": "0", "x-grauri-nonce": "0" * 32, "x-grauri-size": "2", "x-grauri-sign": "0" * 64, "x-grauri-size-sign": "0" * 64})
+        r = c.getresponse()
+        assert r.status == 403 and not r.read() and not r.headers.get("x-grauri-sign"), what
+
+
 error = None
 atexit.register(clean)
 network()
@@ -273,6 +314,7 @@ network()
 try:
     [ready(n) for n in NODES]
     leader()
+    strangers()
     call("a", "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})
     call("b", "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
 except Exception as e:
@@ -312,6 +354,7 @@ for f in FAULTS:
         print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
 text = "".join(open(f"{ROOT}/{n}.log", errors="replace").read() for n in NODES)
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
+print(f"  everything was sent anew {text.count('received all contents')} times; crashes: {reached}")
 print(f"group: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
