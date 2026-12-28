@@ -12,6 +12,10 @@ LIMITS = {"plain": 400, "quantized": 200, "disk": 160, "pair": 300}
 P, GROUPS = "/collections/c", "/sys/fs/cgroup/grauri-test-%d-%d"
 servers, groups = {}, {}
 CENTERS = np.random.default_rng(0).normal(size=(50, DIM))
+# Texts in the files are long enough that they can never fit into the memory. Otherwise it
+# depends on a few megabytes whether that setting is refused.
+WORDS = {"disk": 24}
+words = 4
 # So that nothing stays behind when the test is stopped.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
@@ -66,7 +70,7 @@ def vector(i):
 
 
 def batch(n):
-    return {"points": [{"id": i, "vector": vector(i), "payload": {"n": n, "text": f"text of point {i} " * 4}} for i in range(n * BATCH, (n + 1) * BATCH)]}
+    return {"points": [{"id": i, "vector": vector(i), "payload": {"n": n, "text": f"text of point {i} " * words}} for i in range(n * BATCH, (n + 1) * BATCH)]}
 
 
 def fill(first, port=PORT, clients=4):
@@ -152,7 +156,8 @@ threading.Thread(target=watch, daemon=True).start()
 
 
 def run(mode):
-    pair, LIMIT = mode == "pair", LIMITS[mode]
+    global words
+    pair, LIMIT, words = mode == "pair", LIMITS[mode], WORDS.get(mode, 4)
     root, other = tempfile.mkdtemp(dir=os.environ.get("ROOT")), PORT + 2
     settings = {"vectors": {"size": DIM, "distance": "Dot"}, "hnsw_config": {"full_scan_threshold": 10}}
     if mode == "quantized":

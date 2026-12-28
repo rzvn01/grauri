@@ -291,6 +291,10 @@ fn document(d: Document) -> Json {
     json!({"text": d.text, "model": d.model, "options": from_map(d.options)})
 }
 
+fn picture(i: Image) -> Json {
+    json!({"image": i.image.map(from_value).unwrap_or_default(), "model": i.model, "options": from_map(i.options)})
+}
+
 fn multi(m: MultiDenseVector) -> Json {
     json!(m.vectors.into_iter().map(|v| v.data).collect::<Vec<_>>())
 }
@@ -302,7 +306,8 @@ fn from_vector(v: Vector) -> Result<Json, Status> {
         Some(Sparse(s)) => json!({"indices": s.indices, "values": s.values}),
         Some(MultiDense(m)) => multi(m),
         Some(Document(d)) => document(d),
-        Some(_) => return unsupported("inference for images and objects"),
+        Some(Image(i)) => picture(i),
+        Some(_) => return unsupported("inference for objects"),
         // Older clients.
         None => match (v.indices, v.vectors_count) {
             (Some(i), _) => json!({"indices": i.data, "values": v.data}),
@@ -365,7 +370,8 @@ fn from_input(v: Option<VectorInput>) -> Result<Json, Status> {
         Sparse(s) => Ok(json!({"indices": s.indices, "values": s.values})),
         MultiDense(m) => Ok(multi(m)),
         Document(d) => Ok(document(d)),
-        _ => unsupported("inference for images and objects"),
+        Image(i) => Ok(picture(i)),
+        _ => unsupported("inference for objects"),
     }
 }
 

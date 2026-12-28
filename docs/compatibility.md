@@ -21,7 +21,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null, has id, has vector, slice |
 | Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
 | Access | API key, read-only key, and tokens (JWT) with the same claims; Grauri adds the claim `grauri_documents` for [some documents of a collection](../SECURITY.md#only-some-documents-of-a-collection) |
-| Text to vector | `qdrant/bm25` and embedding models of the BERT family, computed by the server |
+| Texts and pictures to vectors | `qdrant/bm25`, and [embedding models of many kinds](technical.md#models-in-the-server), computed by the server. Pictures as Base64, not as an address |
 
 ## Added by Grauri
 
@@ -36,7 +36,7 @@ These have no counterpart in Qdrant, and none of them changes an answer that Qdr
 These requests get an error that names the feature:
 
 - Splitting a collection across nodes, shard keys and moving shards
-- Models for images, and models of other kinds than BERT, RoBERTa and XLM-RoBERTa
+- Computing vectors from other objects than texts and pictures
 
 ## Differences
 

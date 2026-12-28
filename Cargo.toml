@@ -14,6 +14,7 @@ http-body-util = "0.1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server", "server-auto", "server-graceful", "service", "tokio"] }
 half = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"

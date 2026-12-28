@@ -357,7 +357,7 @@ A snapshot of Qdrant can be moved the same way: start a temporary Qdrant with it
 
 ## Models in the server
 
-Grauri can turn texts into vectors itself. Put each model into its own folder in the directory `GRAURI_MODELS`, for example `multilingual-minilm` or `intfloat/multilingual-e5-small`. The folder needs `config.json`, `tokenizer.json` and `model.safetensors`, as published on Hugging Face. `sentence_bert_config.json`, `1_Pooling/config.json` and `config_sentence_transformers.json` are used if they exist: they set the longest text, how words are combined, and texts such as `query: ` that some models expect.
+Grauri can turn texts and pictures into vectors itself. Put each model into its own folder in the directory `GRAURI_MODELS`, for example `multilingual-minilm` or `intfloat/multilingual-e5-small`. The folder needs `config.json`, `tokenizer.json` and `model.safetensors` (or its parts with `model.safetensors.index.json`), as published on Hugging Face. `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `2_Dense` and `config_sentence_transformers.json` are used if they exist: they set the longest text, how words are combined, and texts such as `query: ` that some models expect.
 
 Then send texts in place of vectors:
 
@@ -371,7 +371,31 @@ client.upsert("docs", [models.PointStruct(id=1, vector=text("The machine stopped
 client.query_points("docs", query=text("Utilajul s-a oprit brusc"))
 ```
 
-BERT, RoBERTa and XLM-RoBERTa models work, with mean or first token pooling. A model is loaded when it is first used. Computing uses all processors; requests take turns after every 16 texts; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
+These kinds of models work. Each was compared with the official libraries, with short and long texts:
+
+| `model_type` | For example | Compared |
+| --- | --- | --- |
+| `bert`, `roberta`, `xlm-roberta` | `paraphrase-multilingual-MiniLM-L12-v2`, `bge-m3`, `multilingual-e5` | the first |
+| `mpnet` | `all-mpnet-base-v2` | yes |
+| `distilbert` | `multi-qa-distilbert-cos-v1`, `distiluse-base-multilingual-cased-v2` | both |
+| `modernbert` | `gte-modernbert-base`, `granite-embedding-97m-multilingual-r2` | both |
+| `nomic_bert` | `nomic-embed-text-v1.5` | yes |
+| `qwen3` | `Qwen3-Embedding-0.6B` | yes |
+| `clip`, `siglip` | `clip-vit-base-patch32`, `siglip2-base-patch16-224` | both, texts and pictures |
+
+The numbers differ from those of the official libraries by less than 0.001 %. With pooling of the mean, the first or the last token. A model that needs something else is refused with a reason, and never computed wrongly without a word. Mind the licence of a model before you use it.
+
+With `clip` and `siglip`, pictures and texts can be compared with each other: search pictures with words, or with another picture. These models also need `preprocessor_config.json`. Send the picture itself as Base64, PNG, JPEG or WebP; the server never fetches an address:
+
+```python
+import base64
+
+picture = lambda file: models.Image(image=base64.b64encode(open(file, "rb").read()).decode(), model="openai/clip-vit-base-patch32")
+client.upsert("photos", [models.PointStruct(id=1, vector=picture("pump.jpg"))])
+client.query_points("photos", query=models.Document(text="a photo of a pump", model="openai/clip-vit-base-patch32"))
+```
+
+The vectors are not brought to the length 1, so use the distance Cosine. In memory, a model takes 4 bytes for each of its numbers: about 0.4 GB for `all-mpnet-base-v2`, 2.4 GB for `Qwen3-Embedding-0.6B`. A model is loaded when it is first used. Computing uses all processors; requests take turns after every 16 texts; a graphics card is not used. Longer texts are cut at the limit of the model, so split documents into passages first.
 
 ## Rules for documents
 

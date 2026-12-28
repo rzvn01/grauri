@@ -1,9 +1,14 @@
-//! Embedding models that run inside the server: texts become vectors without
-//! another service. Models of the BERT family are read from a directory in the
-//! usual layout of Hugging Face and Sentence Transformers.
+//! Embedding models that run inside the server: texts and pictures become vectors without
+//! another service. Models are read from a directory in the usual layout of Hugging Face and
+//! Sentence Transformers.
+mod file;
+mod nets;
+mod pictures;
+
 use crate::types::{ApiError, ApiResult};
-use candle_core::{DType, Device, Module, Tensor, D};
-use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, VarBuilder};
+use candle_core::{Tensor, D};
+use candle_nn::{linear_b, Linear, Module};
+use nets::{Bert, Captions, Eye, Modern, Net, Nomic, Qwen, Rows};
 use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,36 +19,35 @@ use tokenizers::{Tokenizer, TruncationParams};
 
 /// Texts that are computed together. Similar lengths are grouped.
 const BATCH: usize = 16;
+/// Words that are computed together, unless one text alone is longer.
+const WORDS: usize = 8192;
 
-struct Layer {
-    query: Linear,
-    key: Linear,
-    value: Linear,
-    joined: Linear,
-    norm: LayerNorm,
-    wide: Linear,
-    narrow: Linear,
-    last: LayerNorm,
-}
-
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Pooling {
     Mean,
     First,
+    Last,
+}
+
+/// A step after the result of a text was put together.
+struct Dense {
+    line: Linear,
+    tanh: bool,
 }
 
 struct Model {
     tokenizer: Tokenizer,
-    words: Embedding,
-    places: Embedding,
-    kinds: Option<Embedding>,
-    norm: LayerNorm,
-    layers: Vec<Layer>,
-    heads: usize,
-    /// Number of the first position.
-    start: u32,
+    net: Box<dyn Net>,
+    /// Numbers of a word, for an estimate of the memory.
+    size: usize,
+    fill: u32,
+    /// All texts are filled up to this length. The model learned it that way.
+    fixed: Option<usize>,
     pooling: Pooling,
+    after: Vec<Dense>,
     /// Texts that the model expects in front of queries and documents.
     before: [String; 2],
+    eye: Option<(Eye, pictures::Plan)>,
 }
 
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -75,77 +79,133 @@ fn read(path: &Path) -> Result<Value, Fail> {
     Ok(serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
+/// The module of Sentence Transformers in this folder, for example `2_Dense`.
+fn modules(dir: &Path) -> Vec<(String, String)> {
+    let all = read(&dir.join("modules.json")).unwrap_or(Value::Null);
+    let one = |m: &Value| {
+        let kind = m["type"].as_str()?.rsplit('.').next()?;
+        Some((kind.to_string(), m["path"].as_str()?.to_string()))
+    };
+    all.as_array().into_iter().flatten().filter_map(one).collect()
+}
+
+/// Length of the vectors, from the settings alone.
+fn size_of(dir: &Path) -> Option<u64> {
+    let last = modules(dir).into_iter().rfind(|(kind, _)| kind == "Dense");
+    if let Some((_, path)) = last {
+        return read(&dir.join(path).join("config.json")).ok()?["out_features"].as_u64();
+    }
+    let c = read(&dir.join("config.json")).ok()?;
+    let usual = match c["model_type"].as_str()? {
+        "clip" => return c["projection_dim"].as_u64().or(Some(512)),
+        "siglip" => return c["text_config"]["hidden_size"].as_u64().or(Some(768)),
+        "distilbert" => &c["dim"],
+        "nomic_bert" => &c["n_embd"],
+        _ => &c["hidden_size"],
+    };
+    usual.as_u64()
+}
+
+const KINDS: &str =
+    "bert, roberta, xlm-roberta, mpnet, distilbert, modernbert, nomic_bert, qwen3, clip and siglip";
+
 impl Model {
     fn load(dir: &Path) -> Result<Model, Fail> {
         let config = read(&dir.join("config.json"))?;
-        let number =
-            |k: &str| config[k].as_u64().map(|n| n as usize).ok_or(format!("config.json has no {k}"));
         let kind = config["model_type"].as_str().unwrap_or_default();
-        if !["bert", "roberta", "xlm-roberta"].contains(&kind) {
-            return Err(format!("models of the type `{kind}` are not supported").into());
-        }
-        if !matches!(config["hidden_act"].as_str(), None | Some("gelu"))
-            || !matches!(config["position_embedding_type"].as_str(), None | Some("absolute"))
-        {
-            return Err("this variant of the model is not supported".into());
-        }
-        let (size, places) = (number("hidden_size")?, number("max_position_embeddings")?);
-        let start = if kind == "bert" { 0 } else { config["pad_token_id"].as_u64().unwrap_or(1) as u32 + 1 };
+        let v = file::open(dir)?;
+        let mut eye = None;
+        let (mut most, mut fixed) = (usize::MAX, None);
+        let pictures = |clip: bool| -> Result<_, Fail> {
+            let eye = Eye::load(clip, &config, &v)?;
+            let plan = pictures::Plan::new(&read(&dir.join("preprocessor_config.json"))?, eye.side)?;
+            Ok((eye, plan))
+        };
+        let net: Box<dyn Net> = match kind {
+            "bert" | "roberta" | "xlm-roberta" | "mpnet" | "distilbert" => {
+                let net = Bert::load(kind, &config, v.clone())?;
+                most = net.longest;
+                Box::new(net)
+            }
+            "modernbert" => Box::new(Modern::load(&config, v.clone())?),
+            "nomic_bert" => Box::new(Nomic::load(&config, v.clone())?),
+            "qwen3" => Box::new(Qwen::load(&config, v.clone())?),
+            "clip" | "siglip" => {
+                let clip = kind == "clip";
+                eye = Some(pictures(clip)?);
+                let net = Captions::load(clip, &config, &v)?;
+                most = net.longest;
+                fixed = (!clip).then_some(most);
+                Box::new(net)
+            }
+            _ => return Err(format!("models of the type `{kind}` are not supported, only {KINDS}").into()),
+        };
         let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
-        let limit = read(&dir.join("sentence_bert_config.json")).ok();
-        let limit = limit.and_then(|c| c["max_seq_length"].as_u64()).map_or(places, |n| n as usize);
-        let max_length = limit.min(places - start as usize);
+        let limit =
+            read(&dir.join("sentence_bert_config.json")).ok().and_then(|c| c["max_seq_length"].as_u64());
+        let limit = limit.or(config["max_position_embeddings"].as_u64()).map_or(most, |n| n as usize);
+        let max_length = limit.min(most).max(1);
         tokenizer.with_truncation(Some(TruncationParams { max_length, ..TruncationParams::default() }))?;
         tokenizer.with_padding(None);
-        let file = dir.join("model.safetensors");
-        let raw = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let all = VarBuilder::from_buffered_safetensors(raw, DType::F32, &Device::Cpu)?;
-        let prefix = ["bert", "roberta"]
+        let all = modules(dir);
+        let mut after = Vec::new();
+        for (kind, path) in &all {
+            match kind.as_str() {
+                // Whoever wants vectors of length 1 uses the distance Cosine.
+                "Transformer" | "Pooling" | "Normalize" => {}
+                "Dense" => {
+                    let dir = dir.join(path);
+                    let c = read(&dir.join("config.json"))?;
+                    let number =
+                        |n: &str| c[n].as_u64().map(|n| n as usize).ok_or(format!("{path} has no {n}"));
+                    let tanh = match c["activation_function"].as_str().and_then(|a| a.rsplit('.').next()) {
+                        Some("Tanh") => true,
+                        Some("Identity") | None => false,
+                        Some(other) => return Err(format!("the step `{other}` is not supported").into()),
+                    };
+                    let bias = c["bias"].as_bool().unwrap_or(true);
+                    let v = file::open(&dir)?.pp("linear");
+                    after.push(Dense {
+                        line: linear_b(number("in_features")?, number("out_features")?, bias, v)?,
+                        tanh,
+                    });
+                }
+                other => return Err(format!("the step `{other}` of the model is not supported").into()),
+            }
+        }
+        let path = all.iter().find(|(kind, _)| kind == "Pooling").map_or("1_Pooling", |(_, path)| path);
+        let c = read(&dir.join(path).join("config.json")).unwrap_or(Value::Null);
+        let chosen: Vec<&str> = c
+            .as_object()
             .into_iter()
-            .find(|p| all.contains_tensor(&format!("{p}.embeddings.word_embeddings.weight")));
-        let v = prefix.map_or_else(|| all.clone(), |p| all.pp(p));
-        let e = v.pp("embeddings");
-        let epsilon = config["layer_norm_eps"].as_f64().unwrap_or(1e-12);
-        let kinds = config["type_vocab_size"].as_u64().unwrap_or(0) as usize;
-        let kinds = (kinds > 0).then(|| embedding(kinds, size, e.pp("token_type_embeddings"))).transpose()?;
-        let middle = number("intermediate_size")?;
-        let one = |i: usize| -> candle_core::Result<Layer> {
-            let l = v.pp(format!("encoder.layer.{i}"));
-            let a = l.pp("attention");
-            Ok(Layer {
-                query: linear(size, size, a.pp("self.query"))?,
-                key: linear(size, size, a.pp("self.key"))?,
-                value: linear(size, size, a.pp("self.value"))?,
-                joined: linear(size, size, a.pp("output.dense"))?,
-                norm: layer_norm(size, epsilon, a.pp("output.LayerNorm"))?,
-                wide: linear(size, middle, l.pp("intermediate.dense"))?,
-                narrow: linear(middle, size, l.pp("output.dense"))?,
-                last: layer_norm(size, epsilon, l.pp("output.LayerNorm"))?,
-            })
-        };
-        let pooling = read(&dir.join("1_Pooling/config.json")).unwrap_or(Value::Null);
-        let pooling = match (&pooling["pooling_mode_cls_token"], &pooling["pooling_mode_mean_tokens"]) {
-            (Value::Bool(true), _) => Pooling::First,
-            (_, Value::Bool(true) | Value::Null) => Pooling::Mean,
-            _ => return Err("only mean and first token pooling are supported".into()),
+            .flatten()
+            .filter(|(k, v)| k.starts_with("pooling_mode_") && **v == true)
+            .map(|(k, _)| &k["pooling_mode_".len()..])
+            .collect();
+        let pooling = match chosen[..] {
+            [] if eye.is_some() || kind == "qwen3" => Pooling::Last,
+            [] | ["mean_tokens"] => Pooling::Mean,
+            ["cls_token"] => Pooling::First,
+            ["lasttoken"] => Pooling::Last,
+            _ => return Err(format!("the pooling {} is not supported", chosen.join(" with ")).into()),
         };
         let prompts = read(&dir.join("config_sentence_transformers.json")).unwrap_or(Value::Null);
         let prompt = |names: &[&str]| {
             let found = names.iter().find_map(|n| prompts["prompts"][*n].as_str());
             found.unwrap_or_default().to_string()
         };
-        Ok(Model {
-            tokenizer,
-            words: embedding(number("vocab_size")?, size, e.pp("word_embeddings"))?,
-            places: embedding(places, size, e.pp("position_embeddings"))?,
-            kinds,
-            norm: layer_norm(size, epsilon, e.pp("LayerNorm"))?,
-            layers: (0..number("num_hidden_layers")?).map(one).collect::<candle_core::Result<_>>()?,
-            heads: number("num_attention_heads")?,
-            start,
-            pooling,
-            before: [prompt(&["query"]), prompt(&["document", "passage"])],
-        })
+        let before = [prompt(&["query"]), prompt(&["document", "passage"])];
+        if c["include_prompt"] == false && pooling == Pooling::Mean && before.iter().any(|b| !b.is_empty()) {
+            return Err("a pooling that leaves out the text in front is not supported".into());
+        }
+        let size = config["hidden_size"].as_u64().or(config["dim"].as_u64()).unwrap_or(768) as usize;
+        let fill = config["pad_token_id"].as_u64().or(config["text_config"]["pad_token_id"].as_u64());
+        // The mask hides the filling, so elsewhere its number does not matter.
+        let fill = match fixed {
+            Some(_) => tokenizer.token_to_id("<pad>").or(fill.map(|n| n as u32)).unwrap_or(0),
+            None => 0,
+        };
+        Ok(Model { tokenizer, net, size, fill, fixed, pooling, after, before, eye })
     }
 
     /// One vector per text, not normalised.
@@ -156,7 +216,18 @@ impl Model {
         let mut order: Vec<usize> = (0..tokens.len()).collect();
         order.sort_by_key(|i| tokens[*i].len());
         // The longest first, so that no processor is left with them at the end.
-        let parts: Vec<&[usize]> = order.chunks(BATCH).rev().collect();
+        let mut parts: Vec<&[usize]> = Vec::new();
+        let mut rest = &order[..];
+        while let Some(longest) = rest.last() {
+            let long = tokens[*longest].len().max(1);
+            let n = (WORDS / long).clamp(1, BATCH).min(rest.len());
+            // Filling up a short text to a long one costs more than its own turn.
+            let near = rest[rest.len() - n..].iter().filter(|i| 4 * tokens[**i].len() >= 3 * long).count();
+            let n = near.max(1);
+            let (front, part) = rest.split_at(rest.len() - n);
+            parts.push(part);
+            rest = front;
+        }
         let next = AtomicUsize::new(0);
         let work = || {
             let mut done = Vec::new();
@@ -164,66 +235,93 @@ impl Model {
                 let rows: Vec<&[u32]> = part.iter().map(|i| tokens[*i].get_ids()).collect();
                 // Others get their turn between two parts.
                 let _lane = lanes.take();
+                let words = rows.len() * rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                room(words * self.size * 40 + (128 << 20).min(words * words * 64))?;
                 done.extend(part.iter().copied().zip(self.forward(&rows)?));
             }
-            Ok::<_, candle_core::Error>(done)
+            Ok::<_, Fail>(done)
         };
-        let mut out = vec![Vec::new(); tokens.len()];
-        let done = std::thread::scope(|s| {
-            let more: Vec<_> = (1..lanes.all.min(parts.len())).map(|_| s.spawn(work)).collect();
-            let mut done = vec![work()];
-            done.extend(more.into_iter().map(|t| t.join().expect("the model does not panic")));
-            done
-        });
-        for one in done {
-            one?.into_iter().for_each(|(i, v)| out[i] = v);
-        }
-        Ok(out)
+        together(lanes.all.min(parts.len()), tokens.len(), work)
     }
 
     fn forward(&self, rows: &[&[u32]]) -> candle_core::Result<Vec<Vec<f32>>> {
-        let cpu = &Device::Cpu;
-        let (n, longest) = (rows.len(), rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1));
-        // The mask hides the filling, so its number does not matter.
-        let fill = |f: &dyn Fn(&[u32], usize) -> f32| -> Vec<f32> {
-            rows.iter().flat_map(|r| (0..longest).map(move |i| f(r, i))).collect()
+        let whole: Vec<Vec<u32>>;
+        let filled: Vec<&[u32]>;
+        let rows = match self.fixed {
+            None => Rows::new(rows, self.fill)?,
+            Some(n) => {
+                let one = |r: &&[u32]| [r, &vec![self.fill; n.saturating_sub(r.len())][..]].concat();
+                whole = rows.iter().map(one).collect();
+                filled = whole.iter().map(Vec::as_slice).collect();
+                Rows::new(&filled, self.fill)?
+            }
         };
-        let ids: Vec<u32> =
-            rows.iter().flat_map(|r| (0..longest).map(|i| r.get(i).copied().unwrap_or(0))).collect();
-        let ids = Tensor::from_vec(ids, (n, longest), cpu)?;
-        let mask = Tensor::from_vec(fill(&|r, i| (i < r.len()) as u8 as f32), (n, longest), cpu)?;
-        let hidden = fill(&|r, i| if i < r.len() { 0.0 } else { f32::MIN });
-        let hidden = Tensor::from_vec(hidden, (n, 1, 1, longest), cpu)?;
-        let places: Vec<u32> = (self.start..self.start + longest as u32).collect();
-        let places = Tensor::from_vec(places, (1, longest), cpu)?;
-        let mut x = self.words.forward(&ids)?.broadcast_add(&self.places.forward(&places)?)?;
-        if let Some(kinds) = &self.kinds {
-            x = x.broadcast_add(&kinds.forward(&Tensor::zeros((1, longest), DType::U32, cpu)?)?)?;
-        }
-        x = self.norm.forward(&x)?;
-        let size = x.dim(D::Minus1)?;
-        let split =
-            |x: Tensor| x.reshape((n, longest, self.heads, size / self.heads))?.transpose(1, 2)?.contiguous();
-        for l in &self.layers {
-            let (q, k) = (split(l.query.forward(&x)?)?, split(l.key.forward(&x)?)?);
-            let v = split(l.value.forward(&x)?)?;
-            let scores =
-                (q.matmul(&k.transpose(2, 3)?.contiguous()?)? / ((size / self.heads) as f64).sqrt())?;
-            let shares = candle_nn::ops::softmax(&scores.broadcast_add(&hidden)?, D::Minus1)?;
-            let seen = shares.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((n, longest, size))?;
-            x = l.norm.forward(&(l.joined.forward(&seen)? + x)?)?;
-            let more = l.narrow.forward(&l.wide.forward(&x)?.gelu_erf()?)?;
-            x = l.last.forward(&(more + x)?)?;
-        }
-        let pooled = match self.pooling {
+        let x = self.net.forward(&rows)?;
+        let mut x = match self.pooling {
             Pooling::First => x.narrow(1, 0, 1)?.squeeze(1)?,
+            Pooling::Last => {
+                let one = |(i, n): (usize, &usize)| {
+                    x.narrow(0, i, 1)?.narrow(1, n.saturating_sub(1), 1)?.squeeze(1)
+                };
+                Tensor::cat(&rows.lengths.iter().enumerate().map(one).collect::<Result<Vec<_>, _>>()?, 0)?
+            }
             Pooling::Mean => {
-                let mask = mask.unsqueeze(2)?;
+                let mask = rows.mask.unsqueeze(D::Minus1)?;
                 x.broadcast_mul(&mask)?.sum(1)?.broadcast_div(&mask.sum(1)?.clamp(1f32, f32::MAX)?)?
             }
         };
-        pooled.to_vec2()
+        for d in &self.after {
+            x = d.line.forward(&x)?;
+            if d.tanh {
+                x = x.tanh()?;
+            }
+        }
+        x.to_vec2()
     }
+
+    /// One vector per picture, not normalised.
+    fn see(&self, all: &[&str], lanes: &Lanes) -> Result<Vec<Vec<f32>>, Fail> {
+        let (eye, plan) = self.eye.as_ref().ok_or("the model does not know pictures")?;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(one) = all.get(i) else { return Ok::<_, Fail>(done) };
+                let _lane = lanes.take();
+                done.push((i, eye.look(plan.read(one)?)?));
+            }
+        };
+        together(lanes.all.min(all.len()), all.len(), work)
+    }
+}
+
+/// Memory for one more part of the work, or a refusal before the system ends the process.
+fn room(need: usize) -> Result<(), Fail> {
+    if crate::memory::lacks(need) {
+        return Err(
+            "the memory is too full to compute with a model now. Send shorter or fewer texts, or try again"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+type Done = Result<Vec<(usize, Vec<f32>)>, Fail>;
+
+/// Runs the same work in several threads and puts the results in their places.
+fn together(threads: usize, count: usize, work: impl Fn() -> Done + Sync) -> Result<Vec<Vec<f32>>, Fail> {
+    let done = std::thread::scope(|s| {
+        let more: Vec<_> = (1..threads).map(|_| s.spawn(&work)).collect();
+        let mut done = vec![work()];
+        done.extend(more.into_iter().map(|t| t.join().expect("the model does not panic")));
+        done
+    });
+    let mut out = vec![Vec::new(); count];
+    for one in done {
+        one?.into_iter().for_each(|(i, v)| out[i] = v);
+    }
+    Ok(out)
 }
 
 /// Computations at the same time: one for each processor, because most steps of a
@@ -301,9 +399,11 @@ pub fn warm() {
 /// Names and vector sizes.
 pub fn list() -> Value {
     let Some(models) = MODELS.get() else { return json!([]) };
-    let size =
-        |n: &String| read(&models.dir.join(n).join("config.json")).map(|c| c["hidden_size"].clone()).ok();
-    models.names.iter().map(|n| json!({"name": n, "size": size(n)})).collect()
+    let one = |n: &String| {
+        let dir = models.dir.join(n);
+        json!({"name": n, "size": size_of(&dir), "pictures": dir.join("preprocessor_config.json").is_file()})
+    };
+    models.names.iter().map(one).collect()
 }
 
 impl Models {
@@ -344,8 +444,12 @@ fn is_text(v: &Value) -> bool {
     v["text"].is_string() && model != "bm25" && model != "qdrant/bm25"
 }
 
+fn is_picture(v: &Value) -> bool {
+    v["image"].is_string() && v["model"].is_string()
+}
+
 fn collect<'a>(v: &'a mut Value, out: &mut Vec<&'a mut Value>) {
-    if v.is_object() && is_text(v) {
+    if v.is_object() && (is_text(v) || is_picture(v)) {
         out.push(v);
         return;
     }
@@ -361,25 +465,31 @@ fn collect<'a>(v: &'a mut Value, out: &mut Vec<&'a mut Value>) {
     }
 }
 
-/// Replaces `{"text": ..., "model": ...}` in a request by the vector of the text.
+/// Replaces `{"text": ..., "model": ...}` in a request by the vector of the text, and
+/// `{"image": ..., "model": ...}` by that of the picture.
 pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
     let Some(models) = MODELS.get() else { return Ok(()) };
     let mut found = Vec::new();
     collect(body, &mut found);
     let most = if query { 64 } else { 2000 };
     if found.len() > most {
-        return Err(ApiError::BadRequest(format!("a request may have at most {most} texts for models")));
+        return Err(ApiError::BadRequest(format!(
+            "a request may have at most {most} texts and pictures for models"
+        )));
     }
-    let mut by_model: BTreeMap<String, Vec<&mut Value>> = BTreeMap::new();
+    let mut by_model: BTreeMap<(String, bool), Vec<&mut Value>> = BTreeMap::new();
     for v in found {
-        by_model.entry(v["model"].as_str().unwrap_or_default().to_string()).or_default().push(v);
+        let model = v["model"].as_str().unwrap_or_default().to_string();
+        by_model.entry((model, is_picture(v))).or_default().push(v);
     }
-    for (name, list) in by_model {
+    for ((name, picture), list) in by_model {
         let model = models.get(&name)?;
-        let texts: Vec<&str> = list.iter().map(|v| v["text"].as_str().unwrap_or_default()).collect();
+        let key = if picture { "image" } else { "text" };
+        let all: Vec<&str> = list.iter().map(|v| v[key].as_str().unwrap_or_default()).collect();
         // Everybody waits for the same processors, so a long queue helps nobody.
         let _place = Place::take()?;
-        let vectors = model.embed(&texts, query, &models.lanes[query as usize]);
+        let lanes = &models.lanes[query as usize];
+        let vectors = if picture { model.see(&all, lanes) } else { model.embed(&all, query, lanes) };
         let vectors = vectors.map_err(|e| ApiError::BadRequest(format!("model `{name}`: {e}")))?;
         for (v, vector) in list.into_iter().zip(vectors) {
             *v = json!(vector);
