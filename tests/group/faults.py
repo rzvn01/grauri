@@ -9,7 +9,10 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
   standby   the same three for a standby
   wipe      kill one, remove all it has, start it again: a new volume
   late      the same, and the leader dies while the new volume gets everything
+  half      a new volume takes the place of an old one, and the leader dies between the two
+            steps of that change
   two       kill two at once: nobody may acknowledge anything until one is back
+  all       kill all at once and start them with another API key
   crash     let one end by itself in the middle of writing a file
   behind    kill one, write more than the others keep in their log, start it again
 
@@ -18,7 +21,7 @@ that acknowledged it, and values never go backwards. A write is all or nothing."
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "two", "crash"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "two", "all", "crash"]
 NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
@@ -212,6 +215,7 @@ def silence():
 
 
 def carry_out(fault):
+    global KEY
     first = leader()
     others = [n for n in NODES if n != first]
     victim = first if fault not in ("standby", "wipe", "late", "behind") else R.choice(others if fault != "wipe" else NODES)
@@ -250,6 +254,27 @@ def carry_out(fault):
         time.sleep(R.uniform(0, 1))
         start(first)
         members(3)
+    elif kind == "half":
+        victim, *rest = R.sample(NODES, 3)
+        for n in rest:
+            end(n, signal.SIGTERM)
+            start(n, GRAURI_CRASH_AT="group-half-changed")
+            ready(n)
+        end(victim, signal.SIGKILL)
+        shutil.rmtree(f"{ROOT}/{victim}")
+        start(victim)
+        until = time.time() + 60
+        while all(procs[n].poll() is None for n in rest):
+            assert time.time() < until, "nobody ended between the two steps"
+            time.sleep(0.02)
+        time.sleep(R.uniform(0, 1))
+        for n in rest:
+            if procs[n].poll() is None:
+                end(n, signal.SIGKILL)
+            assert procs[n].poll() in (-signal.SIGABRT, -signal.SIGKILL), f"server {n} ended with {procs[n].poll()}"
+            start(n)
+        # Somebody has to finish the change, or the lost volume counts for ever.
+        members(3)
     elif kind == "crash":
         point = R.choice(POINTS)
         end(victim, signal.SIGKILL)
@@ -275,6 +300,10 @@ def carry_out(fault):
         leader()
         time.sleep(R.uniform(0, 1))
         start(both[1])
+    elif kind == "all":
+        [end(n, signal.SIGKILL) for n in NODES]
+        KEY = f"another-key-{R.random()}"
+        [start(n) for n in NODES]
     elif kind == "behind":
         end(victim, signal.SIGKILL)
         big = "x" * 200_000

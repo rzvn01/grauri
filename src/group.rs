@@ -384,12 +384,26 @@ impl Group {
         }
     }
 
+    /// A change of the voters can have two steps. If the leader dies between them, both the old
+    /// and the new voters count, also a volume that is lost, and the next failure would stop all
+    /// writes. The library leaves the second step to whoever leads then. Only for those who hold
+    /// `joining`.
+    async fn finish_change(&self) -> Result<(), String> {
+        let Some(m) = self.metrics().filter(|m| m.current_leader == Some(self.id)) else { return Ok(()) };
+        let configs = m.membership_config.membership().get_joint_config();
+        let Some(new) = configs.last().filter(|_| configs.len() > 1) else { return Ok(()) };
+        println!("finishing a change of the members that was interrupted");
+        self.raft().change_membership(new.clone(), false).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Makes a volume a member, in the place of the last one of the same pod. It votes only once
     /// it has everything.
     async fn let_in(&self, other: Hello) -> Result<(), String> {
         let _one = self.joining.lock().await;
         let raft = self.raft();
         let text = |e: &dyn std::fmt::Display| e.to_string();
+        self.finish_change().await?;
         let m = self.metrics().ok_or("this member is just starting")?;
         if m.current_leader != Some(self.id) {
             return Err("another member leads".into());
@@ -424,6 +438,12 @@ impl Group {
     /// Takes the vote of pods that are not in the list any more. Otherwise they would count as
     /// pods that have failed.
     async fn dismiss(&self) {
+        // Whoever is let in takes a while. What is read here must not be older than that.
+        let Ok(_one) = self.joining.try_lock() else { return };
+        if let Err(e) = self.finish_change().await {
+            eprintln!("the change of the members is not finished: {e}; trying again");
+            return;
+        }
         let Some(m) = self.metrics().filter(|m| m.current_leader == Some(self.id)) else { return };
         let config = m.membership_config.membership();
         let listed = |name: &str| name == self.own.name || self.others.iter().any(|a| pod(a) == name);
@@ -431,7 +451,6 @@ impl Group {
         let gone = config.nodes().filter(|(id, m)| voters.contains(id) && !listed(&m.name));
         // One after the other, so that a wrong list does less harm.
         let Some((id, member)) = gone.map(|(id, m)| (*id, m.name.clone())).next() else { return };
-        let _one = self.joining.lock().await;
         println!("{member} is not in the list of the group and leaves it");
         let rest: BTreeSet<u64> = voters.into_iter().filter(|v| *v != id).collect();
         if let Err(e) = self.raft().change_membership(rest, false).await {

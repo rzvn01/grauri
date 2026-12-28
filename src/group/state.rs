@@ -138,8 +138,12 @@ impl RaftStateMachine<Kind> for Machine {
             ops.push(at.write());
             let engine = self.engine.clone();
             blocking(move || engine.write_final(ops)).await?;
+            let half = at.members != self.at.members && at.members.get_joint_config().len() > 1;
             self.at = at;
             (self.told)();
+            if half {
+                crate::fsio::crash_point("group-half-changed");
+            }
             waiting.into_iter().for_each(|w| w.send(()));
         }
         Ok(())
