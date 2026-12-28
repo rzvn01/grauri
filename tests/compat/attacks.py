@@ -237,7 +237,7 @@ for path, body in (("/points/search/matrix/pairs", {"sample": 2000, "limit": 200
     alive(path)
 assert send("POST", B + "/points/query/groups", {"query": [1] * 8, "group_by": "t", "limit": 10, "group_size": 10**6}, key=READ)[0] == 200
 begin = time.time()
-status, r = send("POST", B + "/points/count", {"filter": {"must": [{"is_empty": {"key": "zz"}}] * 250000}}, key=READ)
+status, r = send("POST", B + "/points/count", {"filter": {"must": [{"is_empty": {"key": "z.z.z.z.z.z.z.z"}}] * 150000}}, key=READ)
 assert status == 400 and b"seconds" in r and time.time() - begin < 45, (status, r[:200], time.time() - begin)
 alive("a filter with very many conditions")
 assert send("PUT", "/collections/half", {"vectors": {"size": 2, "distance": "Dot", "datatype": "float16"}})[0] == 200
