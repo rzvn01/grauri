@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokenizers::{Tokenizer, TruncationParams};
 
 /// Texts that are computed together. Similar lengths are grouped.
@@ -228,13 +229,14 @@ impl Model {
             parts.push(part);
             rest = front;
         }
-        let next = AtomicUsize::new(0);
+        let (next, until) = (AtomicUsize::new(0), crate::limits::until());
         let work = || {
             let mut done = Vec::new();
             while let Some(part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let rows: Vec<&[u32]> = part.iter().map(|i| tokens[*i].get_ids()).collect();
                 // Others get their turn between two parts.
                 let _lane = lanes.take();
+                time(until)?;
                 let words = rows.len() * rows.iter().map(|r| r.len()).max().unwrap_or(0);
                 room(words * self.size * 40 + (128 << 20).min(words * words * 64))?;
                 done.extend(part.iter().copied().zip(self.forward(&rows)?));
@@ -282,18 +284,27 @@ impl Model {
     /// One vector per picture, not normalised.
     fn see(&self, all: &[&str], lanes: &Lanes) -> Result<Vec<Vec<f32>>, Fail> {
         let (eye, plan) = self.eye.as_ref().ok_or("the model does not know pictures")?;
-        let next = AtomicUsize::new(0);
+        let (next, until) = (AtomicUsize::new(0), crate::limits::until());
         let work = || {
             let mut done = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(one) = all.get(i) else { return Ok::<_, Fail>(done) };
                 let _lane = lanes.take();
+                time(until)?;
                 done.push((i, eye.look(plan.read(one)?)?));
             }
         };
         together(lanes.all.min(all.len()), all.len(), work)
     }
+}
+
+/// Ends the work once the request has no time left. Asked before every part of it.
+fn time(until: Option<Instant>) -> Result<(), Fail> {
+    if until.is_some_and(|t| Instant::now() > t) {
+        return Err("computing with the model takes too long. Send fewer or shorter texts or pictures".into());
+    }
+    Ok(())
 }
 
 /// Memory for one more part of the work, or a refusal before the system ends the process.
@@ -419,7 +430,7 @@ impl Models {
         if parts.len() > 2 || parts.iter().any(odd) || !dir.join("config.json").is_file() {
             return Err(bad(format!("the server has no model `{name}`")));
         }
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let m = Model::load(&dir).map_err(|e| {
             eprintln!("model {name}: {e}");
             bad(format!("the model `{name}` cannot be used: {e}"))

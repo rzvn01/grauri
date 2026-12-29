@@ -144,6 +144,11 @@ fn stop(why: String) -> ! {
     resume_unwind(Box::new(Stop(why)))
 }
 
+/// When the time of the request in this thread is over, if it has a limit.
+pub fn until() -> Option<Instant> {
+    WORK.get().map(|w| w.until)
+}
+
 /// Counts steps of about 100 ns.
 #[inline]
 pub fn tick(steps: usize) {
