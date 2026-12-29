@@ -41,7 +41,7 @@ This setup has no API key, so keep it on your own computer.
 
 ## Install
 
-- Kubernetes: `helm install grauri charts/grauri` starts two pods on a shared (ReadWriteMany) volume. With `--set storage.perPod=true,replicas=3`, three pods have a volume each, on any storage. Options are in [values.yaml](charts/grauri/values.yaml)
+- Kubernetes: `helm install grauri charts/grauri` starts two pods on a shared (ReadWriteMany) volume. With `--set storage.perPod=true,replicas=3,existingSecret=grauri-keys`, three pods have a volume each, on any storage; make the secret first, with an entry `api-key`. Options are in [values.yaml](charts/grauri/values.yaml)
 - [All settings](docs/settings.md)
 - [What works and what differs from Qdrant](docs/compatibility.md)
 - [Technical notes](docs/technical.md): storage, memory, backups and limits

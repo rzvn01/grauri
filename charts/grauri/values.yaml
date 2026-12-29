@@ -11,7 +11,8 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 # Secret with the key api-key and, optionally, read-only-api-key.
-# Empty creates one with a random api-key that is kept on upgrades.
+# Empty creates one with a random api-key that is kept on upgrades. storage.perPod needs one that
+# exists.
 existingSecret: ""
 # Set to false only where nothing else can reach the service.
 auth: true
@@ -52,7 +53,7 @@ storage:
   accessMode: ""
   # Every pod has a volume of its own and a full copy of the data. A write is acknowledged once most
   # of the pods have stored it, so one of 3 can fail together with its volume. Needs replicas 3, 5 or
-  # 7 and works with any storage, also local disks. Only for new installations.
+  # 7, an existingSecret, and works with any storage, also local disks. Only for new installations.
   perPod: false
   # Use a claim that exists already.
   existingClaim: ""
