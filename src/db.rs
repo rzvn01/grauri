@@ -3,8 +3,8 @@ use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
-use crate::far::{self, Cells, Far, Placed, Term, HIDDEN};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
+use crate::far::{self, Cells, Far, Placed, Term, HIDDEN};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
@@ -174,6 +174,8 @@ pub struct Db {
     front: RwLock<Front>,
     /// How often everything was loaded. Meanwhile, collections seem to be missing.
     loads: AtomicUsize,
+    /// Parts that seem to belong to nothing, and since when.
+    orphans: Mutex<BTreeMap<String, Instant>>,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -267,6 +269,13 @@ impl Drop for Claim<'_> {
 }
 
 type Front = (String, Term);
+
+/// A part that belongs to no collection is removed after this time. Tests do not wait so long.
+fn grace() -> Duration {
+    static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
+    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_ORPHAN_SECONDS").ok()?.parse().ok());
+    Duration::from_secs(given.unwrap_or(900))
+}
 
 type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
 
@@ -859,7 +868,8 @@ impl Update {
                     _ => return None,
                 };
                 let n = usize::read(b)?;
-                let one = |_| Some(Point { id: Wire::read(b)?, payload: Wire::read(b)?, vectors: Wire::read(b)? });
+                let one =
+                    |_| Some(Point { id: Wire::read(b)?, payload: Wire::read(b)?, vectors: Wire::read(b)? });
                 let points = (0..n).map(one).collect::<Option<_>>()?;
                 Update::Upsert { points, mode, only: filter(b)? }
             }
@@ -1064,6 +1074,7 @@ impl Db {
             cells: OnceLock::new(),
             front: RwLock::default(),
             loads: AtomicUsize::new(0),
+            orphans: Mutex::default(),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -1189,6 +1200,14 @@ impl Db {
             }
             Ok(())
         })?;
+        // Its points are in other cells, each of which has a backup of its own.
+        let divided = |f: &(String, Value)| !f.1["placed"].is_null() || !f.1["share"].is_null();
+        if let Some((name, _)) = found.values().find(|f| only.is_some() && divided(f)) {
+            let how = "Restore everything into new servers: first the front, then the other cells";
+            return Err(bad(format!(
+                "`{name}` has parts in several cells and cannot be restored alone. {how}"
+            )));
+        }
         let taken: Vec<&str> = found.values().map(|f| f.0.as_str()).filter(|n| self.get(n).is_ok()).collect();
         if !taken.is_empty() && !replace {
             let list = taken.join(", ");
@@ -1772,12 +1791,13 @@ impl Db {
     pub fn tend_cells(&self) {
         let loads = self.loads.load(Ordering::SeqCst);
         let Some(cells) = self.cells.get().filter(|_| self.still_leads()) else { return };
-        for cell in 0..cells.len() {
+        for cell in 0..cells.count() {
             // A cell that does not answer is asked again the next time.
             let Ok(parts) = cells.list(cell) else { continue };
             for (name, config, schema) in parts {
                 let mut path = name.split('/').skip(1);
-                let (id, part) = (path.next().unwrap_or(""), path.next().and_then(|p| p.parse::<usize>().ok()));
+                let (id, part) =
+                    (path.next().unwrap_or(""), path.next().and_then(|p| p.parse::<usize>().ok()));
                 let making = cells.making.lock().contains(id);
                 let all: Vec<(String, Arc<Collection>)> =
                     self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect();
@@ -1788,6 +1808,7 @@ impl Db {
                 let right = |p: &Placed| part.is_some_and(|i| p.cells.get(i) == Some(&cell));
                 match own {
                     Some((of, c)) if c.placed.as_ref().is_some_and(|p| right(p)) => {
+                        self.orphans.lock().remove(&name);
                         let placed = c.placed.clone().expect("it was just looked at");
                         // Whoever changes the settings now takes care of them.
                         let Some(_one) = placed.settings.try_lock() else { continue };
@@ -1796,8 +1817,14 @@ impl Db {
                         }
                     }
                     _ if making => {}
+                    // Perhaps the cell was just restored, and the front will be in a moment.
+                    _ if self.orphans.lock().entry(name.clone()).or_insert_with(Instant::now).elapsed()
+                        < grace() => {}
                     _ => match cells.change(cell, &name, far::DELETE, true, &|_| {}) {
-                        Ok(()) => println!("removed `{name}`, which belonged to no collection any more"),
+                        Ok(()) => {
+                            self.orphans.lock().remove(&name);
+                            println!("removed `{name}`, which belonged to no collection any more");
+                        }
                         Err(e) => eprintln!("`{name}` belongs to no collection, but stays: {e:?}"),
                     },
                 }
@@ -1869,7 +1896,8 @@ impl Db {
         check_name(name)?;
         check_depth(&[&config])?;
         check_payload_settings(&config)?;
-        let parts = config["shard_number"].as_u64().filter(|n| *n > 1);
+        let parts = config["shard_number"].as_u64().unwrap_or(parts::usual() as u64);
+        let parts = Some(parts).filter(|n| *n > 1);
         let (Some(parts), Some(cells)) = (parts, self.cells.get()) else {
             return self.make(name, json!({"config": config}));
         };
@@ -2058,12 +2086,7 @@ impl Db {
         self.remove_vector_from(&c, name, vector)
     }
 
-    pub(crate) fn remove_vector_from(
-        &self,
-        c: &Arc<Collection>,
-        name: &str,
-        vector: &str,
-    ) -> ApiResult<u64> {
+    pub(crate) fn remove_vector_from(&self, c: &Arc<Collection>, name: &str, vector: &str) -> ApiResult<u64> {
         self.change_vectors(c, name, |config, _| {
             if vector.is_empty() && config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
                 config["vectors"] = json!({});
@@ -2145,6 +2168,14 @@ impl Db {
     /// For each collection: checksummed frames, the settings first, then the points,
     /// then their number.
     pub fn export(&self, only: Option<&str>, out: &mut impl std::io::Write) -> ApiResult<()> {
+        let all = self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect::<Vec<_>>();
+        let wanted = only.map(|n| self.find(n)).transpose()?;
+        let meant = |c: &Arc<Collection>| wanted.as_ref().is_none_or(|w| Arc::ptr_eq(w, c));
+        if let Some((name, _)) = all.iter().find(|(_, c)| (c.placed.is_some() || c.share > 0) && meant(c)) {
+            return Err(bad(format!(
+                "`{name}` has parts in several cells, and a snapshot is of one server. Use `grauri copy` or backups"
+            )));
+        }
         let only = match only {
             Some(name) => {
                 self.get(name)?;
@@ -2485,7 +2516,8 @@ impl Db {
             }
         }
         let own = update.split(placed.cells.len());
-        let asked: Vec<usize> = (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
+        let asked: Vec<usize> =
+            (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
         let cells = placed.link(self.cells.get())?;
         let one = |n: usize| {
             let i = asked[n];

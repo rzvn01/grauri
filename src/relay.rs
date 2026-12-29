@@ -147,7 +147,7 @@ impl Relay {
         if own || local || self.refused(&r) {
             return next.run(r).await;
         }
-        if !self.grpc && path == "/part/ask" {
+        if !self.grpc && path == "/part/ask" && !r.headers().contains_key(NEWEST) {
             // From the front, which must find what it has just written.
             let leader = self.ha.state().leader.filter(|_| !r.headers().contains_key(FORWARDED));
             return match leader.filter(|_| !self.ha.state().leading) {
@@ -171,7 +171,7 @@ impl Relay {
         let sign_in = !self.grpc && parts_of(path).first().is_some_and(|p| p == "auth");
         let limit = if sign_in {
             16 << 10
-        } else if self.reads(&r) {
+        } else if self.reads(&r) && !path.starts_with("/part/") {
             self.limit.min(READ_LIMIT)
         } else {
             self.limit

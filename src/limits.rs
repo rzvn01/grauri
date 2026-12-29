@@ -511,27 +511,31 @@ mod tests {
     fn work_beside_each_other_counts_for_one_request() {
         let _alone = ALONE.lock();
         for _ in 0..200 {
-            let (r, held) = run(true, || Ok(beside(5, |i| {
-                spend(1000 * i);
-                // The same thread can answer another request in between.
-                let (inner, other) = run(true, || {
-                    spend(7);
-                    Ok(i)
-                });
-                assert_eq!((inner.unwrap(), other.size()), (i, 7));
-                i * i
-            })));
+            let (r, held) = run(true, || {
+                Ok(beside(5, |i| {
+                    spend(1000 * i);
+                    // The same thread can answer another request in between.
+                    let (inner, other) = run(true, || {
+                        spend(7);
+                        Ok(i)
+                    });
+                    assert_eq!((inner.unwrap(), other.size()), (i, 7));
+                    i * i
+                }))
+            });
             assert_eq!((r.unwrap(), held.size()), (vec![0, 1, 4, 9, 16], 10_000));
         }
         // One that is stopped stops all, after the others have ended.
         let ended = AtomicUsize::new(0);
-        let (r, _held) = run(true, || Ok(beside(4, |i| {
-            if i == 2 {
-                fail(ApiError::NotFound("two".into()));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            ended.fetch_add(1, Ordering::SeqCst);
-        })));
+        let (r, _held) = run(true, || {
+            Ok(beside(4, |i| {
+                if i == 2 {
+                    fail(ApiError::NotFound("two".into()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                ended.fetch_add(1, Ordering::SeqCst);
+            }))
+        });
         assert!(matches!(r, Err(ApiError::NotFound(m)) if m == "two"));
         assert_eq!(ended.load(Ordering::SeqCst), 3);
         // In a thread without a limit nothing is counted.

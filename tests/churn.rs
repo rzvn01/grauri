@@ -299,7 +299,7 @@ fn churn(parts: usize, in_files: bool) {
     // with a change would leave some out.
     let seen = everything(db);
     let start = Instant::now();
-    while c.read().indexed() + 1000 < c.read().slots() {
+    while c.read().state().indexed + 1000 < c.read().slots() {
         assert!(start.elapsed() < Duration::from_secs(60), "the index is not complete");
         std::thread::sleep(Duration::from_millis(50));
     }

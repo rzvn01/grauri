@@ -9,7 +9,7 @@ use grauri::backup::{Backup, Plan};
 use grauri::company::{self, Company, Refused};
 use grauri::group::{self, Group};
 use grauri::ha::{Ha, Settings};
-use grauri::relay::{parts_of, refused, Relay, RETRY};
+use grauri::relay::{parts_of, refused, Relay, NEWEST, RETRY};
 use grauri::types::{ApiError, Fault};
 use grauri::{
     answer, api, copy, db::Db, far, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error,
@@ -514,8 +514,10 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     // The rights may have changed while the body arrived, or while others were in front.
     let who = app.keys.check(&app.db, &headers);
     let work = app.clone();
+    let strict = headers.contains_key(NEWEST) || args.iter().any(|(k, _)| k == "consistency");
     let result = tokio::task::spawn_blocking(move || {
         let _turn = turn;
+        let _strict = far::strict(strict);
         let body = match bytes.is_empty() {
             true => Value::Null,
             false => serde_json::from_slice(&bytes)

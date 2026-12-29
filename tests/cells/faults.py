@@ -27,7 +27,7 @@ service = lambda cell: BASE + 50 + cell
 
 
 def start(cell, i):
-    env = {"GRAURI_DATA": f"{ROOT}/{cell}", "GRAURI_CACHE": f"{ROOT}/cache-{cell}-{i}", "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": KEY, "GRAURI_FLUSH_BYTES": "300000",
+    env = {"GRAURI_DATA": f"{ROOT}/{cell}", "GRAURI_CACHE": f"{ROOT}/cache-{cell}-{i}", "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": KEY, "GRAURI_FLUSH_BYTES": "300000", "GRAURI_ORPHAN_SECONDS": "3",
            "GRAURI_ADDRESS": f"127.0.0.1:{port(cell, i)}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port(cell, i) + 1}", "HOSTNAME": f"c{cell}-{i}", "PATH": os.environ["PATH"]}
     if cell == 0:
         env["GRAURI_CELLS"] = ",".join(f"127.0.0.1:{service(c)}" for c in (1, 2))

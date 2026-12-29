@@ -57,6 +57,11 @@ storage:
   perPod: false
   # Use a claim that exists already.
   existingClaim: ""
+# Divides collections with a shard_number over several installations of this chart, called cells. This
+# one is the front, which clients use; name the services of the others with their port, as
+# grauri-cell-1:6333. All need the same existingSecret. New ones can be added at the end of the list;
+# never remove one or change the order.
+cells: []
 # Original vectors of quantized collections. They are copied here at start and need no backup.
 # Empty keeps them on the data volume; a size puts them on the disk of the node.
 cache:

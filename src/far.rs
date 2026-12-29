@@ -13,10 +13,10 @@ use crate::formula::Expr;
 use crate::limits;
 use crate::parts::{Blend, Counts, Facets, Given, Order, Part, Scope, Search, State, Tally, What};
 use crate::query::Shape;
+use crate::relay::{Connector, NEWEST, RETRY};
 use crate::rights;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use crate::wire::{put_all, put_text, Wire};
-use crate::relay::{Connector, RETRY};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -79,6 +79,26 @@ impl Placed {
 
 pub const HIDDEN: &str = "part/";
 
+thread_local! {
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ends what `strict` has begun.
+pub struct Strict(());
+
+impl Drop for Strict {
+    fn drop(&mut self) {
+        STRICT.set(false);
+    }
+}
+
+/// Whether the request of this thread has to see the newest state: the leaders of other cells
+/// then make sure that they still lead.
+pub fn strict(on: bool) -> Strict {
+    STRICT.set(on);
+    Strict(())
+}
+
 enum Place {
     /// This process.
     Here,
@@ -92,6 +112,15 @@ struct Net {
     runtime: Handle,
     key: Option<String>,
     encrypted: bool,
+}
+
+/// What a question needs on its way.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Ask,
+    /// The answer must be the newest state.
+    Strict,
+    Change,
 }
 
 /// A question that got no answer.
@@ -156,7 +185,7 @@ impl Cells {
         Cells::new(db, places.collect(), Some(Net { client, runtime, key, encrypted }))
     }
 
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.places.len()
     }
 
@@ -173,14 +202,14 @@ impl Cells {
         }
     }
 
-    fn send(&self, cell: usize, question: Vec<u8>, changes: bool) -> Result<Vec<u8>, Lost> {
+    fn send(&self, cell: usize, question: Vec<u8>, way: Way) -> Result<Vec<u8>, Lost> {
         let lost = |why: &dyn std::fmt::Display| format!("{} does not answer: {why}", self.name(cell));
         match self.places.get(cell) {
             None => Err(Lost::Never(format!("cell {cell} is not in the list of cells"))),
             Some(Place::Here) => {
                 let db = self.db.upgrade().ok_or_else(|| Lost::Never(lost(&"it ends")))?;
                 let mut told = Told::default();
-                let raw = answer(&db, &question, !changes, &mut told);
+                let raw = answer(&db, &question, way != Way::Change, &mut told);
                 match told.0 {
                     None => Ok(raw),
                     // Not `Never`: the relay of this server looks for the new leader.
@@ -191,7 +220,7 @@ impl Cells {
             Some(Place::There(address)) => {
                 let net = self.net.as_ref().expect("other cells come with a way to them");
                 let time = limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1);
-                let ask = net.ask(address, question, changes, time);
+                let ask = net.ask(address, question, way, time);
                 net.runtime.block_on(ask).map_err(|e| match e {
                     Lost::Never(m) => Lost::Never(lost(&m)),
                     Lost::Maybe(m) => Lost::Maybe(lost(&m)),
@@ -208,7 +237,7 @@ impl Cells {
         &self,
         cell: usize,
         name: &str,
-        what: u8,
+        (what, way): (u8, Way),
         rules: &[Value],
         put: &dyn Fn(&mut Vec<u8>),
     ) -> Result<(ApiResult<T>, usize), Lost> {
@@ -219,7 +248,7 @@ impl Cells {
         q.push(what);
         put(&mut q);
         let _question = limits::borrow(q.len());
-        let raw = self.send(cell, q, what >= CHANGE)?;
+        let raw = self.send(cell, q, way)?;
         let _answer = limits::borrow(raw.len());
         let b = &mut &raw[..];
         let head = <(usize, usize, bool)>::read(b);
@@ -242,7 +271,7 @@ impl Cells {
         &self,
         placed: &Placed,
         part: usize,
-        what: u8,
+        what: (u8, Way),
         rules: &[Value],
         put: &dyn Fn(&mut Vec<u8>),
     ) -> ApiResult<T> {
@@ -277,7 +306,7 @@ impl Cells {
         loop {
             let (front, epoch) = db.front_term()?;
             let term: Term = (epoch, self.lost.load(Ordering::SeqCst));
-            let sent = self.put_and_send::<()>(cell, name, what, &[], &|q| {
+            let sent = self.put_and_send::<()>(cell, name, (what, Way::Change), &[], &|q| {
                 front.put(q);
                 term.put(q);
                 put(q);
@@ -310,7 +339,7 @@ impl Cells {
 
     /// All parts in a cell: their names, settings and payload indexes.
     pub fn list(&self, cell: usize) -> ApiResult<Vec<(String, Value, Value)>> {
-        match self.put_and_send(cell, "", LIST, &[], &|_| {}) {
+        match self.put_and_send(cell, "", (LIST, Way::Strict), &[], &|_| {}) {
             Ok((all, _)) => all,
             Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => Err(ApiError::Outside(m)),
             Err(Lost::Standby) => Err(ApiError::Standby),
@@ -319,18 +348,15 @@ impl Cells {
 }
 
 impl Net {
-    async fn ask(
-        &self,
-        address: &str,
-        question: Vec<u8>,
-        changes: bool,
-        time: Duration,
-    ) -> Result<Vec<u8>, Lost> {
+    async fn ask(&self, address: &str, question: Vec<u8>, way: Way, time: Duration) -> Result<Vec<u8>, Lost> {
         let scheme = if self.encrypted { "https" } else { "http" };
-        let what = if changes { "change" } else { "ask" };
+        let what = if way == Way::Change { "change" } else { "ask" };
         let mut request = Request::post(format!("{scheme}://{address}/part/{what}"));
         if let Some(key) = &self.key {
             request = request.header("api-key", key);
+        }
+        if way == Way::Strict {
+            request = request.header(NEWEST, "all");
         }
         let request = request.body(question.into()).map_err(|e| Lost::Never(e.to_string()))?;
         let work = async {
@@ -397,6 +423,7 @@ pub struct Far {
     part: usize,
     /// The rules for documents that apply to the request.
     rules: Arc<Vec<Value>>,
+    strict: bool,
     names: RwLock<Names>,
 }
 
@@ -409,12 +436,14 @@ impl Far {
             placed: placed.clone(),
             part,
             rules: rules.clone(),
+            strict: STRICT.get(),
             names: RwLock::default(),
         };
         (0..placed.cells.len()).map(one).collect()
     }
 
     fn ask<T: Wire>(&self, what: u8, put: impl Fn(&mut Vec<u8>)) -> ApiResult<T> {
+        let what = if self.strict { (what, Way::Strict) } else { (what, Way::Ask) };
         self.cells.ask(&self.placed, self.part, what, &self.rules, &put)
     }
 
@@ -490,7 +519,13 @@ impl Part for Far {
         ids.iter().zip(found).map(one).collect()
     }
 
-    fn scan(&self, from: Option<PointId>, filters: Option<&[&Filter]>, skip: usize, limit: usize) -> Vec<u32> {
+    fn scan(
+        &self,
+        from: Option<PointId>,
+        filters: Option<&[&Filter]>,
+        skip: usize,
+        limit: usize,
+    ) -> Vec<u32> {
         let found: Vec<PointId> = self.get(SCAN, |q| {
             from.put(q);
             put_filters(filters, q);
@@ -800,7 +835,8 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
             Part::find(&*inner, &ids).iter().map(Option::is_some).collect::<Vec<_>>().put(out);
         }
         SCAN => {
-            let read = |b: &mut &[u8]| Some((Option::read(b)?, Filters::read(b)?, <(usize, usize)>::read(b)?));
+            let read =
+                |b: &mut &[u8]| Some((Option::read(b)?, Filters::read(b)?, <(usize, usize)>::read(b)?));
             let (from, filters, (skip, limit)) = read(b).ok_or_else(unread)?;
             let all = filters.parse()?;
             let all: Option<Vec<&Filter>> = all.as_ref().map(|a| a.iter().collect());
@@ -838,9 +874,8 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
             c.parts[0].read().counts(&s.search(), corpus.as_ref().map(|f| &f[0]))?.put(out);
         }
         BEST => {
-            let read = |b: &mut &[u8]| {
-                Some((Wanted::read(b)?, Asked::read(b)?, Counts::read(b)?, usize::read(b)?))
-            };
+            let read =
+                |b: &mut &[u8]| Some((Wanted::read(b)?, Asked::read(b)?, Counts::read(b)?, usize::read(b)?));
             let (s, scope, counts, take) = read(b).ok_or_else(unread)?;
             let nearest = matches!(s.what, Kind::Nearest(_, p) if !p.exact);
             let found = scope.with(c, nearest, |inner, scope, _| {
@@ -875,7 +910,8 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
         }
         VALUES => {
             let (ids, path) = <(Vec<PointId>, String)>::read(b).ok_or_else(unread)?;
-            let found = each(c, &ids, |inner, slots| inner.values(slots, &path).into_iter().map(Some).collect());
+            let found =
+                each(c, &ids, |inner, slots| inner.values(slots, &path).into_iter().map(Some).collect());
             found.into_iter().map(Option::unwrap_or_default).collect::<Vec<Vec<Value>>>().put(out);
         }
         POINTS => {
@@ -893,8 +929,9 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
             found.into_iter().map(|(text, (v, n))| (text, v, n)).collect::<Vec<_>>().put(out);
         }
         FAILED => {
-            let read =
-                |b: &mut &[u8]| Some((PointId::read(b)?, Filters::read(b)?, Vec::<(Value, String)>::read(b)?));
+            let read = |b: &mut &[u8]| {
+                Some((PointId::read(b)?, Filters::read(b)?, Vec::<(Value, String)>::read(b)?))
+            };
             let (id, filters, sent) = read(b).ok_or_else(unread)?;
             let sent: Vec<Sent> = sent.iter().map(|(v, at)| (v, at.clone())).collect();
             let scope = Asked { filters, without: none, among: Some(vec![id]) };

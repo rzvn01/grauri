@@ -112,6 +112,10 @@ spec:
             - name: GRAURI_GROUP
               value: {{ include "grauri.group" . | quote }}
             {{- end }}
+            {{- with .Values.cells }}
+            - name: GRAURI_CELLS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.auth }}
             - name: GRAURI_API_KEY
               valueFrom:

@@ -37,6 +37,8 @@ pub enum Access {
 tokio::task_local! {
     /// Rights of the gRPC request that this task answers.
     pub static WHO: Access;
+    /// Whether it asks for the newest state.
+    pub static STRICT: bool;
 }
 
 impl Access {

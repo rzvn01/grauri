@@ -56,6 +56,11 @@ fn divide() -> usize {
 }
 
 /// How many parts a collection with these settings has.
+/// Into how many cells a new collection is divided that does not say it itself.
+pub fn usual() -> usize {
+    divide()
+}
+
 pub fn number(config: &Value) -> ApiResult<usize> {
     wanted(divide(), config)
 }
@@ -260,7 +265,6 @@ impl Candidates {
         out.scores.sort_unstable_by_key(|s| (s.candidate, s.branch));
         out
     }
-
 }
 
 /// The scores of some candidates. `at` tells where they were.
@@ -635,12 +639,15 @@ impl<'a> Parts<'a> {
     }
 
     /// The same for what cannot fail.
-    fn from_all<T: Send>(&self, f: impl Fn(&dyn Part) -> T + Sync) -> Vec<T> {
+    fn ask_all<T: Send>(&self, f: impl Fn(&dyn Part) -> T + Sync) -> Vec<T> {
         let mut out = Vec::new();
-        let done = self.gather(|i| f(self.part(i)), |_, x| {
-            out.push(x);
-            Ok(())
-        });
+        let done = self.gather(
+            |i| f(self.part(i)),
+            |_, x| {
+                out.push(x);
+                Ok(())
+            },
+        );
         debug_assert!(done.is_ok());
         out
     }
@@ -669,9 +676,11 @@ impl<'a> Parts<'a> {
     pub fn compares_all(&self, scope: &Scope) -> bool {
         let own = self.scopes(scope);
         self.far.is_empty()
-            && self.here.iter().enumerate().all(|(i, part)| {
-                part.within(&own.of(i), |allowed| matches!(allowed, Allowed::Few(_)))
-            })
+            && self
+                .here
+                .iter()
+                .enumerate()
+                .all(|(i, part)| part.within(&own.of(i), |allowed| matches!(allowed, Allowed::Few(_))))
     }
 
     fn part(&self, i: usize) -> &dyn Part {
@@ -750,17 +759,17 @@ impl<'a> Parts<'a> {
     }
 
     pub fn count(&self, filter: Option<&Filter>) -> usize {
-        self.from_all(|p| p.count(filter)).into_iter().sum()
+        self.ask_all(|p| p.count(filter)).into_iter().sum()
     }
 
     pub fn slots(&self) -> usize {
-        self.from_all(|p| p.slots()).into_iter().sum()
+        self.ask_all(|p| p.slots()).into_iter().sum()
     }
 
     /// All parts together.
     pub fn state(&self) -> State {
         let sum = State { slots: 0, indexed: 0, payloads_failed: false };
-        self.from_all(|p| p.state()).into_iter().fold(sum, |sum, x| State {
+        self.ask_all(|p| p.state()).into_iter().fold(sum, |sum, x| State {
             slots: sum.slots + x.slots,
             indexed: sum.indexed + x.indexed,
             payloads_failed: sum.payloads_failed || x.payloads_failed,
@@ -783,13 +792,16 @@ impl<'a> Parts<'a> {
         }
         let mut out: Vec<Key> = Vec::new();
         let most = skip.saturating_add(limit);
-        let done = self.gather(|i| self.part(i).scan(from, filters, 0, most), |i, found| {
-            let _held = borrow((out.len() + found.len()) * SCORED);
-            out.extend(found.into_iter().map(name(i)));
-            out.sort_by_key(|k| self.id(*k));
-            out.truncate(most);
-            Ok(())
-        });
+        let done = self.gather(
+            |i| self.part(i).scan(from, filters, 0, most),
+            |i, found| {
+                let _held = borrow((out.len() + found.len()) * SCORED);
+                out.extend(found.into_iter().map(name(i)));
+                out.sort_by_key(|k| self.id(*k));
+                out.truncate(most);
+                Ok(())
+            },
+        );
         debug_assert!(done.is_ok());
         out.drain(..skip.min(out.len()));
         out
@@ -798,7 +810,7 @@ impl<'a> Parts<'a> {
     /// Every choice of `n` points is as likely as every other one. Those before an offset are as
     /// random as the others, so with `skip` there are only fewer if not enough are left.
     pub fn sample(&self, filters: Option<&[&Filter]>, skip: usize, n: usize) -> Vec<Key> {
-        let mut from: Vec<_> = self.from_all(|p| p.sample(filters, n));
+        let mut from: Vec<_> = self.ask_all(|p| p.sample(filters, n));
         let mut left: usize = from.iter().map(|f| f.1).sum();
         let n = n.min(left.saturating_sub(skip));
         if let [(own, _)] = &from[..] {
@@ -824,10 +836,13 @@ impl<'a> Parts<'a> {
     pub fn ordered(&self, by: &Order, scope: &Scope, once: bool, limit: usize) -> Vec<(Key, Value)> {
         let mut rows: Vec<(f64, Key, Value)> = Vec::new();
         let own = self.scopes(scope);
-        let done = self.gather(|i| self.part(i).ordered(by, &own.of(i), once, limit), |i, found| {
-            rows.extend(found.into_iter().map(|(x, s, v)| (x, Key::new(i, s), v)));
-            Ok(())
-        });
+        let done = self.gather(
+            |i| self.part(i).ordered(by, &own.of(i), once, limit),
+            |i, found| {
+                rows.extend(found.into_iter().map(|(x, s, v)| (x, Key::new(i, s), v)));
+                Ok(())
+            },
+        );
         debug_assert!(done.is_ok());
         if !self.alone() {
             rows.sort_by(|a, b| by.compare(a.0, b.0, || self.id(a.1).cmp(&self.id(b.1))));
@@ -861,19 +876,22 @@ impl<'a> Parts<'a> {
         let counts = self.counts(&s, corpus)?;
         let mut all: Scored = Vec::new();
         let own = self.scopes(scope);
-        self.gather(|i| self.part(i).best(&s, &own.of(i), &counts, take), |i, found| {
-            let found = found?.into_iter().map(|(s, x)| (Key::new(i, s), x));
-            if self.alone() {
-                all = found.collect();
-                return Ok(());
-            }
-            // Never more than twice of what is asked for.
-            let _held = borrow((all.len() + found.len()) * SCORED);
-            all.extend(found);
-            all.sort_by(|a, b| self.by_score(a, b));
-            all.truncate(take);
-            Ok(())
-        })?;
+        self.gather(
+            |i| self.part(i).best(&s, &own.of(i), &counts, take),
+            |i, found| {
+                let found = found?.into_iter().map(|(s, x)| (Key::new(i, s), x));
+                if self.alone() {
+                    all = found.collect();
+                    return Ok(());
+                }
+                // Never more than twice of what is asked for.
+                let _held = borrow((all.len() + found.len()) * SCORED);
+                all.extend(found);
+                all.sort_by(|a, b| self.by_score(a, b));
+                all.truncate(take);
+                Ok(())
+            },
+        )?;
         if let (What::Nearest(..), Some(metric)) = (s.what, self.settings().distance(s.using)) {
             all.iter_mut().for_each(|h| h.1 = metric.score(h.1));
         }
@@ -896,13 +914,16 @@ impl<'a> Parts<'a> {
         let mut sum = Tally::default();
         if let Some(own) = own {
             let scopes = self.scopes(scope);
-            self.gather(|i| self.part(i).tally(s, &scopes.of(i), &counts, own), |_, t| {
-                let t = t?;
-                sum.better += t.better;
-                sum.equal += t.equal;
-                sum.compared += t.compared;
-                Ok(())
-            })?;
+            self.gather(
+                |i| self.part(i).tally(s, &scopes.of(i), &counts, own),
+                |_, t| {
+                    let t = t?;
+                    sum.better += t.better;
+                    sum.equal += t.equal;
+                    sum.compared += t.compared;
+                    Ok(())
+                },
+            )?;
         }
         Ok((own, sum))
     }
@@ -1020,7 +1041,7 @@ impl<'a> Parts<'a> {
                 p.facet(path, filter, &mut own);
                 own
             };
-            for (text, (v, n)) in self.from_all(own).into_iter().flatten() {
+            for (text, (v, n)) in self.ask_all(own).into_iter().flatten() {
                 all.entry(text).or_insert((v, 0)).1 += n;
             }
             return all;

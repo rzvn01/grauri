@@ -46,6 +46,33 @@ Measured on Kubernetes with NFS storage and clients that wrote and searched all 
 
 All instances depend on the one volume. High availability does not replace backups.
 
+### Collections over several machines
+
+One Grauri holds all points in the memory of one pod. If they do not fit, or a comparison of all points takes too long, a collection can be divided over several installations. Each one is a complete Grauri of its own and is called a cell. The first one is the front: clients talk only to it, and it splits each request, asks the cells and puts their answers together. The answers are the same as those of an undivided collection.
+
+- Start the other cells as usual, all with the same API key, and with the same certificate if there is one. Then start the front with `GRAURI_CELLS` (Helm: `cells`), which names the others.
+- A collection with a `shard_number` above 1 is divided when it is created. Its parts go to the front and the other cells in turn, so choose the number of cells or a multiple of it. All other collections stay undivided in the front.
+- High availability works in each cell as usual, with a shared volume or a volume for each pod. Every cell needs its own pods: 3 cells with 2 pods each are 6 pods.
+- A cell belongs to one front, and refuses changes from any other.
+
+Measured with 256 dimensions and 2 processors for each server, median of a search:
+
+| | Points | 1 client | 16 clients | Compare all points |
+| --- | --- | --- | --- | --- |
+| One server | 150,000 | 0.8 ms | 4,500 in a second | 15.5 ms |
+| 3 cells | 150,000 | 1.4 ms | 3,800 in a second | 6.0 ms |
+| 3 cells | 450,000 | 1.8 ms | 2,900 in a second | 18.1 ms |
+
+What is different:
+
+- A write is stored by each cell for itself. If one of them fails, others may have stored their points, and the answer says so. Sending the request again is safe.
+- A search that needs a cell which does not answer fails and names it. Nothing is left out silently. It waits up to 20 seconds before that, so a change of the leader in a cell is only a pause.
+- A single request can see one part of a write a moment before the others.
+- Settings, indexes and vector names are changed in all parts. If that is interrupted, the front finishes it later. Parts of deleted collections that are left are removed after 15 minutes.
+- Snapshots of divided collections are refused. `grauri copy` reads and writes them.
+- Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.
+- New cells only get collections that are created after them.
+
 ### A volume for each pod
 
 With `GRAURI_GROUP` (Helm: `storage.perPod: true`, `replicas: 3`), every pod has its own volume with a full copy of the data. This needs no shared storage: local disks and block storage work too.
