@@ -73,40 +73,50 @@ fn names_of(v: &Value) -> ApiResult<Vec<String>> {
     list.iter().map(|x| x.as_str().map(String::from).ok_or_else(|| bad("names must be text"))).collect()
 }
 
-/// The updates in a request, None if it changes no points.
-fn updates_of(method: &str, path: &[&str], body: &Value) -> Option<ApiResult<Vec<Update>>> {
-    let kind = match (method, path) {
-        ("PUT", ["collections", _, "points"]) => "upsert",
-        ("POST", ["collections", _, "points", "delete"]) => "delete",
-        ("POST", ["collections", _, "points", "payload"]) => "set_payload",
-        ("PUT", ["collections", _, "points", "payload"]) => "overwrite_payload",
-        ("POST", ["collections", _, "points", "payload", "delete"]) => "delete_payload",
-        ("POST", ["collections", _, "points", "payload", "clear"]) => "clear_payload",
-        ("PUT", ["collections", _, "points", "vectors"]) => "update_vectors",
-        ("POST", ["collections", _, "points", "vectors", "delete"]) => "delete_vectors",
-        ("POST", ["collections", _, "points", "batch"]) => {
-            let parse = |o: &Value| {
-                let (k, v) =
-                    o.as_object().and_then(|o| o.iter().next()).ok_or_else(|| bad("empty operation"))?;
-                update_of(k, v)
-            };
-            let list = body["operations"].as_array().ok_or_else(|| bad("`operations` is required"));
-            return Some(list.and_then(|l| l.iter().map(parse).collect()));
-        }
-        _ => return None,
-    };
-    Some(update_of(kind, body).map(|u| vec![u]))
+/// What decides whether an update may be carried out twice, see `Update::repeats`.
+pub struct Outline {
+    /// It names its points.
+    pub named: bool,
+    /// It has the same result whatever is stored.
+    pub plain: bool,
 }
 
-/// Whether a request may be carried out a second time if nobody knows about the first time.
+/// The same rule as `Update::all_repeat`.
+pub fn all_repeat(all: &[Outline]) -> bool {
+    match all {
+        [one] => one.named,
+        _ => all.iter().all(|u| u.plain),
+    }
+}
+
+/// Whether a request may be carried out a second time if nobody knows about the first time. Its
+/// points can be many, and can still have texts instead of vectors, so they are passed over.
 pub fn repeats(method: &str, path: &[&str], body: &[u8]) -> bool {
-    let parsed = || serde_json::from_slice(body).ok();
-    match path {
-        ["collections", _, "points", ..] if !only_reads(method, path) => {
-            let updates = parsed().and_then(|b: Value| updates_of(method, path, &b)?.ok());
-            updates.is_some_and(|all| Update::all_repeat(&all))
+    use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Fields {
+        filter: Option<IgnoredAny>,
+        update_filter: Option<IgnoredAny>,
+        update_mode: Option<String>,
+        operations: Vec<std::collections::BTreeMap<String, Fields>>,
+    }
+    let one = |kind: &str, f: &Fields| {
+        let named = f.filter.is_none() && f.update_filter.is_none();
+        let always = f.update_mode.as_deref().is_none_or(|m| m == "upsert");
+        Outline { named, plain: named && (kind == "upsert" && always || kind == "delete") }
+    };
+    let ["collections", _, "points", rest @ ..] = path else { return true };
+    if only_reads(method, path) {
+        return true;
+    }
+    let Ok(f) = serde_json::from_slice::<Fields>(body) else { return false };
+    match rest {
+        ["batch"] => {
+            let all = f.operations.iter().flatten();
+            all_repeat(&all.map(|(kind, f)| one(kind, f)).collect::<Vec<_>>())
         }
-        _ => true,
+        _ => one("", &f).named,
     }
 }
 
@@ -336,7 +346,13 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             done(db.update(c, update_of("delete_vectors", &body)?)?)
         }
         ("POST", ["collections", c, "points", "batch"]) => {
-            let updates = updates_of(method, path, &body).expect("this path has updates")?;
+            let list = body["operations"].as_array().ok_or_else(|| bad("`operations` is required"))?;
+            let parse = |o: &Value| {
+                let (k, v) =
+                    o.as_object().and_then(|o| o.iter().next()).ok_or_else(|| bad("empty operation"))?;
+                update_of(k, v)
+            };
+            let updates: Vec<Update> = list.iter().map(parse).collect::<ApiResult<_>>()?;
             Value::Array(db.update_all(c, updates)?.into_iter().map(done).collect())
         }
         ("POST", ["collections", c, "points"]) => {

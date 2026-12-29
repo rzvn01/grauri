@@ -69,7 +69,7 @@ reached = {}
 
 def start(n, **more):
     env = {"GRAURI_DATA": f"{ROOT}/{n}", "GRAURI_CACHE": f"{ROOT}/cache-{n}", "GRAURI_ADVERTISE": IP[n], "GRAURI_TAKEOVER_SECONDS": "2", "HOSTNAME": n, "GRAURI_API_KEY": KEY,
-           "GRAURI_GROUP": ",".join(f"{x}.group:7000" for x in NODES), "GRAURI_ADDRESS": "0.0.0.0:7000", "GRAURI_GRPC_ADDRESS": "0.0.0.0:7001", **{k: v for k, v in os.environ.items() if k in ("GRAURI_FLUSH_BYTES", "GRAURI_GROUP_FILE_BYTES", "RUST_BACKTRACE")}, **more}
+           "GRAURI_GROUP": ",".join(f"{x}.group:7000" for x in NODES), "GRAURI_ADDRESS": "0.0.0.0:7000", "GRAURI_GRPC_ADDRESS": "0.0.0.0:7001", **{k: v for k, v in os.environ.items() if k in ("GRAURI_FLUSH_BYTES", "GRAURI_GROUP_FILE_BYTES", "GRAURI_GROUP_LATE_MS", "RUST_BACKTRACE")}, **more}
     log = open(f"{ROOT}/{n}.log", "ab")
     procs[n] = subprocess.Popen(["ip", "netns", "exec", SPACE[n], BIN], env={**env, "PATH": os.environ["PATH"]}, stdout=log, stderr=log)
 
@@ -294,6 +294,13 @@ def carry_out(fault):
             end(victim, signal.SIGKILL)
         start(victim)
     elif kind == "again":
+        # Signs of life arrive before changes that were sent earlier.
+        for n in NODES:
+            end(n, signal.SIGTERM)
+            start(n, GRAURI_GROUP_LATE_MS="700")
+            ready(n)
+        first = leader()
+        others = [n for n in NODES if n != first]
         dead, alone = R.sample(others, 2)
         name = f"x{sum(rounds.values())}"
         call(first, "PUT", f"/collections/{name}", {"vectors": {}})
@@ -316,6 +323,10 @@ def carry_out(fault):
         while len(have := {n: str(sorted(x["name"] for x in call(n, "GET", "/collections")["collections"])) for n in NODES}) and len(set(have.values())) > 1:
             assert time.time() < until, f"the servers have different collections: {have}, leader {leaders()}"
             time.sleep(0.1)
+        for n in NODES:
+            end(n, signal.SIGTERM)
+            start(n)
+            ready(n)
     elif kind == "two":
         both = R.sample(NODES, 2)
         [end(n, signal.SIGKILL) for n in both]

@@ -467,9 +467,17 @@ impl Group {
 
     /// Removes old files of the common log once the engine has what is in them.
     async fn tidy(self: Arc<Self>) {
+        let (mut asked, mut rounds) = (0, 0);
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             self.dismiss().await;
+            // The library removes them once nobody is behind them any more. A later number would
+            // only make it wait longer, for a member that is always a little behind for ever.
+            if self.metrics().and_then(|m| m.purged).map_or(0, |i| i.index) < asked && rounds < 20 {
+                rounds += 1;
+                let _ = self.raft().trigger().purge_log(asked).await;
+                continue;
+            }
             let (free, all) = crate::fsio::room(&self.dir).unwrap_or((u64::MAX, u64::MAX));
             let most = (KEEP * log::file_size()).min(all / 10);
             // Half of them stay, for members that are a little behind.
@@ -492,6 +500,7 @@ impl Group {
             if raft.trigger().snapshot().await.is_ok() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = raft.trigger().purge_log(last).await;
+                (asked, rounds) = (last, 0);
             }
         }
     }
@@ -507,9 +516,14 @@ impl Group {
         // their way, and nobody would tell the memory about them. An empty change comes after all
         // of them.
         let nothing = Batch(Arc::new(frame::encode_ops(&[]).ok()?));
-        let last = self.raft().write(nothing).with_leader(leader);
-        let done = async { tokio::time::timeout(self.timeout, async { last.await }).await };
-        self.runtime.block_on(done).ok()?.ok()?;
+        let (tx, rx) = ProgressResponder::complete_only();
+        let last = self.raft().write(nothing).with_leader(leader).responder(tx);
+        let done = async {
+            // This only puts it into the queue. The other end hears once the engine has it.
+            last.await.ok()?;
+            tokio::time::timeout(self.timeout, rx).await.ok()?.ok()?.ok()
+        };
+        self.runtime.block_on(done)?;
         let turn =
             Turn { group: self.clone(), leader, over: AtomicBool::new(false), asked: Mutex::default() };
         Some(Arc::new(turn))
