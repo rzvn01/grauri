@@ -281,6 +281,8 @@ impl Status {
 pub trait Lead: Send + Sync {
     fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending>;
     fn leads(&self) -> bool;
+    /// Higher for every later leader.
+    fn number(&self) -> u64;
 }
 
 /// The way that changes take.
@@ -348,6 +350,14 @@ impl Engine {
             Way::Group(lead) => lead.as_ref().is_some_and(|l| l.leads()),
         };
         agreed && owned_by(&self.dir, &self.token)
+    }
+
+    /// A number that is higher for every later leader.
+    pub(crate) fn term(&self) -> Result<u64> {
+        match &*self.way.read().unwrap() {
+            Way::Own => Ok(self.status.epoch),
+            Way::Group(lead) => lead.as_ref().map(|l| l.number()).ok_or(Error::Fenced),
+        }
     }
 
     /// From now on, changes need the group, and are refused without `lead`. After a crash, the last

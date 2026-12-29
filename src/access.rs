@@ -155,7 +155,7 @@ pub const READ_LIMIT: usize = 8 << 20;
 pub fn only_reads(method: &str, parts: &[&str]) -> bool {
     match (method, parts) {
         ("GET", _) => true,
-        ("POST", ["collections", _, "points"] | ["collections", _, "facet"]) => true,
+        ("POST", ["collections", _, "points"] | ["collections", _, "facet"] | ["part", "ask"]) => true,
         ("POST", ["collections", _, "points", what, ..]) => {
             ["scroll", "count", "search", "query", "recommend", "discover", "explain"].contains(what)
         }

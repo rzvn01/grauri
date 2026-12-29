@@ -3,7 +3,7 @@ use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
-use crate::far::{self, Cells, Far, Placed, HIDDEN};
+use crate::far::{self, Cells, Far, Placed, Term, HIDDEN};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
 use crate::filter::Filter;
 use crate::follow::Follower;
@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ALIASES: &[u8] = b"m/aliases";
 pub(crate) const META: &str = "m/collection/";
+/// In a cell with parts: the highest number of a leader of the front that was seen.
+const FRONT: &[u8] = b"m/front";
 /// Marks frames of a snapshot, version 1.
 const SNAPSHOT: u64 = 0x5653_4e41_5001;
 /// Starts a collection in a snapshot of several.
@@ -167,6 +169,8 @@ pub struct Db {
     pub backup: OnceLock<Arc<Backup>>,
     /// All cells, if collections can be divided over several.
     pub cells: OnceLock<Arc<Cells>>,
+    /// See `accept`.
+    front: RwLock<Term>,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -270,6 +274,11 @@ struct Contents {
     early: Early,
     accounts: Accounts,
     at: At,
+    front: Term,
+}
+
+fn read_term(raw: &[u8]) -> Result<Term, Error> {
+    serde_json::from_slice(raw).map_err(|_| damaged(FRONT))
 }
 
 fn check_name(name: &str) -> ApiResult<()> {
@@ -294,6 +303,8 @@ impl Contents {
     fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
         if k == state::KEY {
             self.at = At::read(&v)?;
+        } else if k == FRONT {
+            self.front = read_term(&v)?;
         } else if k == ALIASES {
             self.aliases = read_json(&v).ok_or_else(|| damaged(&k))?;
         } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
@@ -482,11 +493,14 @@ impl Collection {
         self.write().iter_mut().zip(new).map(|(inner, new)| inner.put_schema(field, new)).collect()
     }
 
-    fn meta(&self) -> Vec<u8> {
+    /// The settings of all payload indexes.
+    fn specs(&self) -> Value {
         let inner = self.parts[0].read();
-        let schema: Map<String, Value> =
-            inner.schema().iter().map(|(k, f)| (k.clone(), f.spec.clone())).collect();
-        let mut out = json!({"number": self.number, "config": *self.config.read(), "schema": schema});
+        Value::Object(inner.schema().iter().map(|(k, f)| (k.clone(), f.spec.clone())).collect())
+    }
+
+    fn meta(&self) -> Vec<u8> {
+        let mut out = json!({"number": self.number, "config": *self.config.read(), "schema": self.specs()});
         let versions = self.versions.read();
         if !versions.is_empty() {
             out["versions"] = json!(*versions);
@@ -1043,6 +1057,7 @@ impl Db {
             ha,
             backup: OnceLock::new(),
             cells: OnceLock::new(),
+            front: RwLock::default(),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -1555,6 +1570,10 @@ impl Db {
             *self.at.lock() = v.map(|v| At::read(&v)).transpose()?.unwrap_or_default();
             return Ok(());
         }
+        if k == FRONT {
+            *self.front.write() = v.map(|v| read_term(&v)).transpose()?.unwrap_or_default();
+            return Ok(());
+        }
         if k == ALIASES {
             let new = v.map(|v| serde_json::from_slice(&v).map_err(|_| damaged(k))).transpose()?;
             *self.aliases.write() = new.unwrap_or_default();
@@ -1666,11 +1685,140 @@ impl Db {
         found.ok_or_else(|| ApiError::NotFound(format!("Not found: there is no `{name}` in this cell")))
     }
 
-    /// Asks the same change of every part in other cells, all at the same time.
+    /// Asks the same change of every part in other cells, all at the same time. Making it twice
+    /// must be the same as once.
     fn tell(&self, placed: &Placed, what: u8, put: impl Fn(usize, &mut Vec<u8>) + Sync) -> ApiResult<()> {
         let cells = placed.link(self.cells.get())?;
-        let one = |i| cells.ask::<()>(placed, i, what, &[], |q| put(i, q));
+        let one = |i: usize| cells.change(placed.cells[i], &placed.name(i), what, true, &|q| put(i, q));
         crate::limits::beside(placed.cells.len(), one).into_iter().collect()
+    }
+
+    /// The number of this leader of the front.
+    pub(crate) fn front_term(&self) -> ApiResult<u64> {
+        let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        engine.term().map_err(|_| ApiError::Standby)
+    }
+
+    /// Lets a change of the front begin, unless something with a higher number was here before.
+    /// The first one with a higher number waits for all that were begun, and is noted for the next
+    /// leader of this cell. To be kept until the change is stored.
+    pub(crate) fn accept(&self, term: Term) -> ApiResult<parking_lot::RwLockReadGuard<'_, Term>> {
+        loop {
+            let seen = self.front.read();
+            match term.cmp(&*seen) {
+                std::cmp::Ordering::Less => return Err(ApiError::Outside(far::OUTDATED.into())),
+                std::cmp::Ordering::Equal => return Ok(seen),
+                std::cmp::Ordering::Greater => drop(seen),
+            }
+            let mut seen = self.front.write();
+            if term > *seen {
+                let raw = serde_json::to_vec(&term).expect("two numbers");
+                let _kept = self.write(vec![Op::Put(FRONT.into(), raw)])?;
+                *seen = term;
+            }
+        }
+    }
+
+    /// Everything here that belongs to collections of the front.
+    pub(crate) fn list_parts(&self) -> Vec<(String, Value, Value)> {
+        let all = self.collections.read();
+        let one = |(name, c): (&String, &Arc<Collection>)| (name.clone(), c.config.read().clone(), c.specs());
+        all.iter().filter(|(name, _)| name.starts_with(HIDDEN)).map(one).collect()
+    }
+
+    /// Brings the cells in line with what the front knows, after something was interrupted:
+    /// removes parts that belong to no collection, and carries settings to parts that lack them.
+    /// To be called now and then.
+    pub fn tend_cells(&self) {
+        let Some(cells) = self.cells.get().filter(|_| self.still_leads()) else { return };
+        for cell in 0..cells.len() {
+            // A cell that does not answer is asked again the next time.
+            let Ok(parts) = cells.list(cell) else { continue };
+            for (name, config, schema) in parts {
+                let mut path = name.split('/').skip(1);
+                let (id, part) = (path.next().unwrap_or(""), path.next().and_then(|p| p.parse::<usize>().ok()));
+                let making = cells.making.lock().contains(id);
+                let all: Vec<(String, Arc<Collection>)> =
+                    self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect();
+                let own = all.into_iter().find(|(_, c)| c.placed.as_ref().is_some_and(|p| p.id == id));
+                let right = |p: &Placed| part.is_some_and(|i| p.cells.get(i) == Some(&cell));
+                match own {
+                    Some((of, c)) if c.placed.as_ref().is_some_and(|p| right(p)) => {
+                        let placed = c.placed.clone().expect("it was just looked at");
+                        // Whoever changes the settings now takes care of them.
+                        let Some(_one) = placed.settings.try_lock() else { continue };
+                        if let Err(e) = self.align(cells, &c, cell, &name, &config, &schema) {
+                            eprintln!("the settings of a part of `{of}` cannot be brought up to date: {e:?}");
+                        }
+                    }
+                    _ if making => {}
+                    _ => match cells.change(cell, &name, far::DELETE, true, &|_| {}) {
+                        Ok(()) => println!("removed `{name}`, which belonged to no collection any more"),
+                        Err(e) => eprintln!("`{name}` belongs to no collection, but stays: {e:?}"),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Gives one part the settings of its collection, if it has others.
+    fn align(
+        &self,
+        cells: &Cells,
+        c: &Collection,
+        cell: usize,
+        name: &str,
+        config: &Value,
+        schema: &Value,
+    ) -> ApiResult<()> {
+        let (right, specs) = (c.config.read().clone(), c.specs());
+        let send = |what: u8, put: &dyn Fn(&mut Vec<u8>)| cells.change(cell, name, what, true, put);
+        for (kind, sort) in [("vectors", "dense"), ("sparse_vectors", "sparse")] {
+            let named = |v: &Value| -> Map<String, Value> {
+                match v[kind].get("size").is_some_and(|s| !s.is_object()) {
+                    true => Map::from_iter([(String::new(), v[kind].clone())]),
+                    false => v[kind].as_object().cloned().unwrap_or_default(),
+                }
+            };
+            let (has, wants) = (named(config), named(&right));
+            for n in has.keys().filter(|n| !wants.contains_key(*n)) {
+                send(far::REMOVE_VECTOR, &|q| put_text(n, q))?;
+            }
+            for (n, v) in wants.iter().filter(|(n, _)| !has.contains_key(*n)) {
+                send(far::ADD_VECTOR, &|q| {
+                    put_text(n, q);
+                    json!({ sort: v }).put(q);
+                })?;
+            }
+            let differs = |(n, v): &(&String, &Value)| has.get(*n).is_some_and(|h| h != *v);
+            let other: Map<String, Value> =
+                wants.iter().filter(differs).map(|(n, v)| (n.clone(), v.clone())).collect();
+            if kind == "vectors" && !other.is_empty() {
+                send(far::SETTINGS, &|q| json!({ "vectors": other }).put(q))?;
+            }
+        }
+        let rest = |v: &Value| {
+            let mut v = v.as_object().cloned().unwrap_or_default();
+            ["vectors", "sparse_vectors"].iter().for_each(|k| drop(v.remove(*k)));
+            v
+        };
+        if rest(config) != rest(&right) {
+            send(far::SETTINGS, &|q| Value::Object(rest(&right)).put(q))?;
+        }
+        let (has, wants) = (schema.as_object(), specs.as_object());
+        for f in has.into_iter().flat_map(Map::keys).filter(|f| specs.get(*f).is_none()) {
+            send(far::SCHEMA, &|q| {
+                put_text(f, q);
+                None::<Value>.put(q);
+            })?;
+        }
+        for (f, spec) in wants.into_iter().flatten().filter(|(f, s)| schema.get(*f) != Some(s)) {
+            send(far::SCHEMA, &|q| {
+                put_text(f, q);
+                Some(spec.clone()).put(q);
+            })?;
+        }
+        Ok(())
     }
 
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
@@ -1692,12 +1840,14 @@ impl Db {
         parse_config(&config, true)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let placed = Placed::new(id, cells.choose(parts as usize));
+        cells.making.lock().insert(placed.id.clone());
         let made = self
             .tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q))
             .and_then(|()| self.make(name, json!({"config": config, "placed": placed.json()})));
         if made.is_err() {
             let _ = self.tell(&placed, far::DELETE, |_, _| {});
         }
+        cells.making.lock().remove(&placed.id);
         made
     }
 
@@ -2294,8 +2444,9 @@ impl Db {
         let asked: Vec<usize> = (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
         let cells = placed.link(self.cells.get())?;
         let one = |n: usize| {
-            cells.ask::<()>(placed, asked[n], far::CHANGE, &[], |q| {
-                update.put_for(&own[asked[n]], q);
+            let i = asked[n];
+            cells.change(placed.cells[i], &placed.name(i), far::CHANGE, again, &|q| {
+                update.put_for(&own[i], q);
                 again.put(q);
             })
         };

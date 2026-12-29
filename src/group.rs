@@ -582,6 +582,10 @@ impl Turn {
 }
 
 impl Lead for Turn {
+    fn number(&self) -> u64 {
+        self.leader.term
+    }
+
     fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending, Error> {
         let batch = Batch(Arc::new(frame::encode_ops(&ops)?));
         let (tx, mut rx) = ProgressResponder::complete_only();

@@ -147,6 +147,17 @@ impl Relay {
         if own || local || self.refused(&r) {
             return next.run(r).await;
         }
+        if !self.grpc && path == "/part/ask" {
+            // From the front, which must find what it has just written.
+            let leader = self.ha.state().leader.filter(|_| !r.headers().contains_key(FORWARDED));
+            return match leader.filter(|_| !self.ha.state().leading) {
+                None => next.run(r).await,
+                Some(leader) => match self.forward(&leader, r).await {
+                    Sent::Answer(a) => a,
+                    _ => self.refuse("the leader was not reached", Some("no")),
+                },
+            };
+        }
         if !self.grpc && r.method() == "POST" && path.ends_with("/snapshots/upload") {
             return self.pass(r, next).await;
         }

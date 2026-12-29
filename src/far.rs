@@ -16,12 +16,19 @@ use crate::query::Shape;
 use crate::rights;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
 use crate::wire::{put_all, put_text, Wire};
+use crate::relay::{Connector, RETRY};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::{BodyExt, Limited};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 
 /// Of the messages. A cell answers only the version that it knows.
 const VERSION: u8 = 1;
@@ -75,19 +82,80 @@ pub const HIDDEN: &str = "part/";
 enum Place {
     /// This process.
     Here,
+    /// Name and port.
+    There(String),
 }
+
+/// How the other cells are reached.
+struct Net {
+    client: Client<Connector, Body>,
+    runtime: Handle,
+    key: Option<String>,
+    encrypted: bool,
+}
+
+/// A question that got no answer.
+enum Lost {
+    /// It did not arrive.
+    Never(String),
+    /// It may have arrived.
+    Maybe(String),
+    /// It was turned away, and would be again.
+    Refused(String),
+}
+
+/// Which leader of the front sent a change, and how often it has lost sight of one before. A cell
+/// refuses changes with a lower number than it has seen. So nothing arrives late, once its sender
+/// has given it up and something newer was stored.
+pub type Term = (u64, u64);
+
+/// The answer to a change with a lower number.
+pub const OUTDATED: &str = "the front has sent something newer meanwhile";
+/// A change is tried again for so long while a cell does not answer.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// All cells, the front first.
 pub struct Cells {
     db: Weak<Db>,
     places: Vec<Place>,
+    net: Option<Net>,
+    /// The second number of `Term`.
+    lost: AtomicU64,
+    /// Collections whose parts are being made.
+    pub making: Mutex<HashSet<String>>,
 }
 
 impl Cells {
     /// So many cells that are all this process, for tests.
     pub fn here(db: &Arc<Db>, n: usize) -> Arc<Cells> {
         crate::filter::KEEP.store(true, Ordering::Relaxed);
-        Arc::new(Cells { db: Arc::downgrade(db), places: (0..n).map(|_| Place::Here).collect() })
+        Cells::new(db, (0..n).map(|_| Place::Here).collect(), None)
+    }
+
+    fn new(db: &Arc<Db>, places: Vec<Place>, net: Option<Net>) -> Arc<Cells> {
+        let (db, lost, making) = (Arc::downgrade(db), AtomicU64::new(0), Mutex::default());
+        Arc::new(Cells { db, places, net, lost, making })
+    }
+
+    /// This server as the front, and the other cells by name and port. They share the API key,
+    /// and the certificate if there is one (`expected`).
+    pub fn connect(
+        db: &Arc<Db>,
+        others: &[String],
+        key: Option<String>,
+        expected: Option<Arc<std::sync::Mutex<String>>>,
+        runtime: Handle,
+    ) -> Arc<Cells> {
+        let encrypted = expected.is_some();
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder.pool_idle_timeout(Duration::from_secs(20));
+        let client = builder.build(Connector { expected: expected.unwrap_or_default(), grpc: false });
+        let places = [Place::Here].into_iter().chain(others.iter().cloned().map(Place::There));
+        Cells::new(db, places.collect(), Some(Net { client, runtime, key, encrypted }))
+    }
+
+    pub fn len(&self) -> usize {
+        self.places.len()
     }
 
     /// The cells for so many parts of a new collection.
@@ -95,47 +163,183 @@ impl Cells {
         (0..parts).map(|i| i % self.places.len()).collect()
     }
 
-    fn send(&self, cell: usize, question: Vec<u8>) -> ApiResult<Vec<u8>> {
-        let place = self.places.get(cell);
-        match place.ok_or_else(|| ApiError::Outside(format!("cell {cell} is not in the list of cells")))? {
-            Place::Here => {
-                let db = self.db.upgrade().ok_or(ApiError::Standby)?;
+    /// What a cell is called in messages.
+    fn name(&self, cell: usize) -> String {
+        match self.places.get(cell) {
+            Some(Place::There(address)) => format!("the cell {address}"),
+            _ => format!("the cell {cell}"),
+        }
+    }
+
+    fn send(&self, cell: usize, question: Vec<u8>, changes: bool) -> Result<Vec<u8>, Lost> {
+        let lost = |why: &dyn std::fmt::Display| format!("{} does not answer: {why}", self.name(cell));
+        match self.places.get(cell) {
+            None => Err(Lost::Never(format!("cell {cell} is not in the list of cells"))),
+            Some(Place::Here) => {
+                let db = self.db.upgrade().ok_or_else(|| Lost::Never(lost(&"it ends")))?;
                 // What belongs to a request belongs to its thread.
-                let work = || std::thread::scope(|s| s.spawn(|| answer(&db, &question)).join());
+                let work = || std::thread::scope(|s| s.spawn(|| answer(&db, &question, !changes)).join());
                 Ok(work().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            }
+            Some(Place::There(address)) => {
+                let net = self.net.as_ref().expect("other cells come with a way to them");
+                let time = limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1);
+                let ask = net.ask(address, question, changes, time);
+                net.runtime.block_on(ask).map_err(|e| match e {
+                    Lost::Never(m) => Lost::Never(lost(&m)),
+                    Lost::Maybe(m) => Lost::Maybe(lost(&m)),
+                    Lost::Refused(m) => Lost::Refused(format!("{} refuses: {m}", self.name(cell))),
+                })
             }
         }
     }
 
-    /// Asks for one part. `put` adds what the question needs besides its kind.
-    pub fn ask<T: Wire>(
+    /// Asks a cell. `put` adds what the question needs besides its kind. The second part of the
+    /// answer is the number of slots of the collection.
+    fn put_and_send<T: Wire>(
+        &self,
+        cell: usize,
+        name: &str,
+        what: u8,
+        rules: &[Value],
+        put: &dyn Fn(&mut Vec<u8>),
+    ) -> Result<(ApiResult<T>, usize), Lost> {
+        let mut q = vec![VERSION];
+        put_text(name, &mut q);
+        put_all(rules, &mut q);
+        limits::left().map(|t| t.as_millis() as u64).put(&mut q);
+        q.push(what);
+        put(&mut q);
+        let _question = limits::borrow(q.len());
+        let raw = self.send(cell, q, what >= CHANGE)?;
+        let _answer = limits::borrow(raw.len());
+        let b = &mut &raw[..];
+        let head = <(usize, usize, bool)>::read(b);
+        let done = match head {
+            Some((_, _, true)) => T::read(b).map(Ok),
+            Some((_, _, false)) => ApiError::read(b).map(Err),
+            None => None,
+        };
+        let done = done.unwrap_or_else(|| {
+            Err(ApiError::Outside(format!("{} gave an answer of another version", self.name(cell))))
+        });
+        // It counts as if the work had been done here.
+        limits::spend(head.map_or(0, |h| h.0));
+        Ok((done, head.map_or(0, |h| h.1)))
+    }
+
+    /// Asks for one part. Nothing changes, so it can be asked again if the cell was not reached,
+    /// for example while it changes its leader.
+    fn ask<T: Wire>(
         &self,
         placed: &Placed,
         part: usize,
         what: u8,
         rules: &[Value],
-        put: impl FnOnce(&mut Vec<u8>),
+        put: &dyn Fn(&mut Vec<u8>),
     ) -> ApiResult<T> {
-        let left = limits::left();
-        let mut q = vec![VERSION];
-        placed.name(part).put(&mut q);
-        put_all(rules, &mut q);
-        left.map(|t| t.as_millis() as u64).put(&mut q);
-        q.push(what);
-        put(&mut q);
-        let _question = limits::borrow(q.len());
-        let raw = self.send(placed.cells[part], q)?;
-        let _answer = limits::borrow(raw.len());
-        let b = &mut &raw[..];
-        let unread = || ApiError::Outside(format!("cell {} gave an answer of another version", placed.cells[part]));
-        let (spent, slots) = <(usize, usize)>::read(b).ok_or_else(unread)?;
-        placed.slots[part].store(slots, Ordering::Relaxed);
-        // It counts as if the work had been done here.
-        limits::spend(spent);
-        match bool::read(b).ok_or_else(unread)? {
-            true => T::read(b).ok_or_else(unread),
-            false => Err(ApiError::read(b).ok_or_else(unread)?),
+        let end = Instant::now() + PATIENCE.min(limits::left().unwrap_or(PATIENCE));
+        loop {
+            match self.put_and_send(placed.cells[part], &placed.name(part), what, rules, put) {
+                Ok((done, slots)) => {
+                    placed.slots[part].store(slots, Ordering::Relaxed);
+                    return done;
+                }
+                Err(Lost::Never(_) | Lost::Maybe(_)) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => return Err(ApiError::Outside(m)),
+            }
         }
+    }
+
+    /// Asks a cell for a change. `again`: it may be carried out twice if nobody knows about the
+    /// first time.
+    pub fn change(
+        &self,
+        cell: usize,
+        name: &str,
+        what: u8,
+        again: bool,
+        put: &dyn Fn(&mut Vec<u8>),
+    ) -> ApiResult<()> {
+        let db = self.db.upgrade().ok_or(ApiError::Standby)?;
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let term: Term = (db.front_term()?, self.lost.load(Ordering::SeqCst));
+            let sent = self.put_and_send::<()>(cell, name, what, &[], &|q| {
+                term.put(q);
+                put(q);
+            });
+            match sent {
+                Ok((Err(ApiError::Outside(m)), _)) if m == OUTDATED => {
+                    // Nothing was stored. Another change of this leader was lost meanwhile, or
+                    // another one leads.
+                    if self.lost.load(Ordering::SeqCst) == term.1 || Instant::now() > end {
+                        return Err(ApiError::Standby);
+                    }
+                }
+                Ok((done, _)) => return done,
+                Err(Lost::Never(_)) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(Lost::Never(m) | Lost::Refused(m)) => return Err(ApiError::Outside(m)),
+                Err(Lost::Maybe(m)) => {
+                    // From now on, it is refused if it is still on its way.
+                    self.lost.fetch_add(1, Ordering::SeqCst);
+                    if !again || Instant::now() > end {
+                        let m = format!("{m}. It is unknown whether the request was carried out");
+                        return Err(ApiError::Outside(m));
+                    }
+                }
+            }
+        }
+    }
+
+    /// All parts in a cell: their names, settings and payload indexes.
+    pub fn list(&self, cell: usize) -> ApiResult<Vec<(String, Value, Value)>> {
+        match self.put_and_send(cell, "", LIST, &[], &|_| {}) {
+            Ok((all, _)) => all,
+            Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => Err(ApiError::Outside(m)),
+        }
+    }
+}
+
+impl Net {
+    async fn ask(
+        &self,
+        address: &str,
+        question: Vec<u8>,
+        changes: bool,
+        time: Duration,
+    ) -> Result<Vec<u8>, Lost> {
+        let scheme = if self.encrypted { "https" } else { "http" };
+        let what = if changes { "change" } else { "ask" };
+        let mut request = Request::post(format!("{scheme}://{address}/part/{what}"));
+        if let Some(key) = &self.key {
+            request = request.header("api-key", key);
+        }
+        let request = request.body(question.into()).map_err(|e| Lost::Never(e.to_string()))?;
+        let work = async {
+            let answer = self.client.request(request).await.map_err(|e| match e.is_connect() {
+                true => Lost::Never("no connection".into()),
+                false => Lost::Maybe("the connection broke".into()),
+            })?;
+            let (status, retry) = (answer.status(), answer.headers().get(RETRY).cloned());
+            let body = Limited::new(answer.into_body(), 1 << 30).collect().await;
+            let body = body.map_err(|_| Lost::Maybe("the answer is cut off".into()))?.to_bytes();
+            if status == StatusCode::OK {
+                return Ok(body.to_vec());
+            }
+            let text = String::from_utf8_lossy(&body[..body.len().min(500)]).into_owned();
+            Err(match status.is_client_error() {
+                true => Lost::Refused(text),
+                false if retry.is_some_and(|r| r == "no") => Lost::Never(text),
+                false => Lost::Maybe(text),
+            })
+        };
+        let late = |_| Lost::Maybe(format!("no answer in {time:.1?}"));
+        tokio::time::timeout(time, work).await.map_err(late)?
     }
 }
 
@@ -154,6 +358,7 @@ const VALUES: u8 = 12;
 const POINTS: u8 = 13;
 const FACET: u8 = 14;
 const FAILED: u8 = 15;
+const LIST: u8 = 16;
 /// From here on, something changes.
 pub const CHANGE: u8 = 64;
 pub const CREATE: u8 = 65;
@@ -196,12 +401,12 @@ impl Far {
         (0..placed.cells.len()).map(one).collect()
     }
 
-    fn ask<T: Wire>(&self, what: u8, put: impl FnOnce(&mut Vec<u8>)) -> ApiResult<T> {
-        self.cells.ask(&self.placed, self.part, what, &self.rules, put)
+    fn ask<T: Wire>(&self, what: u8, put: impl Fn(&mut Vec<u8>)) -> ApiResult<T> {
+        self.cells.ask(&self.placed, self.part, what, &self.rules, &put)
     }
 
     /// For calls that cannot fail in this process. The request ends with the error.
-    fn get<T: Wire>(&self, what: u8, put: impl FnOnce(&mut Vec<u8>)) -> T {
+    fn get<T: Wire>(&self, what: u8, put: impl Fn(&mut Vec<u8>)) -> T {
         self.ask(what, put).unwrap_or_else(|e| limits::fail(e))
     }
 
@@ -391,7 +596,7 @@ impl Part for Far {
 // ---------- the side that answers ----------
 
 /// Answers a question of the front. An error is an answer as well.
-pub fn answer(db: &Db, question: &[u8]) -> Vec<u8> {
+pub fn answer(db: &Db, question: &[u8], reads: bool) -> Vec<u8> {
     let b = &mut &question[..];
     let head = (|| {
         let version = u8::read(b)?;
@@ -410,9 +615,19 @@ pub fn answer(db: &Db, question: &[u8]) -> Vec<u8> {
         reply(0, 0, Err(ApiError::Outside("this cell has another version than the front".into())));
         return out;
     };
+    if reads && what >= CHANGE {
+        reply(0, 0, Err(unread()));
+        return out;
+    }
     if what >= CHANGE {
         let done = change(db, &name, what, b);
         reply(0, 0, done.map(|()| Vec::new()));
+        return out;
+    }
+    if what == LIST {
+        let mut raw = Vec::new();
+        db.list_parts().put(&mut raw);
+        reply(0, 0, Ok(raw));
         return out;
     }
     let mut slots = 0;
@@ -441,6 +656,9 @@ fn unread() -> ApiError {
 }
 
 fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
+    let term = Term::read(b).ok_or_else(unread)?;
+    // Until the change is stored, nobody with a higher number begins.
+    let _front = db.accept(term)?;
     match what {
         CHANGE => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
@@ -455,7 +673,10 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
         }
         SCHEMA => {
             let (field, spec) = <(String, Option<Value>)>::read(b).ok_or_else(unread)?;
-            db.set_schema_of(&db.hidden(name)?, name, &field, spec.as_ref())?;
+            let c = db.hidden(name)?;
+            if c.held().settings().schema().get(&field).map(|f| &f.spec) != spec.as_ref() {
+                db.set_schema_of(&c, name, &field, spec.as_ref())?;
+            }
         }
         SETTINGS => {
             let new = Value::read(b).ok_or_else(unread)?;

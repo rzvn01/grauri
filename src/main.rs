@@ -12,7 +12,7 @@ use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, RETRY};
 use grauri::types::{ApiError, Fault};
 use grauri::{
-    answer, api, copy, db::Db, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error,
+    answer, api, copy, db::Db, far, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,6 +461,13 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     if matches!(who, Access::Person(_)) && method != "GET" && !req.headers().contains_key(PAGE) {
         return refuse(ApiError::Forbidden(format!("changes with a session need the header `{PAGE}`")));
     }
+    if let Some(what) = path.strip_prefix("/part/") {
+        // The front asks about a part of a collection, see `far`.
+        if !matches!(who, Access::Full) {
+            return refuse(ApiError::Forbidden("only for other cells, with the full API key".into()));
+        }
+        return part(app, req, what != "change").await;
+    }
     if path == "/metrics" {
         // Waits for the locks of the collections, which may take as long as a search.
         let made = tokio::task::spawn_blocking(move || metrics(&app)).await;
@@ -566,6 +573,23 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     FAILURES.fetch_add(1, Ordering::Relaxed);
     let time = start.elapsed().as_secs_f64();
     reply(code, &json!({"status": {"error": msg}, "time": time}))
+}
+
+/// Answers a question of the front about a part of a collection.
+async fn part(app: Arc<App>, req: Request<Body>, reads: bool) -> Response {
+    let (bytes, _held) = match limits::collect(req.into_body(), app.limit.max(64 << 20), reads).await {
+        Ok(b) => b,
+        Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
+    };
+    let turn = limits::change(reads).await;
+    let work = move || {
+        let _turn = turn;
+        far::answer(&app.db, &bytes, reads)
+    };
+    match tokio::task::spawn_blocking(work).await {
+        Ok(raw) => ([(header::CONTENT_TYPE, "application/octet-stream")], raw).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// A file, read piece by piece while it is sent. Nothing waits for slow clients.
@@ -989,6 +1013,15 @@ async fn run() {
     if ha.is_none() && env("GRAURI_GROUP").is_some() {
         fail("GRAURI_GROUP needs GRAURI_ADVERTISE", 2);
     }
+    // Rules and filters are read from here on, so it has to be known first.
+    let cells = env("GRAURI_CELLS").map(|all| {
+        let all: Vec<String> = all.split(',').map(|a| a.trim().to_string()).collect();
+        if all.iter().any(|a| !a.contains(':') || a.contains('/')) {
+            fail("GRAURI_CELLS must name the other cells, each as name:port", 2);
+        }
+        grauri::filter::KEEP.store(true, Ordering::Relaxed);
+        all
+    });
     let opened = match &ha {
         Some((ha, host)) => {
             // The name of a pod stays when its address changes.
@@ -1006,6 +1039,20 @@ async fn run() {
             eprintln!("backup: {e}");
         }
         b.schedule(Arc::downgrade(&db));
+    }
+    if let Some(others) = &cells {
+        let expected = tls.as_ref().map(|t| Arc::new(std::sync::Mutex::new(t.fingerprint())));
+        let runtime = tokio::runtime::Handle::current();
+        let _ = db.cells.set(far::Cells::connect(&db, others, keys.full.clone(), expected, runtime));
+        let weak = Arc::downgrade(&db);
+        let tend = move || {
+            while let Some(db) = weak.upgrade() {
+                db.tend_cells();
+                drop(db);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+        };
+        std::thread::Builder::new().name("cells".into()).spawn(tend).expect("thread starts");
     }
     let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit, company });
     memory::give_back();
