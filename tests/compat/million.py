@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Large collection: loading, accuracy and speed of filtered searches.
-usage: million.py <url> <points> <dimensions> load|load-quantized|search"""
+usage: million.py <url> <points> <dimensions> load|load-quantized|search
+With INDEX_FIRST=1 the payload indexes are created before the points are loaded."""
 import os, sys, threading, time
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")  # the true answers are computed beside the server that is measured
 import numpy as np
 from qdrant_client import QdrantClient, models as m
 
@@ -25,10 +27,20 @@ def load(k, workers):
         c.upsert(NAME, [m.PointStruct(id=p, vector=v, payload={"user": p % 1000, "group": p % 10, "price": (p * 7919 % 100000) / 100, "name": f"item {p % 5000}"}) for p, v in zip(ids, rows)], wait=True)
 
 
+def index():
+    t = time.time()
+    for f, k in (("user", "integer"), ("group", "integer"), ("price", "float")):
+        c.create_payload_index(NAME, f, field_schema=k, wait=True)
+    print(f"payload indexes built in {time.time() - t:.1f} s", flush=True)
+
+
+FIRST = os.environ.get("INDEX_FIRST") == "1"
 if MODE.startswith("load"):
     c.delete_collection(NAME)
     q = m.ScalarQuantization(scalar=m.ScalarQuantizationConfig(type="int8")) if MODE.endswith("quantized") else None
     c.create_collection(NAME, vectors_config=m.VectorParams(size=DIM, distance=m.Distance.COSINE), quantization_config=q)
+    if FIRST:
+        index()
     t = time.time()
     ts = [threading.Thread(target=load, args=(k, 6)) for k in range(6)]
     [x.start() for x in ts], [x.join() for x in ts]
@@ -70,10 +82,7 @@ def measure(title):
         print(f"  {name:11s} recall@10 {hit / 1000:.3f}   p50 {times[50]:6.1f} ms   p95 {times[95]:6.1f} ms   count {count:6.0f} ms", flush=True)
 
 
-if MODE.startswith("load"):
+if MODE.startswith("load") and not FIRST:
     measure("without payload index")
-    t = time.time()
-    for f, k in (("user", "integer"), ("group", "integer"), ("price", "float")):
-        c.create_payload_index(NAME, f, field_schema=k, wait=True)
-    print(f"payload indexes built in {time.time() - t:.1f} s")
+    index()
 measure("with payload index")
