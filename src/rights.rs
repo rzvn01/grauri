@@ -224,29 +224,32 @@ thread_local! {
 static NOTHING: LazyLock<Arc<Filter>> =
     LazyLock::new(|| Arc::new(Filter::parse_condition(&json!({"has_id": []})).expect("a valid filter")));
 
-/// Ends the view, also when the request is stopped.
-pub struct Guard(());
+/// Ends the view, also when the request is stopped. The one before it is there again.
+pub struct Guard(Option<View>);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        ACTIVE.set(false);
-        VIEW.take();
+        ACTIVE.set(self.0.is_some());
+        VIEW.set(self.0.take());
     }
 }
 
 /// From now on, this thread sees only what the rules show.
 pub fn enter(rules: Arc<Rules>) -> Guard {
-    VIEW.set(Some(View { rules, seen: Vec::new(), listed: Vec::new() }));
+    let before = VIEW.replace(Some(View { rules, seen: Vec::new(), listed: Vec::new() }));
     ACTIVE.set(true);
-    Guard(())
+    Guard(before)
 }
 
-/// The same in another cell, for the one collection that a question is about.
+/// The same in another cell, for the one collection that a question is about. Without filters,
+/// everything is seen.
 pub fn enter_for(c: &Arc<Collection>, filters: Vec<Arc<Filter>>) -> Guard {
     let rules = Arc::new(Rules { rules: BTreeMap::new(), open: BTreeSet::new() });
-    VIEW.set(Some(View { rules, seen: vec![(c.clone(), filters)], listed: Vec::new() }));
-    ACTIVE.set(true);
-    Guard(())
+    let limited = !filters.is_empty();
+    let view = View { rules, seen: vec![(c.clone(), filters)], listed: Vec::new() };
+    let before = VIEW.replace(limited.then_some(view));
+    ACTIVE.set(limited);
+    Guard(before)
 }
 
 /// What limits this request in a collection, for its parts in other cells.

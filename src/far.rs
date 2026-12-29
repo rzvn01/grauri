@@ -102,6 +102,8 @@ enum Lost {
     Maybe(String),
     /// It was turned away, and would be again.
     Refused(String),
+    /// This server is the front, but does not lead any more. Nothing was tried.
+    Standby,
 }
 
 /// Which leader of the front sent a change, and how often it has lost sight of one before. A cell
@@ -177,9 +179,14 @@ impl Cells {
             None => Err(Lost::Never(format!("cell {cell} is not in the list of cells"))),
             Some(Place::Here) => {
                 let db = self.db.upgrade().ok_or_else(|| Lost::Never(lost(&"it ends")))?;
-                // What belongs to a request belongs to its thread.
-                let work = || std::thread::scope(|s| s.spawn(|| answer(&db, &question, !changes)).join());
-                Ok(work().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                let mut told = Told::default();
+                let raw = answer(&db, &question, !changes, &mut told);
+                match told.0 {
+                    None => Ok(raw),
+                    // Not `Never`: the relay of this server looks for the new leader.
+                    Some(ApiError::Standby) => Err(Lost::Standby),
+                    Some(_) => Err(Lost::Maybe("the leader changed".into())),
+                }
             }
             Some(Place::There(address)) => {
                 let net = self.net.as_ref().expect("other cells come with a way to them");
@@ -189,6 +196,7 @@ impl Cells {
                     Lost::Never(m) => Lost::Never(lost(&m)),
                     Lost::Maybe(m) => Lost::Maybe(lost(&m)),
                     Lost::Refused(m) => Lost::Refused(format!("{} refuses: {m}", self.name(cell))),
+                    Lost::Standby => Lost::Standby,
                 })
             }
         }
@@ -249,6 +257,7 @@ impl Cells {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => return Err(ApiError::Outside(m)),
+                Err(Lost::Standby) => return Err(ApiError::Standby),
             }
         }
     }
@@ -266,8 +275,10 @@ impl Cells {
         let db = self.db.upgrade().ok_or(ApiError::Standby)?;
         let end = Instant::now() + PATIENCE;
         loop {
-            let term: Term = (db.front_term()?, self.lost.load(Ordering::SeqCst));
+            let (front, epoch) = db.front_term()?;
+            let term: Term = (epoch, self.lost.load(Ordering::SeqCst));
             let sent = self.put_and_send::<()>(cell, name, what, &[], &|q| {
+                front.put(q);
                 term.put(q);
                 put(q);
             });
@@ -284,6 +295,7 @@ impl Cells {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(Lost::Never(m) | Lost::Refused(m)) => return Err(ApiError::Outside(m)),
+                Err(Lost::Standby) => return Err(ApiError::Standby),
                 Err(Lost::Maybe(m)) => {
                     // From now on, it is refused if it is still on its way.
                     self.lost.fetch_add(1, Ordering::SeqCst);
@@ -301,6 +313,7 @@ impl Cells {
         match self.put_and_send(cell, "", LIST, &[], &|_| {}) {
             Ok((all, _)) => all,
             Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => Err(ApiError::Outside(m)),
+            Err(Lost::Standby) => Err(ApiError::Standby),
         }
     }
 }
@@ -595,8 +608,13 @@ impl Part for Far {
 
 // ---------- the side that answers ----------
 
+/// What the relay of this cell has to know about an answer: `Standby` if nothing was tried because
+/// this server does not lead, `Stopped` if it is unknown.
+#[derive(Default)]
+pub struct Told(pub Option<ApiError>);
+
 /// Answers a question of the front. An error is an answer as well.
-pub fn answer(db: &Db, question: &[u8], reads: bool) -> Vec<u8> {
+pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8> {
     let b = &mut &question[..];
     let head = (|| {
         let version = u8::read(b)?;
@@ -621,6 +639,16 @@ pub fn answer(db: &Db, question: &[u8], reads: bool) -> Vec<u8> {
     }
     if what >= CHANGE {
         let done = change(db, &name, what, b);
+        if matches!(done, Err(ApiError::Storage(Error::Fenced))) && db.ha.is_none() {
+            // Answers from this process would be outdated from now on.
+            eprintln!("{}; stopping", Error::Fenced);
+            std::process::exit(4);
+        }
+        told.0 = match &done {
+            Err(ApiError::Standby | ApiError::Storage(Error::Fenced)) => Some(ApiError::Standby),
+            Err(ApiError::Storage(Error::Stopped(m))) => Some(ApiError::Storage(Error::Stopped(m.clone()))),
+            _ => None,
+        };
         reply(0, 0, done.map(|()| Vec::new()));
         return out;
     }
@@ -636,7 +664,8 @@ pub fn answer(db: &Db, question: &[u8], reads: bool) -> Vec<u8> {
         let c = c.as_ref().map_err(|_| gone(&name))?;
         let parse = |v: &Value| Ok(Arc::new(Filter::parse(Some(v))?.ok_or_else(unread)?));
         let rules: Vec<Arc<Filter>> = rules.iter().map(parse).collect::<ApiResult<_>>()?;
-        let _view = (!rules.is_empty()).then(|| rights::enter_for(c, rules));
+        // Without rules, too: this thread can belong to a request that has some.
+        let _view = rights::enter_for(c, rules);
         let mut raw = Vec::new();
         slots = find_out(c, what, b, &mut raw)?;
         Ok(raw)
@@ -656,9 +685,9 @@ fn unread() -> ApiError {
 }
 
 fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
-    let term = Term::read(b).ok_or_else(unread)?;
+    let (front, term) = <(String, Term)>::read(b).ok_or_else(unread)?;
     // Until the change is stored, nobody with a higher number begins.
-    let _front = db.accept(term)?;
+    let _front = db.accept(&front, term)?;
     match what {
         CHANGE => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
@@ -1086,7 +1115,7 @@ impl Wire for ApiError {
             }
             6 => {
                 String::read(b)?;
-                ApiError::Outside("a cell is changing its leader; try again in a moment".into())
+                ApiError::Standby
             }
             7 => ApiError::Storage(Error::Full(u64::read(b)?)),
             8 => {

@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Collections in parts over three cells, faults at random, while others write and search.
+usage: faults.py <grauri binary> <seconds> [fault ...]
+
+Every cell is two servers on one directory behind an address that leads to either, as a service in
+Kubernetes does. The first cell is the front.
+
+  front     kill the leader of the front
+  cell      kill the leader of another cell
+  freeze    halt one of them for longer than a takeover takes, then let it go on
+  away      a cell is not reached at all for a while
+  late      a change is held back on its way to a cell until long after its sender gave it up
+  both      kill the leaders of the front and of a cell at once
+  make      make and delete collections while leaders die: no part may stay that belongs to none
+
+Every acknowledged write must be there afterwards, and values never go backwards."""
+import atexit, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+BIN, SECONDS = sys.argv[1], int(sys.argv[2])
+FAULTS = sys.argv[3:] or ["front", "cell", "freeze", "away", "late", "both", "make"]
+R, KEY, BASE, WRITERS, PARTS = random.Random(int(os.environ.get("SEED", time.time_ns()))), "the-key-of-all-cells", int(os.environ.get("PORT", 7300)), 4, 6
+ROOT = tempfile.mkdtemp(prefix="cells-")
+procs, wrong, finished, why = {}, [], threading.Event(), {}
+acked, stats = [0] * WRITERS, {"writes": 0, "unanswered": 0, "reads": 0, "failed reads": 0, "held back": 0}
+port = lambda cell, i: BASE + 10 * cell + 2 * i
+service = lambda cell: BASE + 50 + cell
+
+
+def start(cell, i):
+    env = {"GRAURI_DATA": f"{ROOT}/{cell}", "GRAURI_CACHE": f"{ROOT}/cache-{cell}-{i}", "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": KEY, "GRAURI_FLUSH_BYTES": "300000",
+           "GRAURI_ADDRESS": f"127.0.0.1:{port(cell, i)}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port(cell, i) + 1}", "HOSTNAME": f"c{cell}-{i}", "PATH": os.environ["PATH"]}
+    if cell == 0:
+        env["GRAURI_CELLS"] = ",".join(f"127.0.0.1:{service(c)}" for c in (1, 2))
+    log = open(f"{ROOT}/{cell}-{i}.log", "ab")
+    procs[cell, i] = subprocess.Popen([BIN], env=env, stdout=log, stderr=log)
+
+
+class Service:
+    """Leads every new connection to a server that is ready."""
+    def __init__(self, cell):
+        self.cell, self.away, self.hold, self.open = cell, False, 0.0, []
+        self.s = socket.create_server(("127.0.0.1", service(cell)), backlog=200)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            c, _ = self.s.accept()
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        order = [0, 1]
+        R2.shuffle(order)
+        for i in order:
+            if self.away:
+                break
+            try:
+                if raw(port(self.cell, i), "GET", "/readyz", timeout=0.5)[0] != 200:
+                    continue
+                to = socket.create_connection(("127.0.0.1", port(self.cell, i)), timeout=1)
+            except OSError:
+                continue
+            [s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) for s in (c, to)]
+            to.settimeout(None)
+            self.open += [c, to]
+            threading.Thread(target=self.pump, args=(to, c, False), daemon=True).start()
+            return self.pump(c, to, True)
+        c.close()
+
+    def pump(self, a, b, inward):
+        """A change that is held back stays on its way, whatever its sender does."""
+        try:
+            while data := a.recv(1 << 16):
+                if inward and self.hold and b"/part/change" in data:
+                    stats["held back"] += 1
+                    time.sleep(self.hold)
+                if self.away:
+                    break
+                b.sendall(data)
+        except OSError:
+            pass
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def cut(self, on):
+        self.away = on
+        if on:
+            for s in self.open:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self.open = []
+
+
+R2 = random.Random(1)
+
+
+def raw(p, method, path, body=None, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", p, timeout=timeout)
+    try:
+        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY})
+        r = c.getresponse()
+        return r.status, r.read()
+    except http.client.HTTPException as e:
+        raise OSError(repr(e))
+    finally:
+        c.close()
+
+
+def call(method, path, body=None, timeout=60, at=None):
+    status, text = raw(service(0) if at is None else at, method, path, body, timeout)
+    if status != 200:
+        raise OSError(f"{status} {text[:300]}")
+    return json.loads(text)["result"] if path.startswith("/coll") else text.decode()
+
+
+def leader(cell, patience=40):
+    end = time.time() + patience
+    while time.time() < end:
+        for i in (0, 1):
+            try:
+                if procs[cell, i].poll() is None and "grauri_leader 1" in call("GET", "/metrics", timeout=5, at=port(cell, i)):
+                    return i
+            except OSError:
+                pass
+        time.sleep(0.05)
+    raise AssertionError(f"nobody leads cell {cell}")
+
+
+C = "/collections/f"
+ids = lambda t: [t * 100 + i for i in range(12)]
+
+
+def write(t):
+    r, n = random.Random(R.random()), 0
+    while not finished.is_set():
+        n += 1
+        points = [{"id": i, "vector": [n, i], "payload": {"n": n}} for i in ids(t)]
+        while not finished.is_set():
+            try:
+                call("PUT", C + "/points?wait=true", {"points": points})
+            except OSError as e:
+                stats["unanswered"] += 1
+                why[str(e)[:110]] = why.get(str(e)[:110], 0) + 1
+                time.sleep(0.05)
+                continue
+            acked[t] = n
+            stats["writes"] += 1
+            break
+        time.sleep(r.uniform(0, 0.02))
+
+
+def read():
+    r, seen = random.Random(R.random()), {}
+    while not finished.is_set():
+        t = r.randrange(WRITERS)
+        floor = acked[t]
+        try:
+            if r.random() < 0.3:
+                got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points/query", {"query": [1, 0], "limit": 12, "with_payload": True, "filter": {"must": [{"has_id": ids(t)}]}})["points"]}
+            else:
+                got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points", {"ids": ids(t)})}
+        except OSError:
+            stats["failed reads"] += 1
+            time.sleep(0.02)
+            continue
+        stats["reads"] += 1
+        # A standby of the front is a moment behind with its own parts, so only what stays missing
+        # is wrong.
+        if floor and len(got) != 12:
+            time.sleep(1.5)
+            try:
+                got = call("POST", C + "/points", {"ids": ids(t)})
+            except OSError:
+                continue
+            if len(got) != 12:
+                wrong.append(f"writer {t}: {len(got)} of 12 points, {floor} was acknowledged")
+        time.sleep(0.005)
+
+
+def compare(patience=40):
+    """No value may be older than what was acknowledged."""
+    floor, end = list(acked), time.time() + patience
+    while True:
+        try:
+            got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points/scroll", {"limit": 1000})["points"]}
+            behind = [(i, got.get(i), floor[t]) for t in range(WRITERS) for i in ids(t) if floor[t] and got.get(i, 0) < floor[t]]
+        except OSError as e:
+            behind = repr(e)
+        if not behind:
+            return
+        assert time.time() < end, f"acknowledged writes are missing (point, has, acknowledged): {str(behind)[:500]}"
+        time.sleep(0.1)
+
+
+def kill(cell):
+    i = leader(cell)
+    procs[cell, i].kill()
+    procs[cell, i].wait()
+    return cell, i
+
+
+def parts(cell):
+    """Names of all parts that a cell has, from its files."""
+    import re, glob
+    raw_names = call("GET", "/metrics", at=port(cell, leader(cell)))
+    return int(re.search(r"grauri_parts (\d+)", raw_names).group(1))
+
+
+def carry_out(fault):
+    if fault in ("front", "cell", "both"):
+        down = ([kill(0)] if fault != "cell" else []) + ([kill(R.choice((1, 2)))] if fault != "front" else [])
+        time.sleep(R.uniform(0, 3))
+        [start(*d) for d in down]
+    elif fault == "freeze":
+        cell = R.randrange(3)
+        i = leader(cell)
+        procs[cell, i].send_signal(signal.SIGSTOP)
+        time.sleep(R.uniform(2.5, 6))
+        procs[cell, i].send_signal(signal.SIGCONT)
+    elif fault == "away":
+        s = R.choice(services[1:])
+        s.cut(True)
+        time.sleep(R.uniform(0.5, 6))
+        s.cut(False)
+    elif fault == "late":
+        s = R.choice(services[1:])
+        s.hold = R.choice((1, 4, 8, 12))
+        time.sleep(0.3)
+        if R.random() < 0.5:
+            down = kill(0)
+            start(*down)
+        else:
+            s.hold, held = 0.0, s.hold
+            # The connections break for the sender, but what was sent is still on its way.
+            time.sleep(held + 1)
+        s.hold = 0.0
+        time.sleep(3)
+    elif fault == "make":
+        stop = threading.Event()
+
+        def busy(k):
+            n = 0
+            while not stop.is_set():
+                n += 1
+                name = f"/collections/m{k}-{rounds['make']}-{n}"
+                for what, body in ((("PUT", name), {"vectors": {}, "shard_number": PARTS}), (("PUT", name + "/index"), {"field_name": "a", "field_schema": "integer"}), (("DELETE", name), None)):
+                    try:
+                        call(*what, body, timeout=60)
+                    except OSError:
+                        pass
+        all = [threading.Thread(target=busy, args=(k,)) for k in range(3)]
+        [t.start() for t in all]
+        for _ in range(2):
+            time.sleep(R.uniform(0.3, 1.5))
+            down = kill(R.randrange(3))
+            start(*down)
+        time.sleep(1)
+        stop.set()
+        [t.join() for t in all]
+        for c in call("GET", "/collections")["collections"]:
+            if c["name"].startswith("m"):
+                call("DELETE", "/collections/" + c["name"])
+        end = time.time() + 60
+        while (have := [parts(c) for c in range(3)]) != [PARTS // 3] * 3:
+            assert time.time() < end, f"parts that belong to no collection stay: {have} instead of {PARTS // 3} in each cell"
+            time.sleep(0.5)
+
+
+@atexit.register
+def clean():
+    [p.kill() for p in procs.values()]
+    if not wrong and not error:
+        shutil.rmtree(ROOT, ignore_errors=True)
+
+
+error, services = None, []
+for cell in range(3):
+    [start(cell, i) for i in (0, 1)]
+services = [Service(c) for c in range(3)]
+try:
+    [leader(c) for c in range(3)]
+    call("PUT", C, {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": PARTS})
+    call("PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
+except Exception as e:
+    error = f"start: {type(e).__name__}: {e}"
+threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(2)]
+[t.start() for t in threads if not error]
+rounds, until, fault = {f: 0 for f in FAULTS}, time.time() + SECONDS, "start"
+try:
+    while time.time() < until and not wrong and not error:
+        fault = min(FAULTS, key=lambda f: rounds[f] + R.random())
+        carry_out(fault)
+        [leader(c) for c in range(3)]
+        before, late = list(acked), time.time() + 60
+        while any(a <= b for a, b in zip(acked, before)):
+            assert time.time() < late, "writes do not continue"
+            time.sleep(0.05)
+        compare()
+        rounds[fault] += 1
+except Exception as e:
+    error = f"{fault}: {type(e).__name__}: {e}"
+finished.set()
+[t.join() for t in threads if t.ident]
+try:
+    if not error and not wrong:
+        compare()
+except Exception as e:
+    error = f"end: {type(e).__name__}: {e}"
+text = "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").read() for c in range(3) for i in (0, 1))
+wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
+print("  rounds:", rounds)
+[print(f"  {n} times {m}") for m, n in sorted(why.items(), key=lambda x: -x[1])[:5]]
+print(f"cells: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
+for w in ([error] if error else []) + wrong[:5]:
+    print("  " + w)
+if error or wrong:
+    print("  logs: " + ROOT)
+    for c in range(3):
+        for i in (0, 1):
+            print(f"--- {c}-{i}\n" + "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").readlines()[-6:]))
+clean()
+os._exit(bool(error or wrong))

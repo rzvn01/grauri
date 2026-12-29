@@ -4,6 +4,7 @@ use crate::memory::{self, Arriving, Refused};
 use crate::types::{ApiError, ApiResult};
 use axum::body::{Bytes, HttpBody};
 use http_body_util::BodyExt;
+use parking_lot::Mutex;
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -132,9 +133,10 @@ pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, H
 /// The same for a request that has only so much time.
 pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     let until = Instant::now() + time.min(USUAL);
-    WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
+    // This thread can be in the middle of another request that asks a part in this process.
+    let outer = WORK.replace(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
     let done = catch_unwind(AssertUnwindSafe(f));
-    let held = WORK.take().map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
+    let held = WORK.replace(outer).map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
     let held = Held { counted: held.0, size: held.1, first: held.2 };
     match done {
         Ok(r) => (r, held),
@@ -165,25 +167,121 @@ pub fn left() -> Option<Duration> {
 pub fn beside<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let outer = WORK.get();
     let one = |i: usize| {
-        WORK.set(outer.map(|w| Work { ticks: 0, bytes: 0, held: 0, first: false, ..w }));
+        let before = WORK.replace(outer.map(|w| Work { ticks: 0, bytes: 0, held: 0, first: false, ..w }));
         let done = catch_unwind(AssertUnwindSafe(|| f(i)));
-        let w = WORK.take();
+        let w = WORK.replace(before);
         // The thread of the request counts it from here on.
         w.iter().for_each(|w| drop(Held { counted: w.held, size: 0, first: w.first }));
         (done, w.map_or(0, |w| w.bytes))
     };
-    let one = &one;
-    let all: Vec<_> = std::thread::scope(|s| {
-        let threads: Vec<_> = (0..n).map(|i| s.spawn(move || one(i))).collect();
-        threads.into_iter().map(|t| t.join()).collect()
-    });
-    let done = all.into_iter().map(|x| x.expect("panics were caught"));
+    let slots: Vec<Mutex<Option<_>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    helpers::each(n, &|i| *slots[i].lock() = Some(one(i)));
+    let done = slots.into_iter().map(|x| x.into_inner().expect("each one was called"));
     done.map(|(done, bytes)| {
         let done = done.unwrap_or_else(|e| resume_unwind(e));
         spend(bytes);
         done
     })
     .collect()
+}
+
+/// Threads that are used again. A new one costs more than a question to another machine.
+mod helpers {
+    use parking_lot::{Condvar, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    type Job = Box<dyn FnOnce() + Send>;
+    static IDLE: Mutex<Vec<(u64, Sender<Job>)>> = Mutex::new(Vec::new());
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    /// Without work, a thread ends after this time.
+    const REST: Duration = Duration::from_secs(20);
+
+    fn run(job: Job) {
+        let idle = IDLE.lock().pop();
+        let job = match idle {
+            Some((_, to)) => match to.send(job) {
+                Ok(()) => return,
+                // It has just ended.
+                Err(e) => e.0,
+            },
+            None => job,
+        };
+        let (tx, rx) = channel::<Job>();
+        let own = LAST.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            job();
+            loop {
+                IDLE.lock().push((own, tx.clone()));
+                match rx.recv_timeout(REST) {
+                    Ok(job) => job(),
+                    Err(_) => {
+                        // Nobody may find it in the list any more. Somebody can be faster.
+                        let mut idle = IDLE.lock();
+                        let count = idle.len();
+                        idle.retain(|x| x.0 != own);
+                        if idle.len() < count {
+                            return;
+                        }
+                        drop(idle);
+                        match rx.recv() {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Calls that have not ended. Shared, because the last one still wakes the others up when
+    /// they may be gone already.
+    type Left = Arc<(Mutex<usize>, Condvar)>;
+
+    /// Counts down, also if a call panics.
+    struct Done(Left);
+
+    impl Drop for Done {
+        fn drop(&mut self) {
+            *self.0 .0.lock() -= 1;
+            self.0 .1.notify_all();
+        }
+    }
+
+    /// Waits for all calls, also if the own one panics.
+    struct Wait(Left);
+
+    impl Drop for Wait {
+        fn drop(&mut self) {
+            let mut left = self.0 .0.lock();
+            while *left > 0 {
+                self.0 .1.wait(&mut left);
+            }
+        }
+    }
+
+    /// Calls `f` with 0 in this thread and with the others in helpers, and waits for all.
+    pub fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
+        let left: Left = Arc::new((Mutex::new(n.saturating_sub(1)), Condvar::new()));
+        // Before anything borrowed goes away.
+        let wait = Wait(left.clone());
+        for i in 1..n {
+            let done = Done(left.clone());
+            let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                let _done = done;
+                f(i);
+            });
+            // SAFETY: what the job borrows lives until `wait` is dropped, which is after the job has
+            // dropped its last part, `Done`.
+            run(unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) });
+        }
+        if n > 0 {
+            f(0);
+        }
+        drop(wait);
+    }
 }
 
 /// When the time of the request in this thread is over, if it has a limit.
@@ -408,6 +506,38 @@ pub static ALONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_beside_each_other_counts_for_one_request() {
+        let _alone = ALONE.lock();
+        for _ in 0..200 {
+            let (r, held) = run(true, || Ok(beside(5, |i| {
+                spend(1000 * i);
+                // The same thread can answer another request in between.
+                let (inner, other) = run(true, || {
+                    spend(7);
+                    Ok(i)
+                });
+                assert_eq!((inner.unwrap(), other.size()), (i, 7));
+                i * i
+            })));
+            assert_eq!((r.unwrap(), held.size()), (vec![0, 1, 4, 9, 16], 10_000));
+        }
+        // One that is stopped stops all, after the others have ended.
+        let ended = AtomicUsize::new(0);
+        let (r, _held) = run(true, || Ok(beside(4, |i| {
+            if i == 2 {
+                fail(ApiError::NotFound("two".into()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            ended.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(matches!(r, Err(ApiError::NotFound(m)) if m == "two"));
+        assert_eq!(ended.load(Ordering::SeqCst), 3);
+        // In a thread without a limit nothing is counted.
+        assert_eq!(beside(3, |i| i), [0, 1, 2]);
+        assert!(beside(0, |i| i).is_empty());
+    }
 
     #[test]
     fn counts_the_fields_of_messages() {

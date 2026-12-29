@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ALIASES: &[u8] = b"m/aliases";
 pub(crate) const META: &str = "m/collection/";
-/// In a cell with parts: the highest number of a leader of the front that was seen.
+/// In a cell with parts: whose parts they are, and the highest number of a leader of the front that
+/// was seen.
 const FRONT: &[u8] = b"m/front";
 /// Marks frames of a snapshot, version 1.
 const SNAPSHOT: u64 = 0x5653_4e41_5001;
@@ -170,7 +171,9 @@ pub struct Db {
     /// All cells, if collections can be divided over several.
     pub cells: OnceLock<Arc<Cells>>,
     /// See `accept`.
-    front: RwLock<Term>,
+    front: RwLock<Front>,
+    /// How often everything was loaded. Meanwhile, collections seem to be missing.
+    loads: AtomicUsize,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -263,6 +266,8 @@ impl Drop for Claim<'_> {
     }
 }
 
+type Front = (String, Term);
+
 type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
 
 /// Everything read from the directory at start.
@@ -274,10 +279,10 @@ struct Contents {
     early: Early,
     accounts: Accounts,
     at: At,
-    front: Term,
+    front: Front,
 }
 
-fn read_term(raw: &[u8]) -> Result<Term, Error> {
+fn read_front(raw: &[u8]) -> Result<Front, Error> {
     serde_json::from_slice(raw).map_err(|_| damaged(FRONT))
 }
 
@@ -304,7 +309,7 @@ impl Contents {
         if k == state::KEY {
             self.at = At::read(&v)?;
         } else if k == FRONT {
-            self.front = read_term(&v)?;
+            self.front = read_front(&v)?;
         } else if k == ALIASES {
             self.aliases = read_json(&v).ok_or_else(|| damaged(&k))?;
         } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
@@ -1058,6 +1063,7 @@ impl Db {
             backup: OnceLock::new(),
             cells: OnceLock::new(),
             front: RwLock::default(),
+            loads: AtomicUsize::new(0),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -1243,6 +1249,7 @@ impl Db {
 
     /// Frees the old contents first, so that memory is not needed twice.
     fn clear(&self) {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         // Not in the head of the loop: the list would stay locked while waiting for a change,
         // and that change may need the list.
         let all = std::mem::take(&mut *self.collections.write());
@@ -1261,6 +1268,7 @@ impl Db {
         *self.collections.write() = new.collections;
         *self.accounts.write() = new.accounts;
         *self.at.lock() = new.at;
+        *self.front.write() = new.front;
         // Reading the log and the segments needed much for a moment.
         memory::give_back();
     }
@@ -1571,7 +1579,7 @@ impl Db {
             return Ok(());
         }
         if k == FRONT {
-            *self.front.write() = v.map(|v| read_term(&v)).transpose()?.unwrap_or_default();
+            *self.front.write() = v.map(|v| read_front(&v)).transpose()?.unwrap_or_default();
             return Ok(());
         }
         if k == ALIASES {
@@ -1693,30 +1701,62 @@ impl Db {
         crate::limits::beside(placed.cells.len(), one).into_iter().collect()
     }
 
-    /// The number of this leader of the front.
-    pub(crate) fn front_term(&self) -> ApiResult<u64> {
+    /// Who this front is, and the number of its leader.
+    pub(crate) fn front_term(&self) -> ApiResult<(String, u64)> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
-        engine.term().map_err(|_| ApiError::Standby)
+        let term = engine.term().map_err(|_| ApiError::Standby)?;
+        let known = self.front.read().0.clone();
+        if !known.is_empty() {
+            return Ok((known, term));
+        }
+        // The first time. The front is a cell as well, so it is noted there.
+        drop(self.accept(&uuid::Uuid::new_v4().simple().to_string(), (term, 0)));
+        let known = self.front.read().0.clone();
+        if known.is_empty() {
+            return Err(ApiError::Standby);
+        }
+        Ok((known, term))
     }
 
     /// Lets a change of the front begin, unless something with a higher number was here before.
     /// The first one with a higher number waits for all that were begun, and is noted for the next
     /// leader of this cell. To be kept until the change is stored.
-    pub(crate) fn accept(&self, term: Term) -> ApiResult<parking_lot::RwLockReadGuard<'_, Term>> {
+    ///
+    /// A cell belongs to the first front that has changed something in it. Another one, which only
+    /// has a wrong address, would remove all parts because it does not know their collections.
+    pub(crate) fn accept(
+        &self,
+        front: &str,
+        term: Term,
+    ) -> ApiResult<parking_lot::RwLockReadGuard<'_, Front>> {
+        let other = |seen: &Front| !seen.0.is_empty() && seen.0 != front;
+        let refused = || ApiError::Forbidden("this server is a cell of another installation".into());
         loop {
             let seen = self.front.read();
-            match term.cmp(&*seen) {
+            if other(&seen) {
+                return Err(refused());
+            }
+            match (front, term).cmp(&(&seen.0, seen.1)) {
                 std::cmp::Ordering::Less => return Err(ApiError::Outside(far::OUTDATED.into())),
                 std::cmp::Ordering::Equal => return Ok(seen),
                 std::cmp::Ordering::Greater => drop(seen),
             }
             let mut seen = self.front.write();
-            if term > *seen {
-                let raw = serde_json::to_vec(&term).expect("two numbers");
+            if other(&seen) {
+                return Err(refused());
+            }
+            if (front, term) > (&seen.0, seen.1) {
+                let new = (front.to_string(), term);
+                let raw = serde_json::to_vec(&new).expect("a name and two numbers");
                 let _kept = self.write(vec![Op::Put(FRONT.into(), raw)])?;
-                *seen = term;
+                *seen = new;
             }
         }
+    }
+
+    /// How many parts of collections of the front are here.
+    pub fn parts_held(&self) -> usize {
+        self.collections.read().keys().filter(|n| n.starts_with(HIDDEN)).count()
     }
 
     /// Everything here that belongs to collections of the front.
@@ -1730,6 +1770,7 @@ impl Db {
     /// removes parts that belong to no collection, and carries settings to parts that lack them.
     /// To be called now and then.
     pub fn tend_cells(&self) {
+        let loads = self.loads.load(Ordering::SeqCst);
         let Some(cells) = self.cells.get().filter(|_| self.still_leads()) else { return };
         for cell in 0..cells.len() {
             // A cell that does not answer is asked again the next time.
@@ -1741,6 +1782,9 @@ impl Db {
                 let all: Vec<(String, Arc<Collection>)> =
                     self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect();
                 let own = all.into_iter().find(|(_, c)| c.placed.as_ref().is_some_and(|p| p.id == id));
+                if self.loads.load(Ordering::SeqCst) != loads {
+                    return;
+                }
                 let right = |p: &Placed| part.is_some_and(|i| p.cells.get(i) == Some(&cell));
                 match own {
                     Some((of, c)) if c.placed.as_ref().is_some_and(|p| right(p)) => {

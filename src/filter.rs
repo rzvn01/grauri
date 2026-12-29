@@ -45,19 +45,20 @@ thread_local! {
     static PREPARED: RefCell<Vec<(Value, Vec<Arc<Known>>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Keeps results for a request that runs in this thread.
-pub struct Prepared(());
+type Ready = Vec<(Value, Vec<Arc<Known>>)>;
+
+/// Keeps results for a request that runs in this thread, and what was there before.
+pub struct Prepared(Ready);
 
 impl Prepared {
-    pub fn new(all: Vec<(Value, Vec<Arc<Known>>)>) -> Prepared {
-        PREPARED.set(all);
-        Prepared(())
+    pub fn new(all: Ready) -> Prepared {
+        Prepared(PREPARED.replace(all))
     }
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        PREPARED.take();
+        PREPARED.set(std::mem::take(&mut self.0));
     }
 }
 

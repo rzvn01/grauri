@@ -5,10 +5,13 @@ use grauri::far::Cells;
 use grauri::{api, limits};
 use serde_json::{json, Map, Value};
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, LazyLock, Once};
+use std::time::{Duration, Instant};
 
 /// The first one is undivided, the others have so many parts. The parts of the last ones are
-/// collections of their own, and everything goes to them as if they were in other cells.
+/// collections of their own: first in the same process, asked as if they were in other cells, then
+/// in two more servers.
 const PARTS: [(usize, bool); 6] = [(1, false), (2, false), (3, false), (8, false), (3, true), (8, true)];
 
 fn open(dir: &Path, far: bool) -> Arc<Db> {
@@ -21,6 +24,51 @@ fn open(dir: &Path, far: bool) -> Arc<Db> {
         let _ = db.cells.set(Cells::here(&db, 3));
     }
     db
+}
+
+/// A complete server that has parts of collections.
+struct Cell {
+    process: Child,
+    address: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Cell {
+    fn start() -> Cell {
+        let dir = tempfile::tempdir().unwrap();
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let address = free();
+        let process = Command::new(env!("CARGO_BIN_EXE_grauri"))
+            .env("GRAURI_DATA", dir.path())
+            .env("GRAURI_ADDRESS", &address)
+            .env("GRAURI_GRPC_ADDRESS", free())
+            .env("GRAURI_API_KEY", "the key of all cells")
+            .env_remove("GRAURI_DIVIDE")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while std::net::TcpStream::connect(&address).is_err() {
+            assert!(Instant::now() < end, "the cell does not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Cell { process, address, _dir: dir }
+    }
+}
+
+impl Drop for Cell {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn connect(db: &Arc<Db>, cells: &[Cell]) {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+        LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+    let all: Vec<String> = cells.iter().map(|c| c.address.clone()).collect();
+    let key = Some("the key of all cells".to_string());
+    let _ = db.cells.set(Cells::connect(db, &all, key, None, RUNTIME.handle().clone()));
 }
 
 struct Random(u64);
@@ -62,6 +110,7 @@ fn ask(db: &Db, who: &Access, method: &str, path: &str, body: &Value) -> String 
 /// The same data in databases that differ only in the number of parts.
 struct Same {
     dirs: Vec<tempfile::TempDir>,
+    cells: Vec<Cell>,
     all: Vec<Arc<Db>>,
     /// Requests that were compared, and how many answers were errors.
     asked: usize,
@@ -72,8 +121,22 @@ impl Same {
     fn new() -> Same {
         divide();
         let dirs: Vec<_> = PARTS.iter().map(|_| tempfile::tempdir().unwrap()).collect();
-        let all = dirs.iter().zip(PARTS).map(|(d, p)| open(d.path(), p.1)).collect();
-        Same { dirs, all, asked: 0, errors: 0 }
+        let cells = vec![Cell::start(), Cell::start()];
+        let all = Self::open(&dirs, &cells);
+        Same { cells, dirs, all, asked: 0, errors: 0 }
+    }
+
+    fn open(dirs: &[tempfile::TempDir], cells: &[Cell]) -> Vec<Arc<Db>> {
+        let all = dirs.iter().zip(PARTS).enumerate();
+        all.map(|(i, (d, p))| {
+            let db = open(d.path(), p.1 && i != PARTS.len() - 1);
+            if i == PARTS.len() - 1 {
+                grauri::filter::KEEP.store(true, std::sync::atomic::Ordering::Relaxed);
+                connect(&db, cells);
+            }
+            db
+        })
+        .collect()
     }
 
     fn create(&mut self, name: &str, config: Value) {
@@ -108,7 +171,7 @@ impl Same {
     /// Slots are in the order of the ids after a start, and equal scores in that of the slots.
     fn restart(&mut self) {
         self.all.clear();
-        self.all = self.dirs.iter().zip(PARTS).map(|(d, p)| open(d.path(), p.1)).collect();
+        self.all = Self::open(&self.dirs, &self.cells);
     }
 }
 

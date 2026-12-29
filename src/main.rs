@@ -584,10 +584,14 @@ async fn part(app: Arc<App>, req: Request<Body>, reads: bool) -> Response {
     let turn = limits::change(reads).await;
     let work = move || {
         let _turn = turn;
-        far::answer(&app.db, &bytes, reads)
+        let mut told = far::Told::default();
+        let raw = far::answer(&app.db, &bytes, reads, &mut told);
+        (raw, told.0.filter(|_| app.db.ha.is_some()))
     };
     match tokio::task::spawn_blocking(work).await {
-        Ok(raw) => ([(header::CONTENT_TYPE, "application/octet-stream")], raw).into_response(),
+        Ok((_, Some(ApiError::Standby))) => elsewhere("no"),
+        Ok((_, Some(_))) => elsewhere("maybe"),
+        Ok((raw, None)) => ([(header::CONTENT_TYPE, "application/octet-stream")], raw).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -795,6 +799,8 @@ fn metrics(app: &App) -> String {
             out += &format!("# TYPE grauri_{name} {kind}\ngrauri_{name} {v}\n");
         }
     }
+    let parts = app.db.parts_held();
+    out += &format!("# TYPE grauri_parts gauge\ngrauri_parts {parts}\n");
     for (name, _) in recall::NAMES {
         out += &format!("# TYPE grauri_{name} counter\n");
     }
