@@ -151,8 +151,9 @@ impl Relay {
             return self.pass(r, next).await;
         }
         let forwarded = r.headers().contains_key(FORWARDED);
-        // Repeating these gives the same result.
-        let repeatable = self.reads(&r)
+        let reads = self.reads(&r);
+        // Repeating these can give the same result. That depends on what is in them.
+        let maybe = reads
             || path.contains("/points")
             || path.starts_with("/qdrant.Points/")
             || path.contains("/vectors/");
@@ -178,6 +179,20 @@ impl Relay {
             head.headers.insert(NEWEST, HeaderValue::from_static("all"));
         }
         let build = || rebuild(&head, &body);
+        // Only looked at if nobody knows whether the request was carried out.
+        let repeatable = || {
+            let path = head.uri.path();
+            maybe
+                && (reads
+                    || match self.grpc {
+                        true => crate::grpc::repeats(path, &body),
+                        false => {
+                            let parts = parts_of(path);
+                            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                            crate::api::repeats(head.method.as_str(), &parts, &body)
+                        }
+                    })
+        };
         let start = Instant::now();
         while start.elapsed() < PATIENCE {
             let state = self.ha.state();
@@ -216,12 +231,12 @@ impl Relay {
                         }
                         return a;
                     }
-                    Some("maybe") if !repeatable => break,
+                    Some("maybe") if !repeatable() => break,
                     // The first instance repeats the request.
                     Some(_) if forwarded => return a,
                     Some(_) => {}
                 },
-                Sent::Unknown if !repeatable => break,
+                Sent::Unknown if !repeatable() => break,
                 Sent::Unreached | Sent::Unknown => {}
             }
             tokio::time::sleep(Duration::from_millis(30)).await;

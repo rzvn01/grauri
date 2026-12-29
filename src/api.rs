@@ -73,6 +73,43 @@ fn names_of(v: &Value) -> ApiResult<Vec<String>> {
     list.iter().map(|x| x.as_str().map(String::from).ok_or_else(|| bad("names must be text"))).collect()
 }
 
+/// The updates in a request, None if it changes no points.
+fn updates_of(method: &str, path: &[&str], body: &Value) -> Option<ApiResult<Vec<Update>>> {
+    let kind = match (method, path) {
+        ("PUT", ["collections", _, "points"]) => "upsert",
+        ("POST", ["collections", _, "points", "delete"]) => "delete",
+        ("POST", ["collections", _, "points", "payload"]) => "set_payload",
+        ("PUT", ["collections", _, "points", "payload"]) => "overwrite_payload",
+        ("POST", ["collections", _, "points", "payload", "delete"]) => "delete_payload",
+        ("POST", ["collections", _, "points", "payload", "clear"]) => "clear_payload",
+        ("PUT", ["collections", _, "points", "vectors"]) => "update_vectors",
+        ("POST", ["collections", _, "points", "vectors", "delete"]) => "delete_vectors",
+        ("POST", ["collections", _, "points", "batch"]) => {
+            let parse = |o: &Value| {
+                let (k, v) =
+                    o.as_object().and_then(|o| o.iter().next()).ok_or_else(|| bad("empty operation"))?;
+                update_of(k, v)
+            };
+            let list = body["operations"].as_array().ok_or_else(|| bad("`operations` is required"));
+            return Some(list.and_then(|l| l.iter().map(parse).collect()));
+        }
+        _ => return None,
+    };
+    Some(update_of(kind, body).map(|u| vec![u]))
+}
+
+/// Whether a request may be carried out a second time if nobody knows about the first time.
+pub fn repeats(method: &str, path: &[&str], body: &[u8]) -> bool {
+    let parsed = || serde_json::from_slice(body).ok();
+    match path {
+        ["collections", _, "points", ..] if !only_reads(method, path) => {
+            let updates = parsed().and_then(|b: Value| updates_of(method, path, &b)?.ok());
+            updates.is_some_and(|all| Update::all_repeat(&all))
+        }
+        _ => true,
+    }
+}
+
 fn update_of(kind: &str, v: &Value) -> ApiResult<Update> {
     let only = Filter::parse(v.get("update_filter"))?;
     let mode = match v["update_mode"].as_str() {
@@ -298,13 +335,7 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
             done(db.update(c, update_of("delete_vectors", &body)?)?)
         }
         ("POST", ["collections", c, "points", "batch"]) => {
-            let list = body["operations"].as_array().ok_or_else(|| bad("`operations` is required"))?;
-            let parse = |o: &Value| {
-                let (k, v) =
-                    o.as_object().and_then(|o| o.iter().next()).ok_or_else(|| bad("empty operation"))?;
-                update_of(k, v)
-            };
-            let updates: Vec<Update> = list.iter().map(parse).collect::<ApiResult<_>>()?;
+            let updates = updates_of(method, path, &body).expect("this path has updates")?;
             Value::Array(db.update_all(c, updates)?.into_iter().map(done).collect())
         }
         ("POST", ["collections", c, "points"]) => {
