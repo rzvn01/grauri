@@ -166,8 +166,8 @@ impl Relay {
             self.limit
         };
         let (mut head, body) = r.into_parts();
-        let reads = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
-        let (body, _held) = match crate::limits::collect(body, limit, reads).await {
+        let small = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
+        let (body, _held) = match crate::limits::collect(body, limit, small).await {
             Ok(b) => b,
             Err(why) => return self.not_taken(why),
         };
@@ -180,18 +180,18 @@ impl Relay {
         }
         let build = || rebuild(&head, &body);
         // Only looked at if nobody knows whether the request was carried out.
-        let repeatable = || {
-            let path = head.uri.path();
-            maybe
-                && (reads
-                    || match self.grpc {
-                        true => crate::grpc::repeats(path, &body),
-                        false => {
-                            let parts = parts_of(path);
-                            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-                            crate::api::repeats(head.method.as_str(), &parts, &body)
-                        }
-                    })
+        let mut known = if maybe && !reads { None } else { Some(maybe) };
+        let look = || {
+            let (grpc, body, path, method) =
+                (self.grpc, body.clone(), head.uri.path().to_string(), head.method.clone());
+            tokio::task::spawn_blocking(move || {
+                if grpc {
+                    return crate::grpc::repeats(&path, &body);
+                }
+                let parts = parts_of(&path);
+                let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                crate::api::repeats(method.as_str(), &parts, &body)
+            })
         };
         let start = Instant::now();
         while start.elapsed() < PATIENCE {
@@ -203,13 +203,18 @@ impl Relay {
                 let mut answer = next.clone().run(build()).await;
                 // An answer that needed no write is only right while leading.
                 let confirm = move || term.and_then(|t| t.confirm());
-                match tokio::task::spawn_blocking(confirm).await {
-                    Ok(Some(at)) => {
-                        mark(answer.headers_mut(), &at);
-                        Sent::Answer(answer)
+                if text(answer.headers(), RETRY).is_some() {
+                    // It says itself what became of the request.
+                    Sent::Answer(answer)
+                } else {
+                    match tokio::task::spawn_blocking(confirm).await {
+                        Ok(Some(at)) => {
+                            mark(answer.headers_mut(), &at);
+                            Sent::Answer(answer)
+                        }
+                        _ if forwarded => return self.refuse("this instance does not lead", Some("maybe")),
+                        _ => Sent::Unknown,
                     }
-                    _ if forwarded => return self.refuse("this instance does not lead", Some("maybe")),
-                    _ => Sent::Unknown,
                 }
             } else if forwarded {
                 return self.refuse("this instance does not lead", Some("no"));
@@ -218,6 +223,15 @@ impl Relay {
             } else {
                 Sent::Unreached
             };
+            let unknown = match &sent {
+                Sent::Answer(a) => text(a.headers(), RETRY).is_some_and(|r| r == "maybe"),
+                Sent::Unknown => true,
+                Sent::Unreached => false,
+            };
+            if unknown && known.is_none() {
+                known = Some(look().await.unwrap_or(false));
+            }
+            let repeatable = known.unwrap_or(false);
             match sent {
                 Sent::Answer(mut a) => match text(a.headers(), RETRY).as_deref() {
                     None => {
@@ -231,12 +245,12 @@ impl Relay {
                         }
                         return a;
                     }
-                    Some("maybe") if !repeatable() => break,
+                    Some("maybe") if !repeatable => break,
                     // The first instance repeats the request.
                     Some(_) if forwarded => return a,
                     Some(_) => {}
                 },
-                Sent::Unknown if !repeatable() => break,
+                Sent::Unknown if !repeatable => break,
                 Sent::Unreached | Sent::Unknown => {}
             }
             tokio::time::sleep(Duration::from_millis(30)).await;

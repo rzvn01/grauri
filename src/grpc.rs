@@ -64,9 +64,30 @@ pub fn repeats(path: &str, body: &[u8]) -> bool {
         "DeletePayload" => read::<DeletePayloadPoints>(body).map(|r| named(r.points_selector)),
         "DeleteVectors" => read::<DeletePointVectors>(body).map(|r| named(r.points_selector)),
         "UpdateBatch" => read::<UpdateBatchPoints>(body).and_then(|r| {
-            let all: Vec<Json> = r.operations.into_iter().map(operation).collect::<Result<_, _>>().ok()?;
-            let body = json!({"operations": all}).to_string();
-            Some(crate::api::repeats("POST", &["collections", "", "points", "batch"], body.as_bytes()))
+            use points_update_operation::Operation as O;
+            let one = |o: PointsUpdateOperation| {
+                let only = |named| api::Outline { named, plain: false };
+                let delete = |to| {
+                    let named = named(to);
+                    api::Outline { named, plain: named }
+                };
+                Some(match o.operation? {
+                    O::Upsert(x) => {
+                        let named = x.update_filter.is_none();
+                        api::Outline { named, plain: named && x.update_mode.unwrap_or(0) == 0 }
+                    }
+                    O::DeletePoints(x) => delete(x.points),
+                    O::DeleteDeprecated(to) => delete(Some(to)),
+                    O::SetPayload(x) => only(named(x.points_selector)),
+                    O::OverwritePayload(x) => only(named(x.points_selector)),
+                    O::DeletePayload(x) => only(named(x.points_selector)),
+                    O::ClearPayload(x) => only(named(x.points)),
+                    O::ClearPayloadDeprecated(to) => only(named(Some(to))),
+                    O::UpdateVectors(x) => only(x.update_filter.is_none()),
+                    O::DeleteVectors(x) => only(named(x.points_selector)),
+                })
+            };
+            Some(api::all_repeat(&r.operations.into_iter().map(one).collect::<Option<Vec<_>>>()?))
         }),
         _ => Some(true),
     };
@@ -1768,6 +1789,23 @@ mod tests {
         ));
         assert!(!rest("POST", "collections/c/points/batch", json!({"operations": [put, some]})));
         assert!(!rest("POST", "collections/c/points/batch", json!({"operations": [{"set_payload": set}]})));
+        // Texts become vectors only later.
+        let text = json!({"points": [{"id": 1, "vector": {"text": "a", "model": "a/b"}}], "filter": null});
+        assert!(rest("PUT", "collections/c/points", text));
+        let batch = |all: Vec<points_update_operation::Operation>| {
+            let one = |o| PointsUpdateOperation { operation: Some(o) };
+            let all = all.into_iter().map(one).collect();
+            framed(UpdateBatchPoints { operations: all, ..Default::default() }.encode_to_vec())
+        };
+        use points_update_operation::{Operation as O, PointStructList, SetPayload};
+        let ids = by(points_selector::PointsSelectorOneOf::Points(PointsIdsList::default()));
+        let (put, set) = (
+            O::Upsert(PointStructList::default()),
+            O::SetPayload(SetPayload { points_selector: ids, ..Default::default() }),
+        );
+        assert!(repeats("/qdrant.Points/UpdateBatch", &batch(vec![put.clone(), put.clone()])));
+        assert!(repeats("/qdrant.Points/UpdateBatch", &batch(vec![set.clone()])));
+        assert!(!repeats("/qdrant.Points/UpdateBatch", &batch(vec![put, set])));
         // Searches always do.
         assert!(rest("POST", "collections/c/points/query", json!({})));
     }
