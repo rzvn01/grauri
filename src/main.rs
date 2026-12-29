@@ -3,7 +3,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, State};
 use axum::http::{header, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
-use grauri::access::{only_reads, Access, Keys, Secure, Tls, READ_LIMIT};
+use grauri::access::{only_reads, Access, Both, Keys, Own, Secure, Tls, READ_LIMIT};
 use grauri::accounts;
 use grauri::backup::{Backup, Plan};
 use grauri::company::{self, Company, Refused};
@@ -849,15 +849,22 @@ fn fail(message: impl std::fmt::Display, code: i32) -> ! {
 }
 
 /// Serves one address until the process is told to stop.
-async fn listen(address: &str, router: axum::Router, tls: Option<Tls>, ha: Option<Arc<Ha>>) {
+async fn listen(
+    address: &str,
+    router: axum::Router,
+    tls: Option<Tls>,
+    own: Option<Arc<Own>>,
+    ha: Option<Arc<Ha>>,
+) {
     let listener = tokio::net::TcpListener::bind(address).await;
     let listener = listener.unwrap_or_else(|e| fail(format!("cannot listen on {address}: {e}"), 2));
-    match tls {
-        Some(tls) => {
+    match (tls, own) {
+        (Some(tls), _) => {
             let secure = Secure::new(listener, tls).expect("listener has an address");
             server::run(secure, router, stop(ha)).await
         }
-        None => {
+        (None, Some(own)) => server::run(Both { listener, own }, router, stop(ha)).await,
+        (None, None) => {
             // Without this, small answers wait 40 ms for the client.
             let quick = listener.tap_io(|s| drop(s.set_nodelay(true)));
             server::run(quick, router, stop(ha)).await
@@ -917,6 +924,9 @@ async fn run() {
         (Some(c), Some(k)) => Some(Tls::new(c.into(), k.into()).unwrap_or_else(|e| fail(e, 2))),
         _ => fail("GRAURI_TLS_CERT and GRAURI_TLS_KEY must be set together", 2),
     };
+    // Without a certificate, instances still talk encrypted, and know who answers.
+    let made = (tls.is_none() && env("GRAURI_ADVERTISE").is_some())
+        .then(|| Arc::new(Own::make().unwrap_or_else(|e| fail(format!("no certificate was made: {e}"), 2))));
     let company = company_settings(keys.full.is_some());
     let limit = match env("GRAURI_MAX_BODY_MB").map(|v| v.parse::<usize>()) {
         None => 64,
@@ -990,6 +1000,9 @@ async fn run() {
             if ha.fingerprint.lock().is_empty() {
                 fail("the certificate cannot be read again", 2);
             }
+            ha.strict.store(true, Ordering::Relaxed);
+        } else if let Some(made) = &made {
+            ha.fingerprint.lock().clone_from(&made.fingerprint);
         }
         if let Some(all) = env("GRAURI_GROUP") {
             let need = |n: &str| env(n).unwrap_or_else(|| fail(format!("GRAURI_GROUP needs {n}"), 2));
@@ -1010,7 +1023,8 @@ async fn run() {
                 all,
                 secret: need("GRAURI_API_KEY"),
                 timeout: std::time::Duration::from_secs(seconds),
-                fingerprint: ha.fingerprint.lock().clone(),
+                fingerprint: tls.as_ref().map(Tls::fingerprint).unwrap_or_default(),
+                made: made.as_ref().map(|o| o.fingerprint.clone()).unwrap_or_default(),
             };
             let runtime = tokio::runtime::Handle::current();
             let group = Group::open(dir.as_ref(), settings, runtime);
@@ -1108,5 +1122,6 @@ async fn run() {
         let every = if cells.is_some() { 5 } else { 60 };
         tokio::spawn(tls.renew(std::time::Duration::from_secs(every), notice));
     }
-    tokio::join!(listen(&address, rest, tls.clone(), ha.clone()), listen(&grpc_address, grpc, tls, ha));
+    let rest = listen(&address, rest, tls.clone(), made.clone(), ha.clone());
+    tokio::join!(rest, listen(&grpc_address, grpc, tls, made, ha));
 }

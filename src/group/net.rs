@@ -135,6 +135,9 @@ pub struct Hello {
     /// Free bytes of its volume, if they are too few for new data.
     #[serde(default)]
     pub short: Option<u64>,
+    /// SHA-256 of the certificate that it shows. Versions before 0.16 do not name it.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 impl Group {

@@ -98,6 +98,8 @@ pub struct Settings {
     pub timeout: Duration,
     /// SHA-256 of the certificate that all pods share, empty without TLS.
     pub fingerprint: String,
+    /// SHA-256 of the certificate that this pod made for itself, if it was given none.
+    pub made: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +119,7 @@ pub struct Group {
     key: hmac::Key,
     client: Client<Connector, axum::body::Body>,
     fingerprint: Arc<std::sync::Mutex<String>>,
+    made: String,
     runtime: Handle,
     log: log::Log,
     raft: OnceLock<Raft<Kind, Machine>>,
@@ -214,6 +217,7 @@ impl Group {
             key: net::key_of(&s.secret),
             client,
             fingerprint,
+            made: s.made,
             runtime,
             log: log::Log::open(&own)?,
             raft: OnceLock::new(),
@@ -303,7 +307,11 @@ impl Group {
             true => self.own.clone(),
             false => self.where_is(id).or_else(|| m.membership_config.get_node(&id).cloned())?,
         };
-        let fingerprint = self.fingerprint.lock().unwrap().clone();
+        // The one that all share, and the one that the leader names in its signed messages.
+        let shared = self.fingerprint.lock().unwrap().clone();
+        let named = self.known.lock().get(&id).map(|(h, _)| h.fingerprint.clone()).unwrap_or_default();
+        let both = [shared, named].into_iter().filter(|f| !f.is_empty()).collect::<Vec<_>>();
+        let fingerprint = both.join(",");
         let (address, grpc) = (member.address, member.grpc);
         Some(Beat { epoch: m.current_term, address, grpc, fingerprint, ..Beat::default() })
     }
@@ -331,6 +339,10 @@ impl Group {
             leader,
             voters: voters.unwrap_or_default(),
             short,
+            fingerprint: match self.made.is_empty() {
+                true => self.fingerprint.lock().unwrap().clone(),
+                false => self.made.clone(),
+            },
         }
     }
 

@@ -91,7 +91,9 @@ Create a payload index for the field of the rule, or every search reads the payl
 
 ## Inside a cluster
 
-Without a certificate for the pods (`tlsSecret`), requests between pods are not encrypted: from the ingress to a pod, and from a standby to the leader with the key of the client. Right after a leader has failed, its address may already belong to another pod. Set `tlsSecret` where you do not trust everything on the network of the cluster. A standby then accepts only the certificate that the leader named in the shared directory. For ingress-nginx, set `ingress.verifySecret` as well, because it does not check the certificate of a pod by itself.
+A standby passes changes on to the leader with the key of the client. This connection is always encrypted, and the standby knows whom it talks to: every pod with a standby makes a certificate for itself at the start, and the leader names its fingerprint in the shared directory, or in a group in messages that are signed with a key made from the API key. So nobody learns a key by taking the address of a leader that has failed. Both pods need version 0.16 or later for this.
+
+Other connections are only encrypted with a certificate of your own (`tlsSecret`): from clients and the ingress to a pod, the signed messages of a group with the data in them, and requests to other cells (`cells`), which carry the API key. Set `tlsSecret` where you do not trust everything on the network of the cluster. For ingress-nginx, set `ingress.verifySecret` as well, because it does not check the certificate of a pod by itself.
 
 ## Limits
 

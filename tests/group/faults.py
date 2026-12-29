@@ -16,6 +16,7 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
   two       kill two at once: nobody may acknowledge anything until one is back
   all       kill all at once and start them with another API key
   crash     let one end by itself in the middle of writing a file
+  stranger  kill the leader, and somebody else has its address at once and says yes to everything
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
@@ -23,7 +24,7 @@ that acknowledged it, and values never go backwards. A write is all or nothing."
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash", "stranger"]
 NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
@@ -216,6 +217,28 @@ def silence():
     assert not late, f"writers {late} got an answer without a majority"
 
 
+STRANGER = r'''
+import socket, sys, threading
+def read(c):
+    c.settimeout(3)
+    try:
+        while part := c.recv(65536):
+            sys.stdout.buffer.write(part + b"\n"), sys.stdout.flush()
+            # Clients that ask it directly get nothing: no server can protect them.
+            if b"x-grauri-forwarded" in part:
+                yes = b'{"result":{"operation_id":1,"status":"completed"},"status":"ok","time":0}'
+                c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(yes) + yes)
+    except OSError:
+        pass
+    c.close()
+def serve(port):
+    s = socket.create_server(("0.0.0.0", port), backlog=64)
+    while True:
+        threading.Thread(target=read, args=(s.accept()[0],), daemon=True).start()
+[threading.Thread(target=serve, args=(p,)).start() for p in (7000, 7001)]
+'''
+
+
 def carry_out(fault):
     global KEY
     first = leader()
@@ -226,6 +249,19 @@ def carry_out(fault):
         end(victim, signal.SIGKILL if kind == "kill" else signal.SIGTERM)
         assert leader() != victim
         time.sleep(R.uniform(0, 1.5))
+        start(victim)
+    elif kind == "stranger":
+        end(victim, signal.SIGKILL)
+        with open(f"{ROOT}/stranger.txt", "wb+") as heard:
+            p = subprocess.Popen(["ip", "netns", "exec", SPACE[victim], sys.executable, "-c", STRANGER], stdout=heard)
+            try:
+                time.sleep(R.uniform(3, 7))
+            finally:
+                p.kill(), p.wait()
+            heard.seek(0)
+            heard = heard.read()
+        assert heard, "nobody asked the stranger, so this shows nothing"
+        assert not [part for part in heard.split(b"\r\n\r\n") if b"x-grauri-forwarded" in part and KEY.encode() in part], "a standby gave the key to a stranger"
         start(victim)
     elif kind == "freeze":
         procs[victim].send_signal(signal.SIGSTOP)

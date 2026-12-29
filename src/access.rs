@@ -3,10 +3,14 @@ use crate::accounts::{self, same, Accounts, Person};
 use crate::db::Db;
 use crate::token::{self, Token};
 use crate::types::{ApiError, ApiResult};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -194,20 +198,21 @@ pub struct Tls {
 }
 
 #[allow(deprecated)] // `ring` builds everywhere; its successor needs a C toolchain with CMake.
+fn config(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Loaded, String> {
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
+    let builder = builder.map_err(|e| e.to_string())?.with_no_client_auth();
+    let mut config = builder.with_single_cert(certs, key).map_err(|e| e.to_string())?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
 fn load(files: &[PathBuf; 2]) -> Result<Loaded, String> {
     let fail = |f: &PathBuf, e: &dyn std::fmt::Display| format!("{}: {e}", f.display());
     let certs = CertificateDer::pem_file_iter(&files[0]).map_err(|e| fail(&files[0], &e))?;
     let certs = certs.collect::<Result<Vec<_>, _>>().map_err(|e| fail(&files[0], &e))?;
     let key = PrivateKeyDer::from_pem_file(&files[1]).map_err(|e| fail(&files[1], &e))?;
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let builder = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions();
-    let mut config = builder
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| fail(&files[0], &e))?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    config(certs, key).map_err(|e| fail(&files[0], &e))
 }
 
 fn changed(files: &[PathBuf; 2]) -> Option<SystemTime> {
@@ -297,6 +302,129 @@ impl axum::serve::Listener for Secure {
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         Ok(self.address)
+    }
+}
+
+/// A certificate that this process made for itself. Other instances know its fingerprint from a place
+/// that no stranger can write to, so for them it proves who answers.
+pub struct Own {
+    config: Loaded,
+    pub fingerprint: String,
+}
+
+impl Own {
+    pub fn make() -> Result<Own, String> {
+        let made = rcgen::generate_simple_self_signed(["grauri".to_string()]).map_err(|e| e.to_string())?;
+        let cert = made.cert.der().clone();
+        let fingerprint = crate::relay::fingerprint(&cert);
+        let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).map_err(String::from)?;
+        Ok(Own { config: config(vec![cert], key)?, fingerprint })
+    }
+}
+
+/// Clients speak as they like, other instances speak TLS, both on the same address.
+pub struct Both {
+    pub listener: TcpListener,
+    pub own: Arc<Own>,
+}
+
+impl axum::serve::Listener for Both {
+    type Io = Either;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Either, SocketAddr) {
+        let (stream, from) = axum::serve::Listener::accept(&mut self.listener).await;
+        // Without this, small answers wait 40 ms for the client.
+        let _ = stream.set_nodelay(true);
+        (Either::New(stream, self.own.config.clone()), from)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+/// A connection whose first byte tells whether it is encrypted. It is only looked at when somebody
+/// reads, so a silent client holds up nobody and meets the time limit of the server.
+pub enum Either {
+    New(TcpStream, Loaded),
+    Shaking(Box<tokio_rustls::Accept<TcpStream>>),
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+    Failed,
+}
+
+/// The first byte of a TLS connection. No request of HTTP begins with it.
+const HANDSHAKE: u8 = 0x16;
+
+impl Either {
+    fn decide(&mut self, c: &mut Context) -> Poll<std::io::Result<()>> {
+        loop {
+            let next = match self {
+                Either::New(tcp, config) => {
+                    let mut first = [0];
+                    let mut first = ReadBuf::new(&mut first);
+                    ready!(tcp.poll_peek(c, &mut first))?;
+                    let (tls, config) = (first.filled() == [HANDSHAKE], config.clone());
+                    let Either::New(tcp, _) = std::mem::replace(self, Either::Failed) else { unreachable!() };
+                    match tls {
+                        true => Either::Shaking(Box::new(TlsAcceptor::from(config).accept(tcp))),
+                        false => Either::Plain(tcp),
+                    }
+                }
+                Either::Shaking(shake) => match ready!(Pin::new(shake.as_mut()).poll(c)) {
+                    Ok(tls) => Either::Tls(Box::new(tls)),
+                    Err(e) => {
+                        *self = Either::Failed;
+                        return Poll::Ready(Err(e));
+                    }
+                },
+                Either::Plain(_) | Either::Tls(_) => return Poll::Ready(Ok(())),
+                Either::Failed => return Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+            };
+            *self = next;
+        }
+    }
+}
+
+macro_rules! decided {
+    ($self:ident, $c:ident, $s:ident => $e:expr) => {{
+        let me = $self.get_mut();
+        ready!(me.decide($c))?;
+        match me {
+            Either::Plain($s) => $e,
+            Either::Tls($s) => $e,
+            _ => unreachable!(),
+        }
+    }};
+}
+
+impl AsyncRead for Either {
+    fn poll_read(self: Pin<&mut Self>, c: &mut Context, b: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        decided!(self, c, s => Pin::new(s).poll_read(c, b))
+    }
+}
+
+impl AsyncWrite for Either {
+    fn poll_write(self: Pin<&mut Self>, c: &mut Context, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        decided!(self, c, s => Pin::new(s).poll_write(c, b))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Either::Plain(s) => Pin::new(s).poll_flush(c),
+            Either::Tls(s) => Pin::new(s).poll_flush(c),
+            // Nothing was written so far.
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, c: &mut Context) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Either::New(s, _) | Either::Plain(s) => Pin::new(s).poll_shutdown(c),
+            Either::Tls(s) => Pin::new(s).poll_shutdown(c),
+            _ => Poll::Ready(Ok(())),
+        }
     }
 }
 

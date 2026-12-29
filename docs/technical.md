@@ -92,7 +92,7 @@ How it works:
 - Each pod puts what is final into its own engine, whose files are the same as those on a shared volume.
 - Without a majority, nothing is acknowledged. The pods that are left still answer searches. If the pod is restarted then, it answers again once there is a leader, because it cannot know what it has missed.
 - A read with `consistency` asks a majority whether the leader still leads.
-- The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate.
+- The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate. Requests of clients that a pod passes on to the leader are always encrypted, see [Security](../SECURITY.md#inside-a-cluster).
 
 A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
 
@@ -381,6 +381,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/crash.py` | Kills the server, or its pod, while clients write |
 | `tests/compat/explain.py` | Explanations for missing points and the check of the accuracy, compared with a calculation of its own |
 | `tests/compat/secure.py` | TLS, keys and certificate renewal |
+| `tests/compat/stranger.py` | Somebody else gets the address of a failed leader and must not learn a key |
 | `tests/compat/documents.py` | Keys, users and tokens that see only some points: every request must give the same as for a collection that has only these points, over REST and gRPC, on the leader and a standby |
 | `tests/compat/backup.py` | Backup to an S3 server and restore: changes during a backup, damaged files, old backups, files of others, outages |
 | `tests/compat/restore.py` | Checks of backups, and restores to a time: damaged and missing files, changes of the leader, a data directory that is set back, outages, a full disk, crashes, removal of old backups, backups of an older version |
@@ -413,7 +414,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.15.0 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.16.0 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.

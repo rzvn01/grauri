@@ -51,8 +51,10 @@ pub struct Ha {
     stop: AtomicBool,
     /// The own term as leader, the last one if it is over.
     term: Mutex<Option<Arc<Term>>>,
-    /// SHA-256 of the own certificate, empty without TLS.
+    /// SHA-256 of the own certificate.
     pub fingerprint: Mutex<String>,
+    /// The certificate comes from the operator, so nothing is ever sent without encryption.
+    pub strict: AtomicBool,
     /// Set if each instance has its own directory.
     group: OnceLock<Arc<Group>>,
 }
@@ -102,6 +104,7 @@ impl Ha {
             stop: AtomicBool::new(false),
             term: Mutex::default(),
             fingerprint: Mutex::default(),
+            strict: AtomicBool::new(false),
             group: OnceLock::new(),
         }
     }

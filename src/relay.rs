@@ -15,6 +15,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -312,8 +313,8 @@ impl Relay {
 
     async fn forward(&self, leader: &Beat, mut r: Request) -> Sent {
         let address = if self.grpc { &leader.grpc } else { &leader.address };
-        if leader.fingerprint.is_empty() && !self.ha.fingerprint.lock().is_empty() {
-            // With a certificate, keys and passwords never leave without encryption.
+        if leader.fingerprint.is_empty() && self.ha.strict.load(Ordering::Relaxed) {
+            // Versions before 0.16 name no certificate if they were given none.
             return Sent::Unreached;
         }
         let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };

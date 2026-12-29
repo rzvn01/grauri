@@ -19,7 +19,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_OIDC_LABEL` | `oidc.label` | `company account` | The button says "Sign in with" and this |
 | `GRAURI_OIDC_PROXY` | `oidc.proxy` | empty | `http://server:port`, if the provider is only reached through a proxy |
 | `GRAURI_OIDC_CA` | `oidc.caConfigMap` | empty | Certificate authority of the provider (PEM), in addition to the public ones |
-| `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY` |
+| `GRAURI_TLS_CERT` | `tlsSecret` | empty | Certificate chain (PEM). Turns on TLS for REST and gRPC, together with `GRAURI_TLS_KEY`. Without it, only requests from a standby to the leader are encrypted |
 | `GRAURI_TLS_KEY` | `tlsSecret` | empty | Private key (PEM) |
 | `GRAURI_ADVERTISE` | set for `replicas` above 1 | empty | Address where other instances reach this one, without a port. Turns on high availability: all instances use the same `GRAURI_DATA` |
 | `GRAURI_CELLS` | `cells` | empty | Collections with a `shard_number` are divided over several installations, see [Collections over several machines](technical.md#collections-over-several-machines). The other ones, as `grauri-cell-1:6333,grauri-cell-2:6333`. New ones go to the end, none is ever removed |
