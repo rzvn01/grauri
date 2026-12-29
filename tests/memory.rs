@@ -4,22 +4,27 @@ use grauri::types::{ApiError, Point, PointId, Vector};
 use grauri::{memory, Error};
 use serde_json::json;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MB: usize = 1 << 20;
 const LIMIT: usize = 240 * MB;
-static ALONE: Mutex<()> = Mutex::new(());
 
 fn trim() {
     // SAFETY: only returns free memory.
     unsafe { libc::malloc_trim(0) };
 }
 
-fn limited() -> std::sync::MutexGuard<'static, ()> {
-    static START: Once = Once::new();
-    START.call_once(|| memory::start(Some(LIMIT), trim));
-    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+/// One after the other and in one thread: the allocator of the tests keeps an area for each thread,
+/// and what is left in one of them would count for the next test.
+#[test]
+fn settings_and_writes_when_memory_is_short() {
+    memory::start(Some(LIMIT), trim);
+    only_as_many_payloads_go_to_memory_as_fit();
+    trim();
+    settings_that_need_nothing_are_always_accepted();
+    trim();
+    writes_on_their_way_together_do_not_use_up_the_memory();
 }
 
 /// Two collections with so many MB of payloads in files, just opened.
@@ -44,9 +49,7 @@ fn is_memory(r: &Result<(), ApiError>) -> bool {
     matches!(r, Err(ApiError::Storage(Error::Memory(..))))
 }
 
-#[test]
 fn only_as_many_payloads_go_to_memory_as_fit() {
-    let _alone = limited();
     let here = json!({"on_disk_payload": false});
     for together in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -74,9 +77,7 @@ fn only_as_many_payloads_go_to_memory_as_fit() {
     }
 }
 
-#[test]
 fn settings_that_need_nothing_are_always_accepted() {
-    let _alone = limited();
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path()).unwrap();
     db.create("c", json!({"vectors": {"size": 1024, "distance": "Dot"}, "hnsw_config": {"m": 0}})).unwrap();
@@ -110,9 +111,7 @@ fn settings_that_need_nothing_are_always_accepted() {
     drop(ballast);
 }
 
-#[test]
 fn writes_on_their_way_together_do_not_use_up_the_memory() {
-    let _alone = limited();
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path()).unwrap();
     db.create("c", json!({"vectors": {}})).unwrap();
