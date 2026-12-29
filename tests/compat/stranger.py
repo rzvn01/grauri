@@ -104,7 +104,7 @@ writers = [threading.Thread(target=w, args=(i,)) for i in range(20) for w in (wr
 [w.start() for w in writers], [w.join() for w in writers]
 assert stranger.guests and second_port.guests, "the standby asked nobody, so this shows nothing"
 # Nothing but the beginning of TLS, which ends when the stranger cannot prove who it is.
-plain = [b for b in stranger.first | second_port.first if b[:1] != b"\x16"]
+plain = [b for b in stranger.first | second_port.first if b and b[:1] != b"\x16"]
 assert not plain, f"the stranger got requests in plain text: {plain}"
 assert answers == [200] * 40, answers
 wait(lambda: call(1, "POST", "/collections/a/points/count", {"exact": True})[1]["result"]["count"] == 91)
