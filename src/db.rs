@@ -1174,9 +1174,36 @@ impl Db {
         Ok(Scratch(dir))
     }
 
+    /// For work of many writes. The relay sends a request again if its write was refused, but here
+    /// others may have changed what the first writes made, and would lose that.
+    fn once<T>(&self, work: impl FnOnce() -> ApiResult<T>) -> ApiResult<T> {
+        if !self.leads_now() {
+            return Err(ApiError::Standby);
+        }
+        work().map_err(|e| match e {
+            ApiError::Standby | ApiError::Storage(Error::Fenced | Error::Stopped(_)) if self.ha.is_some() => {
+                let why =
+                    "the leader changed. Collections that are complete stay; look which ones are missing";
+                ApiError::Storage(Error::Io(why.into()))
+            }
+            e => e,
+        })
+    }
+
     /// Reads collections from the segments of a backup. With `to`, the one
     /// collection gets a new name.
     pub fn restore(
+        &self,
+        dir: &Path,
+        files: &[String],
+        only: Option<&str>,
+        to: Option<&str>,
+        replace: bool,
+    ) -> ApiResult<Vec<String>> {
+        self.once(|| self.restore_all(dir, files, only, to, replace))
+    }
+
+    fn restore_all(
         &self,
         dir: &Path,
         files: &[String],
@@ -2265,12 +2292,14 @@ impl Db {
         replace: bool,
         from: &mut impl std::io::Read,
     ) -> ApiResult<Vec<String>> {
-        let mut open: Option<Restore> = None;
-        let result = self.read_frames(name, replace, from, &mut open);
-        if let (Err(_), Some(r)) = (&result, open) {
-            r.abort(self);
-        }
-        result
+        self.once(|| {
+            let mut open: Option<Restore> = None;
+            let result = self.read_frames(name, replace, from, &mut open);
+            if let (Err(_), Some(r)) = (&result, open) {
+                r.abort(self);
+            }
+            result
+        })
     }
 
     fn read_frames(
