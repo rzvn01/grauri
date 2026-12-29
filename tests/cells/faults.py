@@ -13,7 +13,8 @@ Kubernetes does. The first cell is the front.
   both      kill the leaders of the front and of a cell at once
   make      make and delete collections while leaders die: no part may stay that belongs to none
 
-Every acknowledged write must be there afterwards, and values never go backwards."""
+Every acknowledged write must be there afterwards, a point that was deleted must be gone, and
+values never go backwards."""
 import atexit, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
@@ -153,6 +154,37 @@ def write(t):
         time.sleep(r.uniform(0, 0.02))
 
 
+def churn(t):
+    """Writes a few points and deletes them at once, or changes them by a filter."""
+    r, own = random.Random(R.random()), [5000 + t * 50 + i for i in range(9)]
+    while not finished.is_set():
+        mine = r.sample(own, 4)
+        try:
+            mark = r.randrange(1 << 40)
+            call("PUT", C + "/points?wait=true", {"points": [{"id": i, "vector": [0, 0], "payload": {"n": -1, "mark": mark}} for i in mine]})
+            if r.random() < 0.5:
+                call("POST", C + "/points/delete?wait=true", {"points": mine})
+                want = []
+            else:
+                call("POST", C + "/points/payload?wait=true", {"payload": {"seen": mark}, "filter": {"must": [{"key": "mark", "match": {"value": mark}}]}})
+                want = mine
+            stats["turns"] = stats.get("turns", 0) + 1
+        except OSError:
+            continue
+        for patience in (0, 0, 1.5):
+            time.sleep(patience)
+            try:
+                got = {p["id"]: p["payload"] for p in call("POST", C + "/points?consistency=all", {"ids": mine})}
+            except OSError:
+                got = None
+                break
+            if sorted(got) == sorted(want) and all(p.get("seen") == mark for p in got.values()):
+                break
+        else:
+            wrong.append(f"after {'a change' if want else 'deleting'} {mine}: {str(got)[:300]}")
+        time.sleep(r.uniform(0, 0.02))
+
+
 def read():
     r, seen = random.Random(R.random()), {}
     while not finished.is_set():
@@ -186,7 +218,7 @@ def compare(patience=40):
     floor, end = list(acked), time.time() + patience
     while True:
         try:
-            got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points/scroll", {"limit": 1000})["points"]}
+            got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points/scroll", {"limit": 1000})["points"] if p["id"] < 5000}
             behind = [(i, got.get(i), floor[t]) for t in range(WRITERS) for i in ids(t) if floor[t] and got.get(i, 0) < floor[t]]
         except OSError as e:
             behind = repr(e)
@@ -287,7 +319,7 @@ try:
     call("PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
 except Exception as e:
     error = f"start: {type(e).__name__}: {e}"
-threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(2)]
+threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(2)] + [threading.Thread(target=churn, args=(t,)) for t in range(3)]
 [t.start() for t in threads if not error]
 rounds, until, fault = {f: 0 for f in FAULTS}, time.time() + SECONDS, "start"
 try:

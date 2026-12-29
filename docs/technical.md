@@ -53,7 +53,7 @@ One Grauri holds all points in the memory of one pod. If they do not fit, or a c
 - Start the other cells as usual, all with the same API key, and with the same certificate if there is one. Then start the front with `GRAURI_CELLS` (Helm: `cells`), which names the others.
 - A collection with a `shard_number` above 1 is divided when it is created. Its parts go to the front and the other cells in turn, so choose the number of cells or a multiple of it. All other collections stay undivided in the front.
 - High availability works in each cell as usual, with a shared volume or a volume for each pod. Every cell needs its own pods: 3 cells with 2 pods each are 6 pods.
-- A cell belongs to one front, and refuses changes from any other.
+- A cell belongs to one front and to one place in its list, and refuses anything else. So a wrong list stops changes, but nothing is deleted because of it. Set `GRAURI_CELLS` only in the front, and do not name the front itself.
 
 Measured with 256 dimensions and 2 processors for each server, median of a search:
 
@@ -68,7 +68,7 @@ What is different:
 - A write is stored by each cell for itself. If one of them fails, others may have stored their points, and the answer says so. Sending the request again is safe.
 - A search that needs a cell which does not answer fails and names it. Nothing is left out silently. It waits up to 20 seconds before that, so a change of the leader in a cell is only a pause.
 - A single request can see one part of a write a moment before the others.
-- Settings, indexes and vector names are changed in all parts. If that is interrupted, the front finishes it later. Parts of deleted collections that are left are removed after 15 minutes.
+- Settings, indexes and vector names are changed in all parts. If that is interrupted, the client gets an error, and the front brings all parts into line with its own settings within seconds. So a removal is finished, and an addition is taken back. Parts of deleted collections that are left are removed after 15 minutes.
 - Snapshots of divided collections are refused. `grauri copy` reads and writes them.
 - Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.
 - New cells only get collections that are created after them.
@@ -386,6 +386,8 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/full.py` | Fills the disk, starts again, makes room by deleting |
 | `tests/compat/memory.py` | Servers in containers with little memory, alone and as a pair: loads until new data is refused, deletes, loads again, restarts and changes the leader. Nothing may be lost, and the system must never end the process (needs root) |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
+| `tests/cells/faults.py` | Collections in several cells: leaders are killed or frozen, a cell is away, changes arrive late, collections are made and deleted meanwhile. No acknowledged write may be missing, and nothing that was deleted may come back |
+| `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, and a backup of all cells restored into new servers |
 | `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
 | `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
 | `tests/compat/company.py` | Sign-in through a provider that also cheats |

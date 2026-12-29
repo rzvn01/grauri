@@ -750,6 +750,13 @@ fn unread() -> ApiError {
     ApiError::Outside("a question of the front cannot be read".into())
 }
 
+/// `GRAURI_SLOW_SETTINGS_MS`, only for tests: as if all points had to be read.
+fn slowly() {
+    static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
+    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_SLOW_SETTINGS_MS").ok()?.parse().ok());
+    given.iter().for_each(|ms| std::thread::sleep(Duration::from_millis(*ms)));
+}
+
 fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
     let (front, term, cell) = <(String, Term, usize)>::read(b).ok_or_else(unread)?;
     // Until the change is stored, nobody with a higher number begins. Changes of settings can take
@@ -757,6 +764,9 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
     // puts it right.
     let front = db.accept(&front, term, cell)?;
     let _front = Some(front).filter(|_| what < SCHEMA);
+    if what >= SCHEMA {
+        slowly();
+    }
     match what {
         CHANGE => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);

@@ -176,6 +176,9 @@ pub struct Db {
     loads: AtomicUsize,
     /// Parts that seem to belong to nothing, and since when.
     orphans: Mutex<BTreeMap<String, Instant>>,
+    /// Restores that are running, and how many have ended.
+    restoring: AtomicUsize,
+    restores: AtomicUsize,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -268,7 +271,14 @@ impl Drop for Claim<'_> {
     }
 }
 
-type Front = (String, Term);
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Front {
+    /// Different for every installation. Empty if this server has no parts.
+    front: String,
+    term: Term,
+    /// The place of this server in the list of cells. The front itself is 0.
+    cell: usize,
+}
 
 /// A part that belongs to no collection is removed after this time. Tests do not wait so long.
 fn grace() -> Duration {
@@ -1075,6 +1085,8 @@ impl Db {
             front: RwLock::default(),
             loads: AtomicUsize::new(0),
             orphans: Mutex::default(),
+            restores: AtomicUsize::new(0),
+            restoring: AtomicUsize::new(0),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -1180,6 +1192,15 @@ impl Db {
         if !self.leads_now() {
             return Err(ApiError::Standby);
         }
+        struct Ends<'a>(&'a Db);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.restores.fetch_add(1, Ordering::SeqCst);
+                self.0.restoring.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.restoring.fetch_add(1, Ordering::SeqCst);
+        let _ends = Ends(self);
         work().map_err(|e| match e {
             ApiError::Standby | ApiError::Storage(Error::Fenced | Error::Stopped(_)) if self.ha.is_some() => {
                 let why =
@@ -1748,20 +1769,23 @@ impl Db {
     }
 
     /// Who this front is, and the number of its leader.
-    pub(crate) fn front_term(&self) -> ApiResult<(String, u64)> {
+    pub(crate) fn front_term(&self) -> ApiResult<(String, (u64, u64))> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         let term = engine.term().map_err(|_| ApiError::Standby)?;
-        let known = self.front.read().0.clone();
-        if !known.is_empty() {
-            return Ok((known, term));
+        if self.front.read().front.is_empty() {
+            // The first time. The front is a cell as well, so it is noted there.
+            let new = uuid::Uuid::new_v4().simple().to_string();
+            drop(self.accept(&new, (term.0, term.1, 0), 0));
         }
-        // The first time. The front is a cell as well, so it is noted there.
-        drop(self.accept(&uuid::Uuid::new_v4().simple().to_string(), (term, 0)));
-        let known = self.front.read().0.clone();
-        if known.is_empty() {
-            return Err(ApiError::Standby);
+        let known = self.front.read().clone();
+        match (known.front.is_empty(), known.cell) {
+            (true, _) => Err(ApiError::Standby),
+            (_, 0) => Ok((known.front, term)),
+            // It would act in the name of its front.
+            _ => Err(ApiError::Forbidden(
+                "this server is a cell of another one, so GRAURI_CELLS must not be set here".into(),
+            )),
         }
-        Ok((known, term))
     }
 
     /// Lets a change of the front begin, unless something with a higher number was here before.
@@ -1774,26 +1798,40 @@ impl Db {
         &self,
         front: &str,
         term: Term,
+        cell: usize,
     ) -> ApiResult<parking_lot::RwLockReadGuard<'_, Front>> {
-        let other = |seen: &Front| !seen.0.is_empty() && seen.0 != front;
-        let refused = || ApiError::Forbidden("this server is a cell of another installation".into());
+        // Only the leader knows what was stored last. The rest would answer as if there were
+        // nothing to do.
+        if !self.leads_now() {
+            return Err(ApiError::Standby);
+        }
+        let right = |seen: &Front| {
+            let why = match seen {
+                Front { front: known, .. } if known.is_empty() => return Ok(()),
+                Front { front: known, .. } if known != front => {
+                    "this server is a cell of another installation".to_string()
+                }
+                Front { cell: known, .. } if *known != cell => {
+                    format!("this server is cell {known}, not {cell}. GRAURI_CELLS must name every cell once, always in the same order, and not the front itself")
+                }
+                _ => return Ok(()),
+            };
+            Err(ApiError::Forbidden(why))
+        };
         loop {
             let seen = self.front.read();
-            if other(&seen) {
-                return Err(refused());
-            }
-            match (front, term).cmp(&(&seen.0, seen.1)) {
+            right(&seen)?;
+            let known = if seen.front.is_empty() { None } else { Some(seen.term) };
+            match Some(term).cmp(&known) {
                 std::cmp::Ordering::Less => return Err(ApiError::Outside(far::OUTDATED.into())),
                 std::cmp::Ordering::Equal => return Ok(seen),
                 std::cmp::Ordering::Greater => drop(seen),
             }
             let mut seen = self.front.write();
-            if other(&seen) {
-                return Err(refused());
-            }
-            if (front, term) > (&seen.0, seen.1) {
-                let new = (front.to_string(), term);
-                let raw = serde_json::to_vec(&new).expect("a name and two numbers");
+            right(&seen)?;
+            if seen.front.is_empty() || term > seen.term {
+                let new = Front { front: front.to_string(), term, cell };
+                let raw = serde_json::to_vec(&new).expect("a name and numbers");
                 let _kept = self.write(vec![Op::Put(FRONT.into(), raw)])?;
                 *seen = new;
             }
@@ -1817,7 +1855,14 @@ impl Db {
     /// To be called now and then.
     pub fn tend_cells(&self) {
         let loads = self.loads.load(Ordering::SeqCst);
+        let restores = self.restores.load(Ordering::SeqCst);
         let Some(cells) = self.cells.get().filter(|_| self.still_leads()) else { return };
+        if let Err(e) = self.front_term() {
+            if !matches!(e, ApiError::Standby) {
+                eprintln!("cells: {e:?}");
+            }
+            return;
+        }
         for cell in 0..cells.count() {
             // A cell that does not answer is asked again the next time.
             let Ok(parts) = cells.list(cell) else { continue };
@@ -1832,6 +1877,12 @@ impl Db {
                 if self.loads.load(Ordering::SeqCst) != loads {
                     return;
                 }
+                // A restore makes parts visible before the collections that they belong to.
+                let running = self.restoring.load(Ordering::SeqCst) > 0;
+                if running || self.restores.load(Ordering::SeqCst) != restores {
+                    self.orphans.lock().clear();
+                    return;
+                }
                 let right = |p: &Placed| part.is_some_and(|i| p.cells.get(i) == Some(&cell));
                 match own {
                     Some((of, c)) if c.placed.as_ref().is_some_and(|p| right(p)) => {
@@ -1841,6 +1892,14 @@ impl Db {
                         let Some(_one) = placed.settings.try_lock() else { continue };
                         if let Err(e) = self.align(cells, &c, cell, &name, &config, &schema) {
                             eprintln!("the settings of a part of `{of}` cannot be brought up to date: {e:?}");
+                        }
+                    }
+                    // It is needed, only not found there. Whoever changed the list can change it back.
+                    Some((of, _)) => {
+                        if self.orphans.lock().insert(name.clone(), Instant::now()).is_none() {
+                            eprintln!(
+                                "a part of `{of}` is not in the cell where it was made; look at GRAURI_CELLS"
+                            );
                         }
                     }
                     _ if making => {}
@@ -1888,20 +1947,9 @@ impl Db {
                     json!({ sort: v }).put(q);
                 })?;
             }
-            let differs = |(n, v): &(&String, &Value)| has.get(*n).is_some_and(|h| h != *v);
-            let other: Map<String, Value> =
-                wants.iter().filter(differs).map(|(n, v)| (n.clone(), v.clone())).collect();
-            if kind == "vectors" && !other.is_empty() {
-                send(far::SETTINGS, &|q| json!({ "vectors": other }).put(q))?;
-            }
         }
-        let rest = |v: &Value| {
-            let mut v = v.as_object().cloned().unwrap_or_default();
-            ["vectors", "sparse_vectors"].iter().for_each(|k| drop(v.remove(*k)));
-            v
-        };
-        if rest(config) != rest(&right) {
-            send(far::SETTINGS, &|q| Value::Object(rest(&right)).put(q))?;
+        if *config != right {
+            send(far::REPLACE, &|q| right.put(q))?;
         }
         let (has, wants) = (schema.as_object(), specs.as_object());
         for f in has.into_iter().flat_map(Map::keys).filter(|f| specs.get(*f).is_none()) {
@@ -1940,10 +1988,21 @@ impl Db {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let placed = Placed::new(id, cells.choose(parts as usize));
         cells.making.lock().insert(placed.id.clone());
-        let made = self
-            .tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q))
-            .and_then(|()| self.make(name, json!({"config": config, "placed": placed.json()})));
-        if made.is_err() {
+        let parts_made = self.tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q));
+        let entry = || self.make(name, json!({"config": config, "placed": placed.json()}));
+        // If nobody knows whether the entry is stored, the parts may be needed. `tend_cells` decides
+        // that later.
+        let (made, needless) = match parts_made {
+            Err(e) => (Err(e), true),
+            Ok(()) => match entry() {
+                Err(e @ ApiError::Storage(Error::Io(_) | Error::Stopped(_) | Error::Fenced)) => {
+                    (Err(e), false)
+                }
+                Err(e) => (Err(e), true),
+                Ok(()) => (Ok(()), false),
+            },
+        };
+        if needless {
             let _ = self.tell(&placed, far::DELETE, |_, _| {});
         }
         cells.making.lock().remove(&placed.id);
@@ -1985,15 +2044,22 @@ impl Db {
         if let Some(placed) = &c.placed {
             self.tell(placed, far::SETTINGS, |_, q| new.put(q))?;
         }
-        self.change_settings_of(&c, name, new)
+        self.change_settings_of(&c, name, new, false)
     }
 
-    pub(crate) fn change_settings_of(&self, c: &Arc<Collection>, name: &str, new: &Value) -> ApiResult<()> {
+    /// `whole`: these are all settings, not only some that change.
+    pub(crate) fn change_settings_of(
+        &self,
+        c: &Arc<Collection>,
+        name: &str,
+        new: &Value,
+        whole: bool,
+    ) -> ApiResult<()> {
         let turn = self.turn();
         let _changes = self.lock(c, name)?;
         let real = self.name_of(c)?;
         let old = c.config.read().clone();
-        let mut config = old.clone();
+        let mut config = if whole { new.clone() } else { old.clone() };
         for (k, v) in new.as_object().into_iter().flatten().filter(|(k, v)| !v.is_null() && *k != "vectors") {
             change_setting(&mut config, k, v);
         }
@@ -2054,7 +2120,10 @@ impl Db {
     pub fn add_vector(&self, name: &str, vector: &str, spec: &Value) -> ApiResult<u64> {
         let c = self.get(name)?;
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
-        if let Some(placed) = &c.placed {
+        let new = !c.held().settings().has_vector_name(vector);
+        if let Some(placed) = c.placed.as_ref().filter(|_| new) {
+            // Vectors of an earlier name must not come back, if a cell has missed its end.
+            self.tell(placed, far::REMOVE_VECTOR, |_, q| put_text(vector, q))?;
             self.tell(placed, far::ADD_VECTOR, |_, q| {
                 put_text(vector, q);
                 spec.put(q);
@@ -2107,10 +2176,12 @@ impl Db {
     pub fn remove_vector(&self, name: &str, vector: &str) -> ApiResult<u64> {
         let c = self.get(name)?;
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
+        // Here first: whoever finds only a part of it removed goes on, see `align`.
+        let done = self.remove_vector_from(&c, name, vector)?;
         if let Some(placed) = &c.placed {
             self.tell(placed, far::REMOVE_VECTOR, |_, q| put_text(vector, q))?;
         }
-        self.remove_vector_from(&c, name, vector)
+        Ok(done)
     }
 
     pub(crate) fn remove_vector_from(&self, c: &Arc<Collection>, name: &str, vector: &str) -> ApiResult<u64> {
@@ -2385,7 +2456,10 @@ impl Db {
     }
 
     fn begin(&self, name: &str, mut meta: Value) -> ApiResult<Restore> {
-        check_name(name)?;
+        // Parts of collections in several cells have names that clients cannot use.
+        if !name.starts_with(HIDDEN) || meta["share"].is_null() {
+            check_name(name)?;
+        }
         let mut number = self.admin.lock();
         if self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Alias `{name}` already exists!")));
@@ -2538,7 +2612,8 @@ impl Db {
         update.check(&c.parts[0].read())?;
         if let Update::SetVectors(list, _) = &update {
             let ids: Vec<PointId> = list.iter().map(|p| p.0).collect();
-            let missing = c.read().find(&ids).iter().position(Option::is_none);
+            let find = || Ok(c.read().find(&ids).iter().position(Option::is_none));
+            let missing = crate::limits::run_for(crate::limits::USUAL, find).0?;
             if let Some(i) = missing {
                 let m = format!("Not found: No point with id {} found", ids[i].json());
                 return Err(ApiError::NotFound(m));
@@ -2561,6 +2636,11 @@ impl Db {
             ApiError::Outside(m) if some => {
                 ApiError::Outside(format!("{m}. Other parts of the collection have stored their points"))
             }
+            // The relay would send all of it again.
+            ApiError::Standby if some && !again => ApiError::Outside(
+                "the leader changed. Some parts of the collection have stored their points, others not"
+                    .into(),
+            ),
             e => e,
         })?;
         Ok(c.operations.fetch_add(1, Ordering::Relaxed))
