@@ -81,6 +81,13 @@ pub const HIDDEN: &str = "part/";
 
 thread_local! {
     static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread carries out a request and may wait for other cells. The threads that
+/// receive requests must not.
+pub fn waits() -> bool {
+    WAITS.get()
 }
 
 /// Ends what `strict` has begun.
@@ -89,13 +96,15 @@ pub struct Strict(());
 impl Drop for Strict {
     fn drop(&mut self) {
         STRICT.set(false);
+        WAITS.set(false);
     }
 }
 
-/// Whether the request of this thread has to see the newest state: the leaders of other cells
-/// then make sure that they still lead.
+/// To be called by the thread that carries out a request. `on`: it has to see the newest state, so
+/// the leaders of other cells make sure that they still lead.
 pub fn strict(on: bool) -> Strict {
     STRICT.set(on);
+    WAITS.set(true);
     Strict(())
 }
 
@@ -121,7 +130,18 @@ enum Way {
     /// The answer must be the newest state.
     Strict,
     Change,
+    /// A change of settings, for which all points can have to be read.
+    Slow,
 }
+
+impl Way {
+    fn changes(self) -> bool {
+        matches!(self, Way::Change | Way::Slow)
+    }
+}
+
+/// The longest time for a change of settings in a cell.
+const LONG: Duration = Duration::from_secs(4 * 3600);
 
 /// A question that got no answer.
 enum Lost {
@@ -135,10 +155,11 @@ enum Lost {
     Standby,
 }
 
-/// Which leader of the front sent a change, and how often it has lost sight of one before. A cell
+/// Which leader of the front sent a change (its time of leading, and its number in a group), and how
+/// often it has lost sight of one before. A cell
 /// refuses changes with a lower number than it has seen. So nothing arrives late, once its sender
 /// has given it up and something newer was stored.
-pub type Term = (u64, u64);
+pub type Term = (u64, u64, u64);
 
 /// The answer to a change with a lower number.
 pub const OUTDATED: &str = "the front has sent something newer meanwhile";
@@ -150,7 +171,7 @@ pub struct Cells {
     db: Weak<Db>,
     places: Vec<Place>,
     net: Option<Net>,
-    /// The second number of `Term`.
+    /// The last number of `Term`.
     lost: AtomicU64,
     /// Collections whose parts are being made.
     pub making: Mutex<HashSet<String>>,
@@ -209,7 +230,7 @@ impl Cells {
             Some(Place::Here) => {
                 let db = self.db.upgrade().ok_or_else(|| Lost::Never(lost(&"it ends")))?;
                 let mut told = Told::default();
-                let raw = answer(&db, &question, way != Way::Change, &mut told);
+                let raw = answer(&db, &question, !way.changes(), &mut told);
                 match told.0 {
                     None => Ok(raw),
                     // Not `Never`: the relay of this server looks for the new leader.
@@ -219,7 +240,10 @@ impl Cells {
             }
             Some(Place::There(address)) => {
                 let net = self.net.as_ref().expect("other cells come with a way to them");
-                let time = limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1);
+                let time = match way {
+                    Way::Slow => LONG,
+                    _ => limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1),
+                };
                 let ask = net.ask(address, question, way, time);
                 net.runtime.block_on(ask).map_err(|e| match e {
                     Lost::Never(m) => Lost::Never(lost(&m)),
@@ -305,17 +329,19 @@ impl Cells {
         let end = Instant::now() + PATIENCE;
         loop {
             let (front, epoch) = db.front_term()?;
-            let term: Term = (epoch, self.lost.load(Ordering::SeqCst));
-            let sent = self.put_and_send::<()>(cell, name, (what, Way::Change), &[], &|q| {
+            let term: Term = (epoch.0, epoch.1, self.lost.load(Ordering::SeqCst));
+            let way = if what >= SCHEMA { Way::Slow } else { Way::Change };
+            let sent = self.put_and_send::<()>(cell, name, (what, way), &[], &|q| {
                 front.put(q);
                 term.put(q);
+                cell.put(q);
                 put(q);
             });
             match sent {
                 Ok((Err(ApiError::Outside(m)), _)) if m == OUTDATED => {
                     // Nothing was stored. Another change of this leader was lost meanwhile, or
                     // another one leads.
-                    if self.lost.load(Ordering::SeqCst) == term.1 || Instant::now() > end {
+                    if self.lost.load(Ordering::SeqCst) == term.2 || Instant::now() > end {
                         return Err(ApiError::Standby);
                     }
                 }
@@ -350,7 +376,7 @@ impl Cells {
 impl Net {
     async fn ask(&self, address: &str, question: Vec<u8>, way: Way, time: Duration) -> Result<Vec<u8>, Lost> {
         let scheme = if self.encrypted { "https" } else { "http" };
-        let what = if way == Way::Change { "change" } else { "ask" };
+        let what = if way.changes() { "change" } else { "ask" };
         let mut request = Request::post(format!("{scheme}://{address}/part/{what}"));
         if let Some(key) = &self.key {
             request = request.header("api-key", key);
@@ -406,6 +432,8 @@ pub const SCHEMA: u8 = 67;
 pub const SETTINGS: u8 = 68;
 pub const ADD_VECTOR: u8 = 69;
 pub const REMOVE_VECTOR: u8 = 70;
+/// All settings as they are given, instead of some of them.
+pub const REPLACE: u8 = 71;
 
 // ---------- the side that asks ----------
 
@@ -680,8 +708,11 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
             std::process::exit(4);
         }
         told.0 = match &done {
-            Err(ApiError::Standby | ApiError::Storage(Error::Fenced)) => Some(ApiError::Standby),
-            Err(ApiError::Storage(Error::Stopped(m))) => Some(ApiError::Storage(Error::Stopped(m.clone()))),
+            Err(ApiError::Standby) => Some(ApiError::Standby),
+            // Another leader can have found it in the log.
+            Err(ApiError::Storage(Error::Fenced | Error::Stopped(_))) => {
+                Some(ApiError::Storage(Error::Stopped("the leader changed".into())))
+            }
             _ => None,
         };
         reply(0, 0, done.map(|()| Vec::new()));
@@ -720,9 +751,12 @@ fn unread() -> ApiError {
 }
 
 fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
-    let (front, term) = <(String, Term)>::read(b).ok_or_else(unread)?;
-    // Until the change is stored, nobody with a higher number begins.
-    let _front = db.accept(&front, term)?;
+    let (front, term, cell) = <(String, Term, usize)>::read(b).ok_or_else(unread)?;
+    // Until the change is stored, nobody with a higher number begins. Changes of settings can take
+    // long, and others must not wait for them. If one of them comes late, the front notices it and
+    // puts it right.
+    let front = db.accept(&front, term, cell)?;
+    let _front = Some(front).filter(|_| what < SCHEMA);
     match what {
         CHANGE => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
@@ -744,7 +778,11 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
         }
         SETTINGS => {
             let new = Value::read(b).ok_or_else(unread)?;
-            db.change_settings_of(&db.hidden(name)?, name, &new)?;
+            db.change_settings_of(&db.hidden(name)?, name, &new, false)?;
+        }
+        REPLACE => {
+            let new = Value::read(b).ok_or_else(unread)?;
+            db.change_settings_of(&db.hidden(name)?, name, &new, true)?;
         }
         ADD_VECTOR => {
             let (vector, spec) = <(String, Value)>::read(b).ok_or_else(unread)?;
@@ -1124,7 +1162,7 @@ impl Wire for ApiError {
                 f.message.put(out);
                 return f.point.put(out);
             }
-            ApiError::Standby | ApiError::Storage(Error::Fenced) => (6, String::new()),
+            ApiError::Standby => (6, String::new()),
             ApiError::Storage(Error::Full(free)) => {
                 out.push(7);
                 return free.put(out);

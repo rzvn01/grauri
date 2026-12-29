@@ -211,8 +211,13 @@ mod helpers {
         };
         let (tx, rx) = channel::<Job>();
         let own = LAST.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            job();
+        // If the system gives no more threads, the work is done here.
+        let first = Arc::new(Mutex::new(Some(job)));
+        let given = first.clone();
+        let made = std::thread::Builder::new().name("beside".into()).spawn(move || {
+            if let Some(job) = given.lock().take() {
+                job();
+            }
             loop {
                 IDLE.lock().push((own, tx.clone()));
                 match rx.recv_timeout(REST) {
@@ -234,6 +239,10 @@ mod helpers {
                 }
             }
         });
+        if made.is_err() {
+            let job = first.lock().take();
+            job.into_iter().for_each(|job| job());
+        }
     }
 
     /// Calls that have not ended. Shared, because the last one still wakes the others up when
@@ -264,10 +273,12 @@ mod helpers {
 
     /// Calls `f` with 0 in this thread and with the others in helpers, and waits for all.
     pub fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let left: Left = Arc::new((Mutex::new(n.saturating_sub(1)), Condvar::new()));
+        let left: Left = Arc::new((Mutex::new(0), Condvar::new()));
         // Before anything borrowed goes away.
         let wait = Wait(left.clone());
         for i in 1..n {
+            // One after the other, so that nobody waits for work that was never handed over.
+            *left.0.lock() += 1;
             let done = Done(left.clone());
             let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
                 let _done = done;

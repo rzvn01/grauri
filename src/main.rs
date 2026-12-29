@@ -1048,8 +1048,10 @@ async fn run() {
         }
         b.schedule(Arc::downgrade(&db));
     }
+    // The certificate that other cells show. They get a new one at different moments.
+    let shown = tls.as_ref().map(|t| Arc::new(std::sync::Mutex::new(t.fingerprint())));
     if let Some(others) = &cells {
-        let expected = tls.as_ref().map(|t| Arc::new(std::sync::Mutex::new(t.fingerprint())));
+        let expected = shown.clone();
         let runtime = tokio::runtime::Handle::current();
         let _ = db.cells.set(far::Cells::connect(&db, others, keys.full.clone(), expected, runtime));
         let weak = Arc::downgrade(&db);
@@ -1090,6 +1092,13 @@ async fn run() {
     if let Some(tls) = tls.clone() {
         let ha = ha.clone();
         let notice = Box::new(move |f: String| {
+            if let Some(shown) = &shown {
+                let mut own = shown.lock().unwrap();
+                let last = own.split(',').next().unwrap_or_default().to_string();
+                if last != f {
+                    *own = format!("{f},{last}");
+                }
+            }
             if let Some(h) = &ha {
                 h.fingerprint.lock().clone_from(&f);
                 h.group().iter().for_each(|g| g.renew_certificate(&f));

@@ -209,7 +209,17 @@ impl Token {
         if let Some((collection, filter)) = &self.exists {
             let gone = |_| ApiError::Forbidden("the collection that this token depends on is missing".into());
             let c = db.get(collection).map_err(gone)?;
-            if c.read().scan(None, Some(&[filter]), 0, 1).is_empty() {
+            if c.placed.is_some() && !crate::far::waits() {
+                // Its points are in other cells. Whoever carries out the request asks them.
+                if let ["collections", _, "snapshots", ..] | ["snapshots", ..] = path {
+                    let m = "a token that depends on a collection in several cells does not allow snapshots";
+                    return Err(ApiError::Forbidden(m.into()));
+                }
+            } else if crate::limits::run_for(crate::limits::USUAL, || {
+                Ok(c.read().scan(None, Some(&[filter]), 0, 1).is_empty())
+            })
+            .0?
+            {
                 return Err(ApiError::Unauthorized("the point that this token depends on is missing".into()));
             }
         }

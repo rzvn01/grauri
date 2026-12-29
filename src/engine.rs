@@ -282,7 +282,7 @@ pub trait Lead: Send + Sync {
     fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending>;
     fn leads(&self) -> bool;
     /// Higher for every later leader.
-    fn number(&self) -> u64;
+    fn number(&self) -> (u64, u64);
 }
 
 /// The way that changes take.
@@ -353,9 +353,9 @@ impl Engine {
     }
 
     /// A number that is higher for every later leader.
-    pub(crate) fn term(&self) -> Result<u64> {
+    pub(crate) fn term(&self) -> Result<(u64, u64)> {
         match &*self.way.read().unwrap() {
-            Way::Own => Ok(self.status.epoch),
+            Way::Own => Ok((self.status.epoch, 0)),
             Way::Group(lead) => lead.as_ref().map(|l| l.number()).ok_or(Error::Fenced),
         }
     }

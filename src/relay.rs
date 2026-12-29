@@ -98,7 +98,7 @@ impl Relay {
         if self.grpc {
             return only_reads_grpc(path);
         }
-        !["/collections", "/backups", "/snapshots", "/auth", "/users", "/keys"]
+        !["/collections", "/backups", "/snapshots", "/auth", "/users", "/keys", "/part"]
             .iter()
             .any(|p| path.starts_with(p))
             || {
@@ -144,18 +144,23 @@ impl Relay {
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;
         local &= !ask;
+        // The front must find what it has just written, so standbys do not answer it.
+        local &= !path.starts_with("/part/");
         if own || local || self.refused(&r) {
             return next.run(r).await;
         }
         if !self.grpc && path == "/part/ask" && !r.headers().contains_key(NEWEST) {
             // From the front, which must find what it has just written.
-            let leader = self.ha.state().leader.filter(|_| !r.headers().contains_key(FORWARDED));
-            return match leader.filter(|_| !self.ha.state().leading) {
-                None => next.run(r).await,
-                Some(leader) => match self.forward(&leader, r).await {
-                    Sent::Answer(a) => a,
-                    _ => self.refuse("the leader was not reached", Some("no")),
-                },
+            let state = self.ha.state();
+            if state.leading {
+                return next.run(r).await;
+            }
+            // Without a leader, collections can seem to be missing here.
+            let leader = state.leader.filter(|_| !r.headers().contains_key(FORWARDED));
+            let Some(leader) = leader else { return self.refuse("nobody leads right now", Some("no")) };
+            return match self.forward(&leader, r).await {
+                Sent::Answer(a) => a,
+                _ => self.refuse("the leader was not reached", Some("no")),
             };
         }
         if !self.grpc && r.method() == "POST" && path.ends_with("/snapshots/upload") {

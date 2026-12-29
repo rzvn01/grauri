@@ -596,8 +596,8 @@ impl Turn {
 }
 
 impl Lead for Turn {
-    fn number(&self) -> u64 {
-        self.leader.term
+    fn number(&self) -> (u64, u64) {
+        (self.leader.term, self.group.id)
     }
 
     fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending, Error> {
