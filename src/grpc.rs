@@ -40,6 +40,39 @@ fn elsewhere(tried: &'static str) -> Status {
     s
 }
 
+/// Whether a request may be carried out a second time if nobody knows about the first time: it
+/// has to name its points. See `Update::repeats`.
+pub fn repeats(path: &str, body: &[u8]) -> bool {
+    use prost::Message;
+    fn read<T: Message + Default>(body: &[u8]) -> Option<T> {
+        // A flag for compressed messages and the length come first.
+        T::decode(body.strip_prefix(&[0])?.get(4..)?).ok()
+    }
+    let named = |s: Option<PointsSelector>| {
+        matches!(
+            s.and_then(|s| s.points_selector_one_of),
+            Some(points_selector::PointsSelectorOneOf::Points(_))
+        )
+    };
+    let Some(kind) = path.strip_prefix("/qdrant.Points/") else { return true };
+    let found = match kind {
+        "Upsert" => read::<UpsertPoints>(body).map(|r| r.update_filter.is_none()),
+        "UpdateVectors" => read::<UpdatePointVectors>(body).map(|r| r.update_filter.is_none()),
+        "Delete" => read::<DeletePoints>(body).map(|r| named(r.points)),
+        "ClearPayload" => read::<ClearPayloadPoints>(body).map(|r| named(r.points)),
+        "SetPayload" | "OverwritePayload" => read::<SetPayloadPoints>(body).map(|r| named(r.points_selector)),
+        "DeletePayload" => read::<DeletePayloadPoints>(body).map(|r| named(r.points_selector)),
+        "DeleteVectors" => read::<DeletePointVectors>(body).map(|r| named(r.points_selector)),
+        "UpdateBatch" => read::<UpdateBatchPoints>(body).and_then(|r| {
+            let all: Vec<Json> = r.operations.into_iter().map(operation).collect::<Result<_, _>>().ok()?;
+            let body = json!({"operations": all}).to_string();
+            Some(crate::api::repeats("POST", &["collections", "", "points", "batch"], body.as_bytes()))
+        }),
+        _ => Some(true),
+    };
+    found.unwrap_or(false)
+}
+
 fn unsupported<T>(what: &str) -> Result<T, Status> {
     Err(Status::invalid_argument(format!("{what} is not supported")))
 }
@@ -1689,5 +1722,53 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
     match relay {
         Some(relay) => router.layer(axum::middleware::from_fn(move |r, next| relay.clone().handle(r, next))),
         None => router,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    /// Requests that change what a filter finds must not be carried out twice, however they came.
+    #[test]
+    fn only_requests_that_name_their_points_repeat() {
+        let framed = |m: Vec<u8>| [&[0][..], &(m.len() as u32).to_be_bytes(), &m].concat();
+        let by = |one: points_selector::PointsSelectorOneOf| {
+            Some(PointsSelector { points_selector_one_of: Some(one) })
+        };
+        let ids = by(points_selector::PointsSelectorOneOf::Points(PointsIdsList::default()));
+        let filter = by(points_selector::PointsSelectorOneOf::Filter(Filter::default()));
+        for (points, right) in [(ids, true), (filter, false), (None, false)] {
+            let delete =
+                framed(DeletePoints { points: points.clone(), ..Default::default() }.encode_to_vec());
+            assert_eq!(repeats("/qdrant.Points/Delete", &delete), right);
+            let set = SetPayloadPoints { points_selector: points, ..Default::default() };
+            assert_eq!(repeats("/qdrant.Points/SetPayload", &framed(set.encode_to_vec())), right);
+        }
+        let upsert = |f| framed(UpsertPoints { update_filter: f, ..Default::default() }.encode_to_vec());
+        assert!(repeats("/qdrant.Points/Upsert", &upsert(None)));
+        assert!(!repeats("/qdrant.Points/Upsert", &upsert(Some(Filter::default()))));
+        assert!(!repeats("/qdrant.Points/Upsert", b"no message"));
+        let rest = |method: &str, path: &str, body: Json| {
+            let path: Vec<&str> = path.split('/').collect();
+            api::repeats(method, &path, body.to_string().as_bytes())
+        };
+        let point = json!({"points": [{"id": 1, "vector": {}}]});
+        assert!(rest("PUT", "collections/c/points", point.clone()));
+        assert!(rest("POST", "collections/c/points/delete", json!({"points": [1]})));
+        assert!(!rest("POST", "collections/c/points/delete", json!({"filter": {}})));
+        let set = json!({"payload": {"a": 1}, "filter": {"must": [{"key": "a", "match": {"value": 2}}]}});
+        assert!(!rest("POST", "collections/c/points/payload", set.clone()));
+        let (put, some) = (json!({"upsert": point}), json!({"set_payload": {"payload": {}, "points": [1]}}));
+        assert!(rest(
+            "POST",
+            "collections/c/points/batch",
+            json!({"operations": [put, {"delete": {"points": [1]}}]})
+        ));
+        assert!(!rest("POST", "collections/c/points/batch", json!({"operations": [put, some]})));
+        assert!(!rest("POST", "collections/c/points/batch", json!({"operations": [{"set_payload": set}]})));
+        // Searches always do.
+        assert!(rest("POST", "collections/c/points/query", json!({})));
     }
 }

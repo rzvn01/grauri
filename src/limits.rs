@@ -186,6 +186,11 @@ pub fn beside<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     .collect()
 }
 
+/// When the time of the request in this thread is over, if it has a limit.
+pub fn until() -> Option<Instant> {
+    WORK.get().map(|w| w.until)
+}
+
 /// Counts steps of about 100 ns.
 #[inline]
 pub fn tick(steps: usize) {

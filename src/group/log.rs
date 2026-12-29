@@ -273,13 +273,17 @@ impl Log {
         s.places.is_empty() && s.state.purged.is_none() && s.state.vote.is_none()
     }
 
-    /// Bytes on the disk that `purge` could free, and the last entry of the files before the
-    /// one that is being written.
-    pub fn old(&self) -> (u64, Option<u64>) {
+    /// Bytes on the disk that `purge` could free, and the last entry to remove if files of so many
+    /// bytes shall stay besides the one that is being written.
+    pub fn old(&self, keep: u64) -> (u64, Option<u64>) {
         let s = self.0.seen.lock();
-        let Some(last) = s.files.last() else { return (0, None) };
-        let before = s.places.iter().take_while(|(_, p)| !Arc::ptr_eq(&p.file, last)).last();
-        ((s.files.len() as u64 - 1) * file_size(), before.map(|(n, _)| *n))
+        let stay = (keep / file_size()) as usize;
+        let size = (s.files.len() as u64).saturating_sub(1) * file_size();
+        let Some(first) = s.files.len().checked_sub(stay + 1).and_then(|i| s.files.get(i)) else {
+            return (size, None);
+        };
+        let before = s.places.iter().take_while(|(_, p)| !Arc::ptr_eq(&p.file, first)).last();
+        (size, before.map(|(n, _)| *n))
     }
 
     fn tell(&self, w: Work) -> io::Result<()> {
@@ -721,12 +725,17 @@ mod tests {
                 .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("log-"))
                 .count()
         };
-        assert_eq!((files(), log.old().0), (3, 2 * file_size()));
+        assert_eq!((files(), log.old(0).0), (3, 2 * file_size()));
         // The first ones come from the disk. Not too many at once.
         let part = log.limited_get_log_entries(0, 90).await.unwrap();
         assert_eq!((part.len(), part[1].log_id.index), (2, 1));
         assert!(part[1].payload == entry(1, 1, 2 << 20).payload);
-        log.purge(id(1, log.old().1.unwrap())).await.unwrap();
+        // One of the finished files stays, or both.
+        let last = log.old(file_size()).1.unwrap();
+        assert!(last < log.old(0).1.unwrap() && log.old(2 * file_size()).1.is_none());
+        log.purge(id(1, last)).await.unwrap();
+        assert_eq!((files(), log.old(0).0), (2, file_size()));
+        log.purge(id(1, log.old(0).1.unwrap())).await.unwrap();
         assert_eq!(files(), 1);
         log.truncate_after(None).await.unwrap();
         assert!(all(&mut Log::open(d.path()).unwrap()).await.is_empty());

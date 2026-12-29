@@ -123,7 +123,11 @@ pub struct Group {
     engine: OnceLock<Arc<Engine>>,
     /// Present addresses. Those in the common log can be old.
     known: Mutex<HashMap<u64, (Hello, Instant)>>,
-    receiving: tokio::sync::Mutex<()>,
+    /// Held while everything comes from the leader. When there was too little room for it last.
+    receiving: tokio::sync::Mutex<Option<Instant>>,
+    /// Members that get everything: the last entry in it, and when that ended. They need the
+    /// next ones after that.
+    copies: Mutex<HashMap<u64, (u64, Option<Instant>)>>,
     joining: tokio::sync::Mutex<()>,
     /// Held as long as this process lives.
     _lock: std::fs::File,
@@ -216,6 +220,7 @@ impl Group {
             engine: OnceLock::new(),
             known: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
+            copies: Mutex::default(),
             joining: tokio::sync::Mutex::default(),
             _lock: lock,
             changes: Mutex::new(0),
@@ -239,7 +244,9 @@ impl Group {
             // The bytes that go together are limited where they are read.
             max_payload_entries: 1024,
             snapshot_policy: SnapshotPolicy::Never,
-            max_in_snapshot_log_to_keep: 0,
+            // Otherwise every look at the contents would remove all entries before it, also those
+            // that others need next. Only `tidy` removes any.
+            max_in_snapshot_log_to_keep: u64::MAX,
             enable_pre_vote: Some(true),
             ..Default::default()
         };
@@ -463,10 +470,21 @@ impl Group {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             self.dismiss().await;
-            let (size, Some(last)) = self.log.old() else { continue };
+            let (free, all) = crate::fsio::room(&self.dir).unwrap_or((u64::MAX, u64::MAX));
+            let most = (KEEP * log::file_size()).min(all / 10);
+            // Half of them stay, for members that are a little behind.
+            let (size, Some(last)) = self.log.old(most / 2) else { continue };
             let applied = self.metrics().and_then(|m| m.last_applied).map_or(0, |i| i.index);
-            let all = crate::fsio::room(&self.dir).map_or(u64::MAX, |r| r.1);
-            if size <= (KEEP * log::file_size()).min(all / 10) || applied < last {
+            if size <= most || applied < last {
+                continue;
+            }
+            // Whoever gets everything would have to begin again without the entries that follow.
+            let needed = {
+                let mut copies = self.copies.lock();
+                copies.retain(|_, (_, end)| end.is_none_or(|at| at.elapsed() < RECENT));
+                copies.values().any(|(at, _)| *at < last)
+            };
+            if needed && free > 2 * crate::fsio::reserve(all) {
                 continue;
             }
             // The library only lets go of what it has seen in contents of this member.
@@ -478,15 +496,22 @@ impl Group {
         }
     }
 
-    /// Asks the others whether this member leads. Then its engine has everything that was
-    /// acknowledged until now, and it may begin.
+    /// Asks the others whether this member leads. Then its engine has everything that can ever
+    /// become final of what is in the common log now, and it may begin.
     pub(crate) fn begin(self: &Arc<Self>) -> Option<Arc<Turn>> {
         if self.metrics()?.current_leader != Some(self.id) {
             return None;
         }
         let leader = self.newest()?.0;
+        // If it led before and nobody else did meanwhile, changes of that time can still be on
+        // their way, and nobody would tell the memory about them. An empty change comes after all
+        // of them.
+        let nothing = Batch(Arc::new(frame::encode_ops(&[]).ok()?));
+        let last = self.raft().write(nothing).with_leader(leader);
+        let done = async { tokio::time::timeout(self.timeout, async { last.await }).await };
+        self.runtime.block_on(done).ok()?.ok()?;
         let turn =
-            Turn { group: self.clone(), leader, over: AtomicBool::new(false), asked: Mutex::new(None) };
+            Turn { group: self.clone(), leader, over: AtomicBool::new(false), asked: Mutex::default() };
         Some(Arc::new(turn))
     }
 
@@ -527,8 +552,8 @@ pub struct Turn {
     leader: Leader,
     /// Nobody waits for changes any longer that may still become final.
     over: AtomicBool,
-    /// When the last question to the others began that was answered with yes.
-    asked: Mutex<Option<Instant>>,
+    /// When the last question to the others began, and whether the answer was yes.
+    asked: Mutex<Option<(Instant, bool)>>,
 }
 
 impl Turn {
@@ -542,16 +567,17 @@ impl Turn {
         let came = Instant::now();
         let mut asked = self.asked.lock();
         let applied = || self.group.metrics().and_then(|m| m.last_applied).map(|i| i.index);
-        if asked.is_some_and(|at| at >= came) {
-            return applied();
-        }
-        let begin = Instant::now();
-        let (leader, index) = self.group.newest()?;
-        if leader != self.leader || self.over.load(Ordering::SeqCst) {
+        let over = || self.over.load(Ordering::SeqCst);
+        if over() {
             return None;
         }
-        *asked = Some(begin);
-        Some(index.max(applied()?))
+        if let Some((_, yes)) = asked.filter(|(at, _)| *at >= came) {
+            return if yes { applied() } else { None };
+        }
+        let begin = Instant::now();
+        let found = self.group.newest().filter(|(leader, _)| *leader == self.leader && !over());
+        *asked = Some((begin, found.is_some()));
+        Some(found?.1.max(applied()?))
     }
 }
 
@@ -559,22 +585,23 @@ impl Lead for Turn {
     fn propose(self: Arc<Self>, ops: Vec<Op>) -> Result<Pending, Error> {
         let batch = Batch(Arc::new(frame::encode_ops(&ops)?));
         let (tx, mut rx) = ProgressResponder::complete_only();
-        let ended = |e: &dyn std::fmt::Display| Error::Stopped(format!("the group ended: {e}"));
+        let ended = |e: &dyn std::fmt::Display| format!("the group ended: {e}");
         let write = self.group.raft().write(batch).with_leader(self.leader).responder(tx);
         // In the order of the calls: this only puts it into the queue.
-        self.group.runtime.block_on(async { write.await }).map_err(|e| ended(&e))?;
+        self.group.runtime.block_on(async { write.await }).map_err(|e| Error::Stopped(ended(&e)))?;
+        // Whether it may be sent again if its end is unknown is for the caller to say.
         Ok(Pending::Group(Box::new(move || loop {
             let step = Duration::from_millis(200);
             let done = self.group.runtime.block_on(async { tokio::time::timeout(step, &mut rx).await });
             return match done {
                 Ok(Ok(Ok(_))) => Ok(()),
                 Ok(Ok(Err(ClientWriteError::LogEntryDiscarded(_)))) => {
-                    Err(Error::Stopped("another member leads; it is unknown whether this was stored".into()))
+                    Err(Error::Io("another member leads; it is unknown whether this was stored".into()))
                 }
                 Ok(Ok(Err(_))) => Err(Error::Fenced),
-                Ok(Err(e)) => Err(ended(&e)),
+                Ok(Err(e)) => Err(Error::Io(ended(&e))),
                 Err(_) if self.over.load(Ordering::SeqCst) => {
-                    Err(Error::Stopped("the lead was lost; it is unknown whether this was stored".into()))
+                    Err(Error::Io("the lead was lost; it is unknown whether this was stored".into()))
                 }
                 Err(_) => continue,
             };

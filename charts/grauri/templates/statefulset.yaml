@@ -8,6 +8,9 @@
 {{- if .Values.backup.logSeconds }}
 {{- fail "storage.perPod does not work with backup.logSeconds" }}
 {{- end }}
+{{- if not .Values.existingSecret }}
+{{- fail "storage.perPod needs existingSecret: the pods only answer each other with the same key, and tools that render the chart by themselves would make a new one each time" }}
+{{- end }}
 {{- else if and (gt (int .Values.replicas) 1) (not .Values.storage.existingClaim) (ne (include "grauri.accessMode" .) "ReadWriteMany") }}
 {{- fail "several replicas need storage.accessMode ReadWriteMany; use replicas: 1 for other storage" }}
 {{- end }}

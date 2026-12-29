@@ -55,7 +55,7 @@ With `GRAURI_GROUP` (Helm: `storage.perPod: true`, `replicas: 3`), every pod has
 | Pods | 1 or more | 3, 5 or 7 |
 | Storage | ReadWriteMany (NFS) for several pods | Any |
 | Survives the loss of | All pods but one, not of the volume | One of 3 pods with its volume, two of 5 |
-| Room | The data once | The data on every volume, and up to 320 MB for the common log |
+| Room | The data once | The data on every volume, up to 320 MB for the common log, and the data a second time while a pod gets everything anew |
 | A write waits for | One sync of the volume | A sync on most of the volumes, and the network between them |
 
 How it works:
@@ -67,6 +67,8 @@ How it works:
 - The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate.
 
 A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
+
+A pod that was away for so long that the common log does not reach back gets everything as well. Its old contents stay until the new ones are complete, so its volume needs room for both. If there is too little, its log says so, and it tries again every minute: make the volume larger, or replace it as above.
 
 - More or fewer pods: change `replicas` to 3, 5 or 7. New pods get everything first, and pods that are gone lose their vote. Remove two at a time, and only while all are running: until all pods know the new list, the missing ones count as failed, so writes can pause for half a minute.
 - Another API key: change the secret, then delete all pods at the same time. Pods with different keys do not understand each other, so a change of one pod after the other stops at the first one.
@@ -381,7 +383,7 @@ The leader stores the search index of collections with 10,000 points or more, an
 `grauri copy` moves collections with their settings, indexes, points and aliases between two servers, each of them Grauri or Qdrant:
 
 ```sh
-docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.13.0 copy http://qdrant:6333 http://grauri:6333
+docker run --rm -e TO_API_KEY=... ghcr.io/rzvn01/grauri:0.14.0 copy http://qdrant:6333 http://grauri:6333
 ```
 
 Collections that exist at the target are left alone unless `--continue` is given. The number of points is compared at the end. Stop changes at the source before the last run. `grauri copy` without arguments shows all options.
