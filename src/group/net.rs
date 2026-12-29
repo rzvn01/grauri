@@ -416,6 +416,13 @@ impl Stream for Channel {
     }
 }
 
+/// `GRAURI_GROUP_LATE_MS`, only for tests.
+fn late() -> Option<Duration> {
+    static GIVEN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_GROUP_LATE_MS").ok()?.parse().ok());
+    given.map(Duration::from_millis)
+}
+
 /// The way to one other member.
 pub struct Link {
     group: Arc<Group>,
@@ -478,6 +485,10 @@ impl RaftNetworkV2<Kind> for Link {
         let mut body = Vec::new();
         pack(&mut body, &json(&AppendHead { vote: q.vote, before: q.prev_log_id, commit: q.leader_commit }));
         q.entries.iter().for_each(|e| pack(&mut body, &log::encode(e)));
+        // For tests: entries come later than signs of life.
+        if let (false, Some(late)) = (q.entries.is_empty(), late()) {
+            tokio::time::sleep(late).await;
+        }
         // Large entries take a while, also on the disk of the other member.
         let time = o.soft_ttl() + Duration::from_millis(body.len() as u64 >> 13);
         let raw = self.group.send("append", self.to, &self.address(), body, time).await?;
@@ -528,12 +539,18 @@ impl RaftNetworkV2<Kind> for Link {
         let last = snapshot.meta.last_log_id.map_or(0, |i| i.index);
         let _copy = Copy::new(self.group.clone(), self.to, last);
         let transfer = group.send_contents(self.to, self.address(), meta, snapshot.snapshot, o.hard_ttl());
-        tokio::select! {
-            done = transfer => {
-                let raw = done.map_err(RPCError::from)?;
-                serde_json::from_slice(&raw)
-                    .map_err(|e| RPCError::from(Trouble::Broken(e.to_string())).into())
+        let work = async {
+            let done = transfer
+                .await
+                .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| Trouble::Broken(e.to_string())));
+            if done.is_err() {
+                // Every try costs the engine a look at all contents.
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
+            done.map_err(|e| RPCError::from(e).into())
+        };
+        tokio::select! {
+            done = work => done,
             closed = cancel => Err(closed.into()),
         }
     }
