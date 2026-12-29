@@ -215,18 +215,20 @@ Watch `grauri_memory_used_bytes`, which leaves out files that the system can dro
 
 ## Speed
 
-Measured on Kubernetes with NFS storage, 4 CPU cores, one million points of 384 dimensions, one client and 10 results per search. Times are the median seen by the client.
+One million points of 384 dimensions with four payload fields, 10 results per search, one client. Server on 4 threads of an Intel Core i7-1360P with a local disk, client on other threads of the same machine, version 0.16.0. Payload indexes were created before the points were loaded, and searches began when all points were indexed. Each cell has the median time seen by the client and how much of the true top 10 was found. Each server ran alone, with its default settings. The test is `tests/compat/million.py`, with `INDEX_FIRST=1`.
 
-| Search | Normal | Quantized | Found of the true top 10 |
+| Search | Grauri | Grauri, quantized | Qdrant 1.20.3 |
 | --- | --- | --- | --- |
-| No filter | 3.6 ms | 3.4 ms | 99.8 % or more |
-| Filter that matches 0.1 % | 1.7 ms | 1.8 ms | 100 % |
-| The same without a payload index | 172 ms | 229 ms | 100 % |
-| Filter that matches 1 % | 18 ms | 13 ms | 100 % |
-| Filter that matches 10 % | 20 ms | 17 ms | 99.8 % or more |
-| Filter that matches 50 % | 6.0 ms | 5.0 ms | 99.9 % |
+| No filter | 2.3 ms, 99.8 % | 2.1 ms, 98.8 % | 3.3 ms, 100 % |
+| Filter that matches 0.1 % | 1.3 ms, 100 % | 1.2 ms, 100 % | 1.5 ms, 100 % |
+| Range that matches 1 % | 4.2 ms, 100 % | 3.1 ms, 100 % | 3.7 ms, 90.7 % |
+| Filter that matches 10 % | 4.3 ms, 99.5 % | 3.8 ms, 99.8 % | 3.9 ms, 100 % |
+| Range that matches 50 % | 2.6 ms, 99.9 % | 2.4 ms, 99.8 % | 4.0 ms, 100 % |
+| The filters for 10 % and 50 % together | 7.7 ms, 99.6 % | 6.8 ms, 99.7 % | 4.0 ms, 99.0 % |
 
-Loading took about two minutes. The index was complete after 7 to 11 minutes; until then, searches are complete but slower. The process was ready 27 seconds after its pod was deleted.
+Without a payload index, the filter that matches 0.1 % takes 64 ms, and the one that matches 10 % takes 9 ms.
+
+Loading took two minutes in Grauri, with the index complete about five minutes after the start. The process used at most 2.0 GB, quantized 0.8 GB. Until the index is complete, searches find everything but are slower. On Kubernetes with NFS storage, a process with as many points was ready 27 seconds after its pod was deleted.
 
 After a start, the first searches of a quantized collection are slower, because original vectors are read from the cache directory for the first time. A local disk for `GRAURI_CACHE` helps.
 
