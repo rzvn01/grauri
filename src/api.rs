@@ -119,7 +119,7 @@ fn info(c: &Collection) -> Value {
         })
         .collect();
     let mut params = json!({
-        "vectors": or(&g["vectors"], json!({})), "shard_number": c.parts.len(), "replication_factor": 1,
+        "vectors": or(&g["vectors"], json!({})), "shard_number": c.divided(), "replication_factor": 1,
         "write_consistency_factor": 1, "on_disk_payload": payloads_on_disk(g)});
     if g["payload"].is_object() {
         params["payload"] = g["payload"].clone();
@@ -127,7 +127,8 @@ fn info(c: &Collection) -> Value {
     if !g["sparse_vectors"].is_null() {
         params["sparse_vectors"] = g["sparse_vectors"].clone();
     }
-    let failed = parts.payloads_failed().then(|| {
+    let state = parts.state();
+    let failed = state.payloads_failed.then(|| {
         "on_disk_payload: the cache directory cannot be written, so payloads are in memory".to_string()
     });
     let warnings: Vec<_> = ignored_settings(g, c.small.load(std::sync::atomic::Ordering::Relaxed))
@@ -137,7 +138,7 @@ fn info(c: &Collection) -> Value {
         .collect();
     json!({
         "status": "green", "optimizer_status": "ok", "warnings": warnings,
-        "points_count": total, "indexed_vectors_count": parts.indexed(), "segments_count": 1,
+        "points_count": total, "indexed_vectors_count": state.indexed, "segments_count": 1,
         "config": {
             "params": params,
             "hnsw_config": {"m": or(&g["hnsw_config"]["m"], json!(16)),

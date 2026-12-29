@@ -12,6 +12,7 @@ pub mod db;
 mod distance;
 pub mod engine;
 mod explain;
+pub mod far;
 pub mod filter;
 pub mod follow;
 mod formula;
@@ -42,5 +43,6 @@ mod text;
 pub mod token;
 mod trail;
 pub mod types;
+mod wire;
 
 pub use engine::{Engine, Error, Op, Options, Result};

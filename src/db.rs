@@ -3,6 +3,7 @@ use crate::accounts::{self, Accounts, Save};
 use crate::backup::Backup;
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
+use crate::far::{self, Cells, Far, Placed, HIDDEN};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
 use crate::filter::Filter;
 use crate::follow::Follower;
@@ -16,6 +17,7 @@ use crate::memory;
 use crate::parts::{self, part_of, Parts};
 use crate::stored;
 use crate::types::{check_depth, read_json, ApiError, ApiResult, Point, PointId, Vector};
+use crate::wire::{put_text, Wire};
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -39,7 +41,11 @@ pub struct Collection {
     pub config: RwLock<Value>,
     /// The points, see `parts`. Whoever takes several of these locks takes them at once and in
     /// this order. The locks of the collection come before them.
+    /// If they are in other cells (`placed`), a single one is here, without points.
     pub parts: Box<[RwLock<Inner>]>,
+    pub placed: Option<Arc<Placed>>,
+    /// This collection is one of so many parts of a collection in another cell.
+    share: usize,
     /// How often a vector name was added later. Points keep the vectors of names
     /// that were removed, so a name that returns is stored under a new version.
     versions: RwLock<BTreeMap<String, u64>>,
@@ -159,6 +165,8 @@ pub struct Db {
     early: Mutex<Early>,
     pub ha: Option<Arc<Ha>>,
     pub backup: OnceLock<Arc<Backup>>,
+    /// All cells, if collections can be divided over several.
+    pub cells: OnceLock<Arc<Cells>>,
     pub snapshots: PathBuf,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
@@ -366,9 +374,12 @@ impl Collection {
     fn new(meta: &Value, cache: &Path) -> ApiResult<Collection> {
         let (mut dense, sparse) = parse_config(&meta["config"], is_small(meta))?;
         dense.values_mut().for_each(|p| p.cache = cache.to_path_buf());
-        let number = parts::number(&meta["config"])?;
+        let placed = Placed::read(&meta["placed"]).map(Arc::new);
+        let share = meta["share"].as_u64().unwrap_or(0) as usize;
+        let alone = placed.is_some() || share > 0;
+        let number = if alone { 1 } else { parts::number(&meta["config"])? };
         let part = |_| {
-            let mut inner = Inner::new(&dense, &sparse).part(number);
+            let mut inner = Inner::new(&dense, &sparse).part(number.max(share));
             inner.keep_payloads(payload_cache(&meta["config"], cache));
             for (k, v) in meta["schema"].as_object().into_iter().flatten() {
                 inner.set_schema(k, Some(Field::new(v)?));
@@ -382,6 +393,8 @@ impl Collection {
             versions: RwLock::new(versions_of(meta)),
             small: AtomicBool::new(is_small(meta)),
             parts: parts?,
+            placed,
+            share,
             gate: Gate::default(),
             operations: AtomicU64::new(0),
             expected: AtomicUsize::new(0),
@@ -389,9 +402,22 @@ impl Collection {
         })
     }
 
-    /// All parts for one request that reads.
+    /// All parts for one request that reads, wherever they are.
     pub fn read(&self) -> Parts<'_> {
+        let link = self.placed.as_ref().and_then(|p| Some((p, p.link(None).ok()?)));
+        let Some((placed, cells)) = link else { return self.held() };
+        let rules = crate::rights::sent(&self.parts[0].read());
+        Parts::far(&self.parts[0], Far::all(cells, placed, rules))
+    }
+
+    /// The parts in this process.
+    pub fn held(&self) -> Parts<'_> {
         Parts::new(&self.parts)
+    }
+
+    /// Into how many parts it is divided.
+    pub fn divided(&self) -> usize {
+        self.placed.as_ref().map_or(self.parts.len(), |p| p.cells.len())
     }
 
     /// All parts for a change that has to become visible at once.
@@ -467,6 +493,12 @@ impl Collection {
         }
         if self.small.load(Ordering::Relaxed) {
             out["small"] = json!(true);
+        }
+        if let Some(placed) = &self.placed {
+            out["placed"] = placed.json();
+        }
+        if self.share > 0 {
+            out["share"] = json!(self.share);
         }
         serde_json::to_vec(&out).unwrap()
     }
@@ -681,6 +713,151 @@ pub struct Own {
     at: Vec<usize>,
 }
 
+impl Own {
+    fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.ids.is_empty() && self.vectors.is_empty()
+    }
+}
+
+/// Updates for parts in other cells.
+impl Update {
+    /// Finds the mistakes that do not depend on what is stored.
+    fn check(&self, inner: &Inner) -> ApiResult<()> {
+        let fits = |vectors: &[(String, Vector)]| inner.prepare(&mut vectors.to_vec());
+        let flat = |p: &Map<String, Value>| check_depth(&p.values().collect::<Vec<_>>());
+        match self {
+            Update::Upsert { points, .. } => {
+                points.iter().try_for_each(|p| fits(&p.vectors))?;
+                points.iter().try_for_each(|p| flat(&p.payload))
+            }
+            Update::SetVectors(list, _) => list.iter().try_for_each(|(_, v)| fits(v)),
+            Update::SetPayload { payload, at, .. } => {
+                at.as_deref().map_or(Ok(()), check_path)?;
+                flat(payload)
+            }
+            Update::DeletePayload(keys, _) => few(keys.len()),
+            Update::DeleteVectors(names, _) => {
+                few(names.len())?;
+                match names.iter().find(|n| !inner.has_vector_name(n)) {
+                    Some(n) => Err(bad(format!("Wrong input: Not existing vector name error: {n}"))),
+                    None => Ok(()),
+                }
+            }
+            Update::Delete(_) | Update::ClearPayload(_) => Ok(()),
+        }
+    }
+
+    /// Whether it names its points, instead of choosing them by a filter.
+    fn names_points(&self) -> bool {
+        match self {
+            Update::Upsert { .. } | Update::SetVectors(..) => true,
+            Update::Delete(to)
+            | Update::SetPayload { to, .. }
+            | Update::DeletePayload(_, to)
+            | Update::ClearPayload(to)
+            | Update::DeleteVectors(_, to) => matches!(to, Selector::Ids(_)),
+        }
+    }
+
+    /// The update for one part, with the points that are its own.
+    fn put_for(&self, own: &Own, out: &mut Vec<u8>) {
+        let filter = |f: &Option<Filter>, out: &mut Vec<u8>| f.as_ref().map(|f| f.sent().clone()).put(out);
+        let select = |to: &Selector, out: &mut Vec<u8>| match to {
+            Selector::Ids(_) => {
+                false.put(out);
+                own.ids.put(out);
+            }
+            Selector::Filter(f) => {
+                true.put(out);
+                f.sent().put(out);
+            }
+        };
+        match self {
+            Update::Upsert { mode, only, .. } => {
+                let mode = match mode {
+                    Mode::Upsert => 0u8,
+                    Mode::InsertOnly => 1,
+                    Mode::UpdateOnly => 2,
+                };
+                (0u8, mode).put(out);
+                own.points.len().put(out);
+                for p in &own.points {
+                    p.id.put(out);
+                    p.payload.put(out);
+                    p.vectors.put(out);
+                }
+                filter(only, out);
+            }
+            Update::Delete(to) => {
+                1u8.put(out);
+                select(to, out);
+            }
+            Update::SetPayload { payload, at, replace, to } => {
+                2u8.put(out);
+                payload.put(out);
+                at.put(out);
+                replace.put(out);
+                select(to, out);
+            }
+            Update::DeletePayload(keys, to) => {
+                3u8.put(out);
+                keys.put(out);
+                select(to, out);
+            }
+            Update::ClearPayload(to) => {
+                4u8.put(out);
+                select(to, out);
+            }
+            Update::SetVectors(_, only) => {
+                5u8.put(out);
+                own.vectors.put(out);
+                filter(only, out);
+            }
+            Update::DeleteVectors(names, to) => {
+                6u8.put(out);
+                names.put(out);
+                select(to, out);
+            }
+        }
+    }
+
+    pub fn read(b: &mut &[u8]) -> Option<Update> {
+        let parse = |v: &Value| Filter::parse(Some(v)).ok()?;
+        let filter = |b: &mut &[u8]| match Option::<Value>::read(b)? {
+            None => Some(None),
+            Some(v) => parse(&v).map(Some),
+        };
+        let select = |b: &mut &[u8]| match bool::read(b)? {
+            false => Some(Selector::Ids(Vec::read(b)?)),
+            true => parse(&Value::read(b)?).map(Selector::Filter),
+        };
+        Some(match u8::read(b)? {
+            0 => {
+                let mode = match u8::read(b)? {
+                    0 => Mode::Upsert,
+                    1 => Mode::InsertOnly,
+                    2 => Mode::UpdateOnly,
+                    _ => return None,
+                };
+                let n = usize::read(b)?;
+                let one = |_| Some(Point { id: Wire::read(b)?, payload: Wire::read(b)?, vectors: Wire::read(b)? });
+                let points = (0..n).map(one).collect::<Option<_>>()?;
+                Update::Upsert { points, mode, only: filter(b)? }
+            }
+            1 => Update::Delete(select(b)?),
+            2 => {
+                let (payload, at, replace) = Wire::read(b)?;
+                Update::SetPayload { payload, at, replace, to: select(b)? }
+            }
+            3 => Update::DeletePayload(Vec::read(b)?, select(b)?),
+            4 => Update::ClearPayload(select(b)?),
+            5 => Update::SetVectors(Vec::read(b)?, filter(b)?),
+            6 => Update::DeleteVectors(Vec::read(b)?, select(b)?),
+            _ => return None,
+        })
+    }
+}
+
 impl Update {
     /// Whether the result is the same whatever is stored now.
     fn is_plain(&self) -> bool {
@@ -865,6 +1042,7 @@ impl Db {
             early: Mutex::default(),
             ha,
             backup: OnceLock::new(),
+            cells: OnceLock::new(),
             snapshots: dir.join("snapshots"),
             cache,
             collections: RwLock::default(),
@@ -1456,7 +1634,7 @@ impl Db {
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.collections.read().keys().cloned().collect()
+        self.collections.read().keys().filter(|n| !n.starts_with(HIDDEN)).cloned().collect()
     }
 
     pub fn aliases(&self) -> BTreeMap<String, String> {
@@ -1473,22 +1651,76 @@ impl Db {
     /// Only to compare collections: whoever reads points needs `get`.
     pub fn find(&self, name: &str) -> ApiResult<Arc<Collection>> {
         let real = self.aliases.read().get(name).cloned().unwrap_or_else(|| name.to_string());
-        let found = self.collections.read().get(&real).cloned();
-        found.ok_or_else(|| ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")))
+        let found = self.collections.read().get(&real).filter(|_| !real.starts_with(HIDDEN)).cloned();
+        let c = found
+            .ok_or_else(|| ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")))?;
+        if let Some(placed) = &c.placed {
+            placed.link(self.cells.get())?;
+        }
+        Ok(c)
+    }
+
+    /// A part of a collection of another cell.
+    pub fn hidden(&self, name: &str) -> ApiResult<Arc<Collection>> {
+        let found = self.collections.read().get(name).filter(|_| name.starts_with(HIDDEN)).cloned();
+        found.ok_or_else(|| ApiError::NotFound(format!("Not found: there is no `{name}` in this cell")))
+    }
+
+    /// Asks the same change of every part in other cells, all at the same time.
+    fn tell(&self, placed: &Placed, what: u8, put: impl Fn(usize, &mut Vec<u8>) + Sync) -> ApiResult<()> {
+        let cells = placed.link(self.cells.get())?;
+        let one = |i| cells.ask::<()>(placed, i, what, &[], |q| put(i, q));
+        crate::limits::beside(placed.cells.len(), one).into_iter().collect()
     }
 
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
         check_name(name)?;
         check_depth(&[&config])?;
         check_payload_settings(&config)?;
+        let parts = config["shard_number"].as_u64().filter(|n| *n > 1);
+        let (Some(parts), Some(cells)) = (parts, self.cells.get()) else {
+            return self.make(name, json!({"config": config}));
+        };
+        let taken = || self.collections.read().contains_key(name) || self.aliases.read().contains_key(name);
+        if taken() {
+            return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
+        }
+        if parts > parts::MOST as u64 {
+            return Err(bad(format!("`shard_number` may be at most {}, not {parts}", parts::MOST)));
+        }
+        // Mistakes in the settings are found before anything is made.
+        parse_config(&config, true)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let placed = Placed::new(id, cells.choose(parts as usize));
+        let made = self
+            .tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q))
+            .and_then(|()| self.make(name, json!({"config": config, "placed": placed.json()})));
+        if made.is_err() {
+            let _ = self.tell(&placed, far::DELETE, |_, _| {});
+        }
+        made
+    }
+
+    /// Makes a part of a collection of another cell. It may be there already.
+    pub(crate) fn create_part(&self, name: &str, config: Value, share: usize) -> ApiResult<()> {
+        if !name.starts_with(HIDDEN) || share == 0 {
+            return Err(bad("this is not the name of a part"));
+        }
+        if self.hidden(name).is_ok() {
+            return Ok(());
+        }
+        self.make(name, json!({"config": config, "share": share}))
+    }
+
+    fn make(&self, name: &str, mut meta: Value) -> ApiResult<()> {
         let mut last = self.admin.lock();
         if self.collections.read().contains_key(name) || self.aliases.read().contains_key(name) {
             return Err(ApiError::Conflict(format!("Wrong input: Collection `{name}` already exists!")));
         }
-        let c = Collection::new(
-            &json!({"number": *last + 1, "config": config, "schema": {}, "small": true}),
-            &self.cache,
-        )?;
+        meta["number"] = json!(*last + 1);
+        meta["schema"] = json!({});
+        meta["small"] = json!(true);
+        let c = Collection::new(&meta, &self.cache)?;
         let _kept = self.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
         *last += 1;
         self.collections.write().insert(name.to_string(), Arc::new(c));
@@ -1498,11 +1730,19 @@ impl Db {
     /// Stores new settings, unless they cannot be carried out. The index is built again if they
     /// concern it.
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
-        let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
         check_payload_settings(new)?;
-        let turn = self.turn();
         let c = self.get(name)?;
-        let _changes = self.lock(&c, name)?;
+        let _one = c.placed.as_ref().map(|p| p.settings.lock());
+        if let Some(placed) = &c.placed {
+            self.tell(placed, far::SETTINGS, |_, q| new.put(q))?;
+        }
+        self.change_settings_of(&c, name, new)
+    }
+
+    pub(crate) fn change_settings_of(&self, c: &Arc<Collection>, name: &str, new: &Value) -> ApiResult<()> {
+        let turn = self.turn();
+        let _changes = self.lock(c, name)?;
+        let real = self.name_of(c)?;
         let old = c.config.read().clone();
         let mut config = old.clone();
         for (k, v) in new.as_object().into_iter().flatten().filter(|(k, v)| !v.is_null() && *k != "vectors") {
@@ -1563,6 +1803,24 @@ impl Db {
 
     /// Existing points have no vector under the new name.
     pub fn add_vector(&self, name: &str, vector: &str, spec: &Value) -> ApiResult<u64> {
+        let c = self.get(name)?;
+        let _one = c.placed.as_ref().map(|p| p.settings.lock());
+        if let Some(placed) = &c.placed {
+            self.tell(placed, far::ADD_VECTOR, |_, q| {
+                put_text(vector, q);
+                spec.put(q);
+            })?;
+        }
+        self.add_vector_to(&c, name, vector, spec)
+    }
+
+    pub(crate) fn add_vector_to(
+        &self,
+        c: &Arc<Collection>,
+        name: &str,
+        vector: &str,
+        spec: &Value,
+    ) -> ApiResult<u64> {
         let odd = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
         if vector.len() > 200 || vector.contains(odd) || [".", ".."].contains(&vector) {
             return Err(bad(format!("invalid vector name `{vector}`")));
@@ -1575,7 +1833,7 @@ impl Db {
         let keys = ["size", "distance", "datatype", "multivector_config", "modifier"];
         let given: Map<String, Value> =
             given.clone().into_iter().filter(|(k, v)| keys.contains(&k.as_str()) && !v.is_null()).collect();
-        self.change_vectors(name, |config, versions| {
+        self.change_vectors(c, name, |config, versions| {
             if config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
                 config["vectors"] = json!({"": config["vectors"]});
             }
@@ -1598,7 +1856,21 @@ impl Db {
     }
 
     pub fn remove_vector(&self, name: &str, vector: &str) -> ApiResult<u64> {
-        self.change_vectors(name, |config, _| {
+        let c = self.get(name)?;
+        let _one = c.placed.as_ref().map(|p| p.settings.lock());
+        if let Some(placed) = &c.placed {
+            self.tell(placed, far::REMOVE_VECTOR, |_, q| put_text(vector, q))?;
+        }
+        self.remove_vector_from(&c, name, vector)
+    }
+
+    pub(crate) fn remove_vector_from(
+        &self,
+        c: &Arc<Collection>,
+        name: &str,
+        vector: &str,
+    ) -> ApiResult<u64> {
+        self.change_vectors(c, name, |config, _| {
             if vector.is_empty() && config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
                 config["vectors"] = json!({});
                 return Ok(true);
@@ -1611,13 +1883,13 @@ impl Db {
     /// `edit` returns false if nothing changes.
     fn change_vectors(
         &self,
+        c: &Arc<Collection>,
         name: &str,
         edit: impl FnOnce(&mut Value, &mut BTreeMap<String, u64>) -> ApiResult<bool>,
     ) -> ApiResult<u64> {
         let turn = self.turn();
-        let c = self.get(name)?;
-        let _changes = self.lock(&c, name)?;
-        let real = self.name_of(&c)?;
+        let _changes = self.lock(c, name)?;
+        let real = self.name_of(c)?;
         let old = (c.config.read().clone(), c.versions.read().clone());
         let (mut config, mut versions) = old.clone();
         if edit(&mut config, &mut versions)? {
@@ -1635,6 +1907,21 @@ impl Db {
     }
 
     pub fn delete(&self, name: &str) -> ApiResult<bool> {
+        if name.starts_with(HIDDEN) {
+            return Ok(false);
+        }
+        let placed = self.find(name).ok().and_then(|c| c.placed.clone());
+        let done = self.remove(name)?;
+        if let Some(placed) = placed.filter(|_| done) {
+            // Nobody finds them any more. What cannot be removed now is removed later.
+            if let Err(e) = self.tell(&placed, far::DELETE, |_, _| {}) {
+                eprintln!("parts of the deleted collection `{name}` are still there: {e:?}");
+            }
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn remove(&self, name: &str) -> ApiResult<bool> {
         let _admin = self.admin.lock();
         let Some(c) = self.collections.read().get(name).cloned() else {
             return Ok(false);
@@ -1642,7 +1929,9 @@ impl Db {
         let quiet = c.gate.quiet();
         let mut aliases = self.aliases.read().clone();
         for old in aliases.iter().filter(|(_, to)| *to == name).map(|(a, _)| a.as_str()).chain([name]) {
-            crate::snapshot::detach(self, old)?;
+            if !old.starts_with(HIDDEN) {
+                crate::snapshot::detach(self, old)?;
+            }
         }
         aliases.retain(|_, to| to != name);
         let mut ops = c.deletions();
@@ -1863,7 +2152,7 @@ impl Db {
             if let Some(x) = a.get("create_alias") {
                 let (to, name) = (text(&x["collection_name"])?, text(&x["alias_name"])?);
                 let all = self.collections.read();
-                if !all.contains_key(&to) {
+                if !all.contains_key(&to) || to.starts_with(HIDDEN) {
                     return Err(ApiError::NotFound(format!("Not found: Collection `{to}` doesn't exist!")));
                 }
                 if all.contains_key(&name) {
@@ -1897,11 +2186,28 @@ impl Db {
         check_path(field)?;
         check_depth(&spec.into_iter().collect::<Vec<_>>())?;
         spec.map(Field::new).transpose()?;
-        let turn = if spec.is_some() { self.turn() } else { None };
         let c = self.get(name)?;
-        let _changes = self.lock(&c, name)?;
-        let real = self.name_of(&c)?;
-        let more = if spec.is_some() { c.read().slots() * 64 } else { 0 };
+        let _one = c.placed.as_ref().map(|p| p.settings.lock());
+        if let Some(placed) = &c.placed {
+            self.tell(placed, far::SCHEMA, |_, q| {
+                put_text(field, q);
+                spec.cloned().put(q);
+            })?;
+        }
+        self.set_schema_of(&c, name, field, spec)
+    }
+
+    pub(crate) fn set_schema_of(
+        &self,
+        c: &Arc<Collection>,
+        name: &str,
+        field: &str,
+        spec: Option<&Value>,
+    ) -> ApiResult<u64> {
+        let turn = if spec.is_some() { self.turn() } else { None };
+        let _changes = self.lock(c, name)?;
+        let real = self.name_of(c)?;
+        let more = if spec.is_some() { c.held().slots() * 64 } else { 0 };
         let _claim = self.claim(turn, more, more)?;
         // Searches go on while the index is built. Changes wait for the lock above.
         let build = |part: &RwLock<Inner>| -> ApiResult<_> {
@@ -1951,7 +2257,61 @@ impl Db {
     /// do that at the next leader. Otherwise the client has to look whether it was carried out.
     fn update_or_ask_again(&self, name: &str, update: Update, again: bool) -> ApiResult<u64> {
         let c = self.get(name)?;
-        let entry = self.enter(&c, name)?;
+        match &c.placed {
+            Some(placed) => self.update_far(&c, placed, name, update, again),
+            None => self.update_here(&c, name, update, again),
+        }
+    }
+
+    /// A change of a part, sent by the cell that has the collection.
+    pub(crate) fn change_part(&self, name: &str, update: Update, again: bool) -> ApiResult<u64> {
+        self.update_here(&*self.hidden(name)?, name, update, again)
+    }
+
+    /// Sends each part its own points. The parts store them independently of each other, so after
+    /// an error some may have them. Mistakes in the request are found before that.
+    fn update_far(
+        &self,
+        c: &Collection,
+        placed: &Placed,
+        name: &str,
+        mut update: Update,
+        again: bool,
+    ) -> ApiResult<u64> {
+        if c.gate.is_closed() {
+            return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")));
+        }
+        update.check(&c.parts[0].read())?;
+        if let Update::SetVectors(list, _) = &update {
+            let ids: Vec<PointId> = list.iter().map(|p| p.0).collect();
+            let missing = c.read().find(&ids).iter().position(Option::is_none);
+            if let Some(i) = missing {
+                let m = format!("Not found: No point with id {} found", ids[i].json());
+                return Err(ApiError::NotFound(m));
+            }
+        }
+        let own = update.split(placed.cells.len());
+        let asked: Vec<usize> = (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
+        let cells = placed.link(self.cells.get())?;
+        let one = |n: usize| {
+            cells.ask::<()>(placed, asked[n], far::CHANGE, &[], |q| {
+                update.put_for(&own[asked[n]], q);
+                again.put(q);
+            })
+        };
+        let done = crate::limits::beside(asked.len(), one);
+        let some = done.iter().any(Result::is_ok);
+        done.into_iter().collect::<ApiResult<()>>().map_err(|e| match e {
+            ApiError::Outside(m) if some => {
+                ApiError::Outside(format!("{m}. Other parts of the collection have stored their points"))
+            }
+            e => e,
+        })?;
+        Ok(c.operations.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn update_here(&self, c: &Collection, name: &str, update: Update, again: bool) -> ApiResult<u64> {
+        let entry = self.enter(c, name)?;
         if !update.is_plain() {
             // It would be worked out from points that others are about to replace.
             entry.settle();
@@ -1961,7 +2321,7 @@ impl Db {
             update,
             Update::DeletePayload(..) | Update::ClearPayload(_) | Update::DeleteVectors(..)
         );
-        let changes = c.read().changes(update)?;
+        let changes = c.held().changes(update)?;
         for x in changes.iter().flatten() {
             if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
                 check_depth(&p.payload.values().collect::<Vec<_>>())?;

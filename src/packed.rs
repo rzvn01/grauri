@@ -95,6 +95,11 @@ pub fn pack(o: &Map<String, Value>) -> Vec<u8> {
     out
 }
 
+/// Any value, to be read with `View::new`.
+pub fn pack_value(out: &mut Vec<u8>, v: &Value) {
+    put(out, v);
+}
+
 fn number(b: &[u8]) -> (u64, &[u8]) {
     let (mut n, mut shift) = (0, 0);
     for (i, x) in b.iter().enumerate() {
@@ -156,7 +161,7 @@ impl<'a> Iterator for Items<'a> {
 }
 
 impl<'a> View<'a> {
-    /// `raw` has to come from `pack`.
+    /// `raw` has to come from `pack` or `pack_value`.
     pub fn new(raw: &'a [u8]) -> View<'a> {
         View(raw)
     }

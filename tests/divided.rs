@@ -1,13 +1,27 @@
 //! A collection in several parts answers every request like an undivided one.
 use grauri::access::Access;
 use grauri::db::Db;
+use grauri::far::Cells;
 use grauri::{api, limits};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::{Arc, Once};
 
-/// The first one is undivided, the others have so many parts.
-const PARTS: [usize; 4] = [1, 2, 3, 8];
+/// The first one is undivided, the others have so many parts. The parts of the last ones are
+/// collections of their own, and everything goes to them as if they were in other cells.
+const PARTS: [(usize, bool); 6] = [(1, false), (2, false), (3, false), (8, false), (3, true), (8, true)];
+
+fn open(dir: &Path, far: bool) -> Arc<Db> {
+    if far {
+        // Rules for documents are read together with everything else.
+        grauri::filter::KEEP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let db = Db::open(dir).unwrap();
+    if far {
+        let _ = db.cells.set(Cells::here(&db, 3));
+    }
+    db
+}
 
 struct Random(u64);
 
@@ -58,18 +72,19 @@ impl Same {
     fn new() -> Same {
         divide();
         let dirs: Vec<_> = PARTS.iter().map(|_| tempfile::tempdir().unwrap()).collect();
-        let all = dirs.iter().map(|d| Db::open(d.path()).unwrap()).collect();
+        let all = dirs.iter().zip(PARTS).map(|(d, p)| open(d.path(), p.1)).collect();
         Same { dirs, all, asked: 0, errors: 0 }
     }
 
     fn create(&mut self, name: &str, config: Value) {
-        for (db, n) in self.all.iter().zip(PARTS) {
+        for (db, (n, far)) in self.all.iter().zip(PARTS) {
             let mut config = config.clone();
             if n > 1 {
                 config["shard_number"] = json!(n);
             }
             assert_eq!(ask(db, &Access::Full, "PUT", &format!("collections/{name}"), &config), "true");
-            assert_eq!(db.get(name).unwrap().parts.len(), n);
+            let c = db.get(name).unwrap();
+            assert_eq!((c.divided(), c.parts.len() < n), (n, far));
         }
     }
 
@@ -83,7 +98,7 @@ impl Same {
         let right = ask(&self.all[0], who(0), method, path, &body);
         for (i, n) in PARTS.iter().enumerate().skip(1) {
             let got = ask(&self.all[i], who(i), method, path, &body);
-            assert_eq!(got, right, "{n} parts: {method} {path} {body}");
+            assert_eq!(got, right, "{n:?} parts: {method} {path} {body}");
         }
         self.asked += 1;
         self.errors += usize::from(!right.starts_with(['{', '[', 't', 'f']));
@@ -93,7 +108,7 @@ impl Same {
     /// Slots are in the order of the ids after a start, and equal scores in that of the slots.
     fn restart(&mut self) {
         self.all.clear();
-        self.all = self.dirs.iter().map(|d| Db::open(d.path()).unwrap()).collect();
+        self.all = self.dirs.iter().zip(PARTS).map(|(d, p)| open(d.path(), p.1)).collect();
     }
 }
 
@@ -720,7 +735,7 @@ fn parts_keep_their_indexes() {
             (from..from + 1000).map(|i| json!({"id": i, "vector": near(&mut r)})).collect();
         send(&db, "PUT", "collections/c/points", json!({"points": list}));
     }
-    let indexed = |db: &Db| db.get("c").unwrap().read().indexed();
+    let indexed = |db: &Db| db.get("c").unwrap().read().state().indexed;
     wait("the parts are indexed", &|| indexed(&db) == 12_000 && files(dir.path()).len() == 3);
     let recall = |db: &Db, r: &mut Random| {
         let mut found = 0;

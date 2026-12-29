@@ -10,6 +10,7 @@ pub use crate::parts::Scored;
 use crate::parts::{Blend, Candidates, Key, Order, Parts, Pending, Scope, Search, What, SCORED, TOGETHER};
 use crate::text;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
+use crate::wire::Wire;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,16 @@ fn no(v: &Value, keys: &[&str]) -> ApiResult<()> {
 pub struct Shape {
     payload: Value,
     vector: Value,
+}
+
+impl Wire for Shape {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.payload.put(out);
+        self.vector.put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<Shape> {
+        Some(Shape { payload: Wire::read(b)?, vector: Wire::read(b)? })
+    }
 }
 
 impl Shape {
@@ -545,7 +556,7 @@ impl<'a> Request<'a> {
                     .cloned()
                     .unwrap_or_else(crate::formula::no_defaults);
                 let Some(of) = &among else { return Err(bad("a formula needs at least one prefetch")) };
-                parts.formula(&expr, &defaults, &scope, of)?
+                parts.formula((&expr, &o["formula"]), &defaults, &scope, of)?
             }
             Value::Object(o) if o.contains_key("text") && !text::is_document(query) => {
                 let t = &o["text"];

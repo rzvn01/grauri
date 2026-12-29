@@ -21,6 +21,15 @@ pub struct Filter {
     min_should: Option<(Vec<Cond>, usize)>,
     /// Slots that were looked at before, for the parts where that was done.
     pub known: Vec<Arc<Known>>,
+    /// The filter as it was sent, for parts in other cells. Only kept if there are any.
+    sent: Option<Value>,
+}
+
+/// Whether filters are kept as they were sent.
+pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn kept(v: impl FnOnce() -> Value) -> Option<Value> {
+    KEEP.load(std::sync::atomic::Ordering::Relaxed).then(v)
 }
 
 /// The slots that passed a filter at some moment.
@@ -148,7 +157,8 @@ pub fn hash(id: PointId) -> u64 {
 
 impl Filter {
     pub fn parse_condition(v: &Value) -> ApiResult<Filter> {
-        Ok(Filter { must: vec![Cond::parse(v)?], ..Filter::default() })
+        let sent = kept(|| serde_json::json!({ "must": [v] }));
+        Ok(Filter { must: vec![Cond::parse(v)?], sent, ..Filter::default() })
     }
 
     pub fn parse(v: Option<&Value>) -> ApiResult<Option<Filter>> {
@@ -158,6 +168,7 @@ impl Filter {
                 let mut f = Self::parse_one(v)?;
                 let known = PREPARED.with_borrow(|all| Some(all.iter().find(|p| p.0 == *v)?.1.clone()));
                 f.known = known.unwrap_or_default();
+                f.sent = kept(|| v.clone());
                 Ok(Some(f))
             }
         }
@@ -185,8 +196,12 @@ impl Filter {
             should: list(obj.get("should"))?,
             must_not: list(obj.get("must_not"))?,
             min_should,
-            known: Vec::new(),
+            ..Filter::default()
         })
+    }
+
+    pub fn sent(&self) -> &Value {
+        self.sent.as_ref().expect("filters are kept as soon as there are other cells")
     }
 
     /// Whether any condition looks at the payload.

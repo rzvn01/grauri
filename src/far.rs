@@ -1,0 +1,879 @@
+//! Parts of a collection in other cells. A cell is a complete Grauri. A part is an ordinary
+//! collection there with a name that no client can use, so storing it, taking it over and backing
+//! it up work as always. The first cell is the front: clients talk to it, and it knows all
+//! collections.
+//!
+//! `Far` is the side that asks, for one part and one request. `answer` is the other side.
+use crate::collection::{prepare, Inner, Later, SearchParams};
+use crate::db::{Collection, Db, Update};
+use crate::engine::Error;
+use crate::explain::Sent;
+use crate::filter::Filter;
+use crate::formula::Expr;
+use crate::limits;
+use crate::parts::{Blend, Counts, Facets, Given, Order, Part, Scope, Search, State, Tally, What};
+use crate::query::Shape;
+use crate::rights;
+use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
+use crate::wire::{put_all, put_text, Wire};
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+/// Of the messages. A cell answers only the version that it knows.
+const VERSION: u8 = 1;
+
+/// Where the parts of a collection are. This is stored with its settings.
+pub struct Placed {
+    /// Different for every collection that was ever made, also if the name is the same.
+    pub id: String,
+    /// The cell of each part, by its place in the list of cells.
+    pub cells: Vec<usize>,
+    /// What each part said last about its size.
+    slots: Vec<AtomicUsize>,
+    /// Held by whoever changes the settings of all parts.
+    pub settings: Mutex<()>,
+    /// The way there. Known as soon as somebody asks for the collection.
+    link: OnceLock<Arc<Cells>>,
+}
+
+impl Placed {
+    pub fn new(id: String, cells: Vec<usize>) -> Placed {
+        let slots = cells.iter().map(|_| AtomicUsize::new(0)).collect();
+        Placed { id, cells, slots, settings: Mutex::new(()), link: OnceLock::new() }
+    }
+
+    /// All cells. `known` are those that this server was started with.
+    pub fn link(&self, known: Option<&Arc<Cells>>) -> ApiResult<&Arc<Cells>> {
+        if let (None, Some(cells)) = (self.link.get(), known) {
+            let _ = self.link.set(cells.clone());
+        }
+        let missing = "the parts of this collection are in other cells, and this server does not know them";
+        self.link.get().ok_or_else(|| ApiError::Outside(missing.into()))
+    }
+
+    /// Clients cannot use names with a `/`.
+    pub fn name(&self, part: usize) -> String {
+        format!("{HIDDEN}{}/{part}", self.id)
+    }
+
+    pub fn json(&self) -> Value {
+        json!({"id": self.id, "cells": self.cells})
+    }
+
+    pub fn read(v: &Value) -> Option<Placed> {
+        let cells = v["cells"].as_array()?.iter().map(|c| Some(c.as_u64()? as usize));
+        Some(Placed::new(v["id"].as_str()?.into(), cells.collect::<Option<_>>()?))
+    }
+}
+
+pub const HIDDEN: &str = "part/";
+
+enum Place {
+    /// This process.
+    Here,
+}
+
+/// All cells, the front first.
+pub struct Cells {
+    db: Weak<Db>,
+    places: Vec<Place>,
+}
+
+impl Cells {
+    /// So many cells that are all this process, for tests.
+    pub fn here(db: &Arc<Db>, n: usize) -> Arc<Cells> {
+        crate::filter::KEEP.store(true, Ordering::Relaxed);
+        Arc::new(Cells { db: Arc::downgrade(db), places: (0..n).map(|_| Place::Here).collect() })
+    }
+
+    /// The cells for so many parts of a new collection.
+    pub fn choose(&self, parts: usize) -> Vec<usize> {
+        (0..parts).map(|i| i % self.places.len()).collect()
+    }
+
+    fn send(&self, cell: usize, question: Vec<u8>) -> ApiResult<Vec<u8>> {
+        let place = self.places.get(cell);
+        match place.ok_or_else(|| ApiError::Outside(format!("cell {cell} is not in the list of cells")))? {
+            Place::Here => {
+                let db = self.db.upgrade().ok_or(ApiError::Standby)?;
+                // What belongs to a request belongs to its thread.
+                let work = || std::thread::scope(|s| s.spawn(|| answer(&db, &question)).join());
+                Ok(work().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            }
+        }
+    }
+
+    /// Asks for one part. `put` adds what the question needs besides its kind.
+    pub fn ask<T: Wire>(
+        &self,
+        placed: &Placed,
+        part: usize,
+        what: u8,
+        rules: &[Value],
+        put: impl FnOnce(&mut Vec<u8>),
+    ) -> ApiResult<T> {
+        let left = limits::left();
+        let mut q = vec![VERSION];
+        placed.name(part).put(&mut q);
+        put_all(rules, &mut q);
+        left.map(|t| t.as_millis() as u64).put(&mut q);
+        q.push(what);
+        put(&mut q);
+        let _question = limits::borrow(q.len());
+        let raw = self.send(placed.cells[part], q)?;
+        let _answer = limits::borrow(raw.len());
+        let b = &mut &raw[..];
+        let unread = || ApiError::Outside(format!("cell {} gave an answer of another version", placed.cells[part]));
+        let (spent, slots) = <(usize, usize)>::read(b).ok_or_else(unread)?;
+        placed.slots[part].store(slots, Ordering::Relaxed);
+        // It counts as if the work had been done here.
+        limits::spend(spent);
+        match bool::read(b).ok_or_else(unread)? {
+            true => T::read(b).ok_or_else(unread),
+            false => Err(ApiError::read(b).ok_or_else(unread)?),
+        }
+    }
+}
+
+const STATE: u8 = 1;
+const COUNT: u8 = 2;
+const FIND: u8 = 3;
+const SCAN: u8 = 4;
+const SAMPLE: u8 = 5;
+const ORDERED: u8 = 6;
+const COUNTS: u8 = 7;
+const BEST: u8 = 8;
+const TALLY: u8 = 9;
+const FORMULA: u8 = 10;
+const VECTORS: u8 = 11;
+const VALUES: u8 = 12;
+const POINTS: u8 = 13;
+const FACET: u8 = 14;
+const FAILED: u8 = 15;
+/// From here on, something changes.
+pub const CHANGE: u8 = 64;
+pub const CREATE: u8 = 65;
+pub const DELETE: u8 = 66;
+pub const SCHEMA: u8 = 67;
+pub const SETTINGS: u8 = 68;
+pub const ADD_VECTOR: u8 = 69;
+pub const REMOVE_VECTOR: u8 = 70;
+
+// ---------- the side that asks ----------
+
+/// Ids by the numbers that this side gave them.
+#[derive(Default)]
+struct Names {
+    ids: Vec<PointId>,
+    numbers: HashMap<PointId, u32>,
+}
+
+/// One part for one request.
+pub struct Far {
+    cells: Arc<Cells>,
+    placed: Arc<Placed>,
+    part: usize,
+    /// The rules for documents that apply to the request.
+    rules: Arc<Vec<Value>>,
+    names: RwLock<Names>,
+}
+
+impl Far {
+    /// All parts of a collection.
+    pub fn all(cells: &Arc<Cells>, placed: &Arc<Placed>, rules: Vec<Value>) -> Vec<Far> {
+        let rules = Arc::new(rules);
+        let one = |part| Far {
+            cells: cells.clone(),
+            placed: placed.clone(),
+            part,
+            rules: rules.clone(),
+            names: RwLock::default(),
+        };
+        (0..placed.cells.len()).map(one).collect()
+    }
+
+    fn ask<T: Wire>(&self, what: u8, put: impl FnOnce(&mut Vec<u8>)) -> ApiResult<T> {
+        self.cells.ask(&self.placed, self.part, what, &self.rules, put)
+    }
+
+    /// For calls that cannot fail in this process. The request ends with the error.
+    fn get<T: Wire>(&self, what: u8, put: impl FnOnce(&mut Vec<u8>)) -> T {
+        self.ask(what, put).unwrap_or_else(|e| limits::fail(e))
+    }
+
+    fn number(&self, ids: impl IntoIterator<Item = PointId>) -> Vec<u32> {
+        let names = &mut *self.names.write();
+        let one = |id| {
+            *names.numbers.entry(id).or_insert_with(|| {
+                names.ids.push(id);
+                names.ids.len() as u32 - 1
+            })
+        };
+        ids.into_iter().map(one).collect()
+    }
+
+    fn ids(&self, slots: &[u32]) -> Vec<PointId> {
+        let names = self.names.read();
+        slots.iter().map(|s| names.ids[*s as usize]).collect()
+    }
+
+    fn named<T>(&self, found: Vec<(PointId, T)>) -> Vec<(u32, T)> {
+        let (ids, rest): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        self.number(ids).into_iter().zip(rest).collect()
+    }
+
+    fn put_scope(&self, scope: &Scope<u32>, out: &mut Vec<u8>) {
+        put_filters(scope.filters, out);
+        put_all(&scope.without.iter().copied().collect::<Vec<_>>(), out);
+        scope.among.map(|a| self.ids(a)).put(out);
+    }
+}
+
+fn put_filters(all: Option<&[&Filter]>, out: &mut Vec<u8>) {
+    all.is_some().put(out);
+    let all = all.unwrap_or(&[]);
+    all.len().put(out);
+    all.iter().for_each(|f| f.sent().put(out));
+}
+
+fn put_filter(f: Option<&Filter>, out: &mut Vec<u8>) {
+    f.is_some().put(out);
+    f.into_iter().for_each(|f| f.sent().put(out));
+}
+
+impl Part for Far {
+    fn state(&self) -> State {
+        self.get(STATE, |_| {})
+    }
+
+    /// Only decides how to search, so what the part said last is good enough.
+    fn slots(&self) -> usize {
+        match self.placed.slots[self.part].load(Ordering::Relaxed) {
+            0 => self.state().slots,
+            n => n,
+        }
+    }
+
+    fn count(&self, filter: Option<&Filter>) -> usize {
+        self.get(COUNT, |q| put_filter(filter, q))
+    }
+
+    fn id(&self, slot: u32) -> PointId {
+        self.names.read().ids[slot as usize]
+    }
+
+    fn find(&self, ids: &[PointId]) -> Vec<Option<u32>> {
+        let found: Vec<bool> = self.get(FIND, |q| put_all(ids, q));
+        let one = |(id, found): (&PointId, bool)| found.then(|| self.number([*id])[0]);
+        ids.iter().zip(found).map(one).collect()
+    }
+
+    fn scan(&self, from: Option<PointId>, filters: Option<&[&Filter]>, skip: usize, limit: usize) -> Vec<u32> {
+        let found: Vec<PointId> = self.get(SCAN, |q| {
+            from.put(q);
+            put_filters(filters, q);
+            (skip, limit).put(q);
+        });
+        self.number(found)
+    }
+
+    fn sample(&self, filters: Option<&[&Filter]>, n: usize) -> (Vec<u32>, usize) {
+        let (found, total): (Vec<PointId>, usize) = self.get(SAMPLE, |q| {
+            put_filters(filters, q);
+            n.put(q);
+        });
+        (self.number(found), total)
+    }
+
+    fn ordered(&self, by: &Order, scope: &Scope<u32>, once: bool, limit: usize) -> Vec<(f64, u32, Value)> {
+        let rows: Vec<(f64, PointId, Value)> = self.get(ORDERED, |q| {
+            put_text(by.key, q);
+            (by.desc, by.from).put(q);
+            self.put_scope(scope, q);
+            (once, limit).put(q);
+        });
+        let numbers = self.number(rows.iter().map(|r| r.1));
+        rows.into_iter().zip(numbers).map(|((x, _, v), n)| (x, n, v)).collect()
+    }
+
+    fn counts(&self, s: &Search, corpus: Option<&Filter>) -> ApiResult<Counts> {
+        self.ask(COUNTS, |q| {
+            put_search(s, q);
+            put_filter(corpus, q);
+        })
+    }
+
+    fn best(&self, s: &Search, scope: &Scope<u32>, c: &Counts, take: usize) -> ApiResult<Vec<(u32, f32)>> {
+        let found: Vec<(PointId, f32)> = self.ask(BEST, |q| {
+            put_search(s, q);
+            self.put_scope(scope, q);
+            c.put(q);
+            take.put(q);
+        })?;
+        Ok(self.named(found))
+    }
+
+    fn tally(&self, s: &Search, scope: &Scope<u32>, counts: &Counts, own: f32) -> ApiResult<Tally> {
+        self.ask(TALLY, |q| {
+            put_search(s, q);
+            self.put_scope(scope, q);
+            counts.put(q);
+            own.put(q);
+        })
+    }
+
+    fn formula(
+        &self,
+        f: (&Expr, &Value),
+        defaults: &Value,
+        scope: &Scope<u32>,
+        scores: &[Given],
+    ) -> Result<Vec<(u32, f32)>, (usize, ApiError)> {
+        type Found = Result<Vec<(PointId, f32)>, (usize, ApiError)>;
+        let found: ApiResult<Found> = self.ask(FORMULA, |q| {
+            f.1.put(q);
+            defaults.put(q);
+            self.put_scope(scope, q);
+            put_all(scores, q);
+        });
+        Ok(self.named(found.map_err(|e| (0, e))??))
+    }
+
+    fn vectors(&self, slots: &[u32], name: &str) -> Vec<Option<Vector>> {
+        self.get(VECTORS, |q| {
+            self.ids(slots).put(q);
+            put_text(name, q);
+        })
+    }
+
+    fn values(&self, slots: &[u32], path: &str) -> Vec<Vec<Value>> {
+        self.get(VALUES, |q| {
+            self.ids(slots).put(q);
+            put_text(path, q);
+        })
+    }
+
+    fn points(&self, slots: &[u32], shape: &Shape) -> Vec<Option<Map<String, Value>>> {
+        self.get(POINTS, |q| {
+            self.ids(slots).put(q);
+            shape.put(q);
+        })
+    }
+
+    fn facet(&self, path: &str, filter: Option<&Filter>, all: &mut Facets) -> Option<Later> {
+        let found: Vec<(String, Value, usize)> = self.get(FACET, |q| {
+            put_text(path, q);
+            put_filter(filter, q);
+        });
+        for (text, v, n) in found {
+            all.entry(text).or_insert((v, 0)).1 += n;
+        }
+        None
+    }
+
+    fn failed(&self, slot: u32, filters: &[&Filter], sent: &[Sent]) -> ApiResult<(bool, Vec<Value>)> {
+        self.ask(FAILED, |q| {
+            self.id(slot).put(q);
+            put_filters(Some(filters), q);
+            sent.len().put(q);
+            for (f, at) in sent {
+                f.put(q);
+                at.put(q);
+            }
+        })
+    }
+}
+
+// ---------- the side that answers ----------
+
+/// Answers a question of the front. An error is an answer as well.
+pub fn answer(db: &Db, question: &[u8]) -> Vec<u8> {
+    let b = &mut &question[..];
+    let head = (|| {
+        let version = u8::read(b)?;
+        Some((version, String::read(b)?, Vec::<Value>::read(b)?, Option::<u64>::read(b)?, u8::read(b)?))
+    })();
+    let mut out = Vec::new();
+    let mut reply = |spent: usize, slots: usize, done: ApiResult<Vec<u8>>| {
+        (spent, slots).put(&mut out);
+        done.is_ok().put(&mut out);
+        match done {
+            Ok(raw) => out.extend(raw),
+            Err(e) => e.put(&mut out),
+        }
+    };
+    let Some((VERSION, name, rules, left, what)) = head else {
+        reply(0, 0, Err(ApiError::Outside("this cell has another version than the front".into())));
+        return out;
+    };
+    if what >= CHANGE {
+        let done = change(db, &name, what, b);
+        reply(0, 0, done.map(|()| Vec::new()));
+        return out;
+    }
+    let mut slots = 0;
+    let c = db.hidden(&name);
+    let work = || {
+        let c = c.as_ref().map_err(|_| gone(&name))?;
+        let parse = |v: &Value| Ok(Arc::new(Filter::parse(Some(v))?.ok_or_else(unread)?));
+        let rules: Vec<Arc<Filter>> = rules.iter().map(parse).collect::<ApiResult<_>>()?;
+        let _view = (!rules.is_empty()).then(|| rights::enter_for(c, rules));
+        let mut raw = Vec::new();
+        slots = find_out(c, what, b, &mut raw)?;
+        Ok(raw)
+    };
+    let left = left.map_or(limits::USUAL, Duration::from_millis);
+    let (done, held) = limits::run_for(left, work);
+    reply(held.size(), slots, done);
+    out
+}
+
+fn gone(name: &str) -> ApiError {
+    ApiError::NotFound(format!("Not found: there is no `{name}` in this cell"))
+}
+
+fn unread() -> ApiError {
+    ApiError::Outside("a question of the front cannot be read".into())
+}
+
+fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
+    match what {
+        CHANGE => {
+            let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
+            db.change_part(name, update, again)?;
+        }
+        CREATE => {
+            let (config, share) = <(Value, usize)>::read(b).ok_or_else(unread)?;
+            db.create_part(name, config, share)?;
+        }
+        DELETE => {
+            db.remove(name)?;
+        }
+        SCHEMA => {
+            let (field, spec) = <(String, Option<Value>)>::read(b).ok_or_else(unread)?;
+            db.set_schema_of(&db.hidden(name)?, name, &field, spec.as_ref())?;
+        }
+        SETTINGS => {
+            let new = Value::read(b).ok_or_else(unread)?;
+            db.change_settings_of(&db.hidden(name)?, name, &new)?;
+        }
+        ADD_VECTOR => {
+            let (vector, spec) = <(String, Value)>::read(b).ok_or_else(unread)?;
+            db.add_vector_to(&db.hidden(name)?, name, &vector, &spec)?;
+        }
+        REMOVE_VECTOR => {
+            let vector = String::read(b).ok_or_else(unread)?;
+            db.remove_vector_from(&db.hidden(name)?, name, &vector)?;
+        }
+        _ => return Err(unread()),
+    }
+    Ok(())
+}
+
+/// Filters that came with a question.
+struct Filters(Option<Vec<Value>>);
+
+impl Filters {
+    fn read(b: &mut &[u8]) -> Option<Filters> {
+        let some = bool::read(b)?;
+        let all = Vec::read(b)?;
+        Some(Filters(some.then_some(all)))
+    }
+
+    /// Reads payloads for the filters before anybody has to wait for them, as `prepare` does for
+    /// a request of a client. `nearest` is for searches that look only at some of the points.
+    fn ready(&self, c: &Collection, nearest: bool) -> ApiResult<crate::filter::Prepared> {
+        let one = |f: &Value| json!({"filter": f, "query": if nearest { json!([]) } else { Value::Null }});
+        let all: Vec<Value> = self.0.iter().flatten().map(one).collect();
+        prepare(&c.parts, &json!({"prefetch": all}), false)
+    }
+
+    fn parse(&self) -> ApiResult<Option<Vec<Filter>>> {
+        let one = |v| Filter::parse(Some(v))?.ok_or_else(unread);
+        self.0.as_ref().map(|all| all.iter().map(one).collect()).transpose()
+    }
+}
+
+struct Asked {
+    filters: Filters,
+    without: HashSet<PointId>,
+    among: Option<Vec<PointId>>,
+}
+
+impl Asked {
+    fn read(b: &mut &[u8]) -> Option<Asked> {
+        let filters = Filters::read(b)?;
+        Some(Asked { filters, without: Vec::read(b)?.into_iter().collect(), among: Option::read(b)? })
+    }
+
+    /// Calls `f` with the scope. `at` are the places of the candidates that are still there.
+    fn with<T>(
+        &self,
+        c: &Collection,
+        nearest: bool,
+        f: impl FnOnce(&Inner, &Scope<u32>, &[usize]) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        let _ready = self.filters.ready(c, nearest && self.among.is_none())?;
+        let filters = self.filters.parse()?;
+        let filters: Option<Vec<&Filter>> = filters.as_ref().map(|all| all.iter().collect());
+        let inner = c.parts[0].read();
+        let (mut among, mut at) = (Vec::new(), Vec::new());
+        for (i, id) in self.among.iter().flatten().enumerate() {
+            if let Some(s) = inner.slot(*id) {
+                among.push(s);
+                at.push(i);
+            }
+        }
+        let among = self.among.is_some().then_some(&among[..]);
+        f(&inner, &Scope { filters: filters.as_deref(), without: &self.without, among }, &at)
+    }
+}
+
+/// Answers a question that changes nothing. Returns the number of slots.
+fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiResult<usize> {
+    let none = HashSet::new();
+    match what {
+        STATE => Part::state(&*c.parts[0].read()).put(out),
+        COUNT => {
+            let f = Filters(Option::read(b).ok_or_else(unread)?.map(|f| vec![f]));
+            let _ready = f.ready(c, false)?;
+            let f = f.parse()?;
+            c.parts[0].read().count(f.as_ref().map(|f| &f[0])).put(out);
+        }
+        FIND => {
+            let ids = Vec::read(b).ok_or_else(unread)?;
+            let inner = c.parts[0].read();
+            Part::find(&*inner, &ids).iter().map(Option::is_some).collect::<Vec<_>>().put(out);
+        }
+        SCAN => {
+            let read = |b: &mut &[u8]| Some((Option::read(b)?, Filters::read(b)?, <(usize, usize)>::read(b)?));
+            let (from, filters, (skip, limit)) = read(b).ok_or_else(unread)?;
+            let all = filters.parse()?;
+            let all: Option<Vec<&Filter>> = all.as_ref().map(|a| a.iter().collect());
+            let inner = c.parts[0].read();
+            ids(&inner, &Part::scan(&*inner, from, all.as_deref(), skip, limit)).put(out);
+        }
+        SAMPLE => {
+            let read = |b: &mut &[u8]| Some((Filters::read(b)?, usize::read(b)?));
+            let (filters, n) = read(b).ok_or_else(unread)?;
+            let _ready = filters.ready(c, false)?;
+            let all = filters.parse()?;
+            let all: Option<Vec<&Filter>> = all.as_ref().map(|a| a.iter().collect());
+            let inner = c.parts[0].read();
+            let (found, total) = inner.sample(all.as_deref(), n);
+            (ids(&inner, &found), total).put(out);
+        }
+        ORDERED => {
+            let read = |b: &mut &[u8]| {
+                let order = <(String, bool, Option<f64>)>::read(b)?;
+                Some((order, Asked::read(b)?, <(bool, usize)>::read(b)?))
+            };
+            let ((key, desc, from), scope, (once, limit)) = read(b).ok_or_else(unread)?;
+            let rows = scope.with(c, false, |inner, scope, _| {
+                let rows = inner.ordered(&Order { key: &key, desc, from }, scope, once, limit);
+                Ok(rows.into_iter().map(|(x, s, v)| (x, inner.id(s), v)).collect::<Vec<_>>())
+            })?;
+            rows.put(out);
+        }
+        COUNTS => {
+            let read = |b: &mut &[u8]| Some((Wanted::read(b)?, Option::read(b)?));
+            let (s, corpus) = read(b).ok_or_else(unread)?;
+            let corpus = Filters(corpus.map(|f| vec![f]));
+            let _ready = corpus.ready(c, false)?;
+            let corpus = corpus.parse()?;
+            c.parts[0].read().counts(&s.search(), corpus.as_ref().map(|f| &f[0]))?.put(out);
+        }
+        BEST => {
+            let read = |b: &mut &[u8]| {
+                Some((Wanted::read(b)?, Asked::read(b)?, Counts::read(b)?, usize::read(b)?))
+            };
+            let (s, scope, counts, take) = read(b).ok_or_else(unread)?;
+            let nearest = matches!(s.what, Kind::Nearest(_, p) if !p.exact);
+            let found = scope.with(c, nearest, |inner, scope, _| {
+                let found = inner.best(&s.search(), scope, &counts, take)?;
+                Ok(found.into_iter().map(|(s, x)| (inner.id(s), x)).collect::<Vec<_>>())
+            })?;
+            found.put(out);
+        }
+        TALLY => {
+            let read =
+                |b: &mut &[u8]| Some((Wanted::read(b)?, Asked::read(b)?, Counts::read(b)?, f32::read(b)?));
+            let (s, scope, counts, own) = read(b).ok_or_else(unread)?;
+            scope.with(c, false, |inner, scope, _| inner.tally(&s.search(), scope, &counts, own))?.put(out);
+        }
+        FORMULA => {
+            let read = |b: &mut &[u8]| {
+                Some((Value::read(b)?, Value::read(b)?, Asked::read(b)?, Vec::<Given>::read(b)?))
+            };
+            let (sent, defaults, scope, scores) = read(b).ok_or_else(unread)?;
+            let expr = Expr::parse(&sent)?;
+            let found = scope.with(c, false, |inner, scope, at| {
+                let scores = crate::parts::pick(&scores, at);
+                let found = inner.formula((&expr, &sent), &defaults, scope, &scores);
+                let found = found.map(|f| f.into_iter().map(|(s, x)| (inner.id(s), x)).collect::<Vec<_>>());
+                Ok(found.map_err(|(i, e)| (at[i], e)))
+            })?;
+            found.put(out);
+        }
+        VECTORS => {
+            let (ids, name) = <(Vec<PointId>, String)>::read(b).ok_or_else(unread)?;
+            each(c, &ids, |inner, slots| Part::vectors(inner, slots, &name)).put(out);
+        }
+        VALUES => {
+            let (ids, path) = <(Vec<PointId>, String)>::read(b).ok_or_else(unread)?;
+            let found = each(c, &ids, |inner, slots| inner.values(slots, &path).into_iter().map(Some).collect());
+            found.into_iter().map(Option::unwrap_or_default).collect::<Vec<Vec<Value>>>().put(out);
+        }
+        POINTS => {
+            let read = |b: &mut &[u8]| Some((Vec::read(b)?, Shape::read(b)?));
+            let (ids, shape) = read(b).ok_or_else(unread)?;
+            each(c, &ids, |inner, slots| inner.points(slots, &shape)).put(out);
+        }
+        FACET => {
+            let read = |b: &mut &[u8]| Some((String::read(b)?, Option::read(b)?));
+            let (path, filter) = read(b).ok_or_else(unread)?;
+            let filter = Filters(filter.map(|f| vec![f]));
+            let _ready = filter.ready(c, false)?;
+            let filter = filter.parse()?;
+            let found = c.held().facet(&path, filter.as_ref().map(|f| &f[0]));
+            found.into_iter().map(|(text, (v, n))| (text, v, n)).collect::<Vec<_>>().put(out);
+        }
+        FAILED => {
+            let read =
+                |b: &mut &[u8]| Some((PointId::read(b)?, Filters::read(b)?, Vec::<(Value, String)>::read(b)?));
+            let (id, filters, sent) = read(b).ok_or_else(unread)?;
+            let sent: Vec<Sent> = sent.iter().map(|(v, at)| (v, at.clone())).collect();
+            let scope = Asked { filters, without: none, among: Some(vec![id]) };
+            let found = scope.with(c, false, |inner, scope, _| match scope.among {
+                Some([slot]) => Part::failed(inner, *slot, scope.filters.unwrap_or(&[]), &sent),
+                _ => Err(Fault::no_point(id)),
+            })?;
+            found.put(out);
+        }
+        _ => return Err(unread()),
+    }
+    Ok(c.parts[0].read().slots())
+}
+
+fn ids(inner: &Inner, slots: &[u32]) -> Vec<PointId> {
+    slots.iter().map(|s| inner.id(*s)).collect()
+}
+
+/// Asks about points of which some may be gone meanwhile.
+fn each<T>(
+    c: &Collection,
+    ids: &[PointId],
+    f: impl FnOnce(&Inner, &[u32]) -> Vec<Option<T>>,
+) -> Vec<Option<T>> {
+    let inner = c.parts[0].read();
+    let slots: Vec<Option<u32>> = ids.iter().map(|id| inner.slot(*id)).collect();
+    let mut found = f(&inner, &slots.iter().copied().flatten().collect::<Vec<_>>()).into_iter();
+    slots.iter().map(|s| s.and_then(|_| found.next().flatten())).collect()
+}
+
+/// A search that came with a question.
+struct Wanted {
+    using: String,
+    what: Kind,
+}
+
+enum Kind {
+    Nearest(Vector, SearchParams),
+    Examples(Vec<Vector>, Blend),
+    Text(String, f32, f32),
+}
+
+impl Wanted {
+    fn search(&self) -> Search<'_> {
+        let what = match &self.what {
+            Kind::Nearest(v, p) => What::Nearest(v, *p),
+            Kind::Examples(all, blend) => What::Examples(all, blend),
+            Kind::Text(words, k, b) => What::Text { words, k: *k, b: *b },
+        };
+        Search { using: &self.using, what }
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Wanted> {
+        let using = String::read(b)?;
+        let what = match u8::read(b)? {
+            0 => {
+                let v = Vector::read(b)?;
+                let (idf, exact, complete, raw_codes) = <(bool, bool, bool, bool)>::read(b)?;
+                let (slots, ef, oversampling) = <(usize, Option<usize>, Option<f64>)>::read(b)?;
+                Kind::Nearest(v, SearchParams { idf, slots, exact, complete, ef, raw_codes, oversampling })
+            }
+            1 => Kind::Examples(Vec::read(b)?, Blend::read(b)?),
+            2 => {
+                let (words, k, b) = Wire::read(b)?;
+                Kind::Text(words, k, b)
+            }
+            _ => return None,
+        };
+        Some(Wanted { using, what })
+    }
+}
+
+fn put_search(s: &Search, out: &mut Vec<u8>) {
+    put_text(s.using, out);
+    match s.what {
+        What::Nearest(v, p) => {
+            out.push(0);
+            v.put(out);
+            (p.idf, p.exact, p.complete, p.raw_codes).put(out);
+            (p.slots, p.ef, p.oversampling).put(out);
+        }
+        What::Examples(all, blend) => {
+            out.push(1);
+            put_all(all, out);
+            blend.put(out);
+        }
+        What::Text { words, k, b } => {
+            out.push(2);
+            put_text(words, out);
+            (k, b).put(out);
+        }
+    }
+}
+
+impl Wire for Blend {
+    fn put(&self, out: &mut Vec<u8>) {
+        let (kind, n) = match self {
+            Blend::First => (0u8, 0),
+            Blend::Best(n) => (1, *n),
+            Blend::Sum(n) => (2, *n),
+            Blend::Discover => (3, 0),
+            Blend::Context => (4, 0),
+            Blend::Feedback(..) => (5, 0),
+        };
+        (kind, n).put(out);
+        if let Blend::Feedback(a, pairs) = self {
+            a.put(out);
+            pairs.put(out);
+        }
+    }
+    fn read(b: &mut &[u8]) -> Option<Blend> {
+        let (kind, n) = <(u8, usize)>::read(b)?;
+        Some(match kind {
+            0 => Blend::First,
+            1 => Blend::Best(n),
+            2 => Blend::Sum(n),
+            3 => Blend::Discover,
+            4 => Blend::Context,
+            5 => Blend::Feedback(f32::read(b)?, Vec::read(b)?),
+            _ => return None,
+        })
+    }
+}
+
+impl Wire for Counts {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.points, self.length).put(out);
+        self.having.put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<Counts> {
+        let (points, length, having) = Wire::read(b)?;
+        Some(Counts { points, length, having })
+    }
+}
+
+impl Wire for Tally {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.better, self.equal, self.compared).put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<Tally> {
+        let (better, equal, compared) = Wire::read(b)?;
+        Some(Tally { better, equal, compared })
+    }
+}
+
+impl Wire for Given {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.candidate, self.branch, self.score).put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<Given> {
+        let (candidate, branch, score) = Wire::read(b)?;
+        Some(Given { candidate, branch, score })
+    }
+}
+
+impl Wire for State {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.slots, self.indexed, self.payloads_failed).put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<State> {
+        let (slots, indexed, payloads_failed) = Wire::read(b)?;
+        Some(State { slots, indexed, payloads_failed })
+    }
+}
+
+impl<T: Wire, E: Wire> Wire for Result<T, E> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_ok().put(out);
+        match self {
+            Ok(x) => x.put(out),
+            Err(e) => e.put(out),
+        }
+    }
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        Some(if bool::read(b)? { Ok(T::read(b)?) } else { Err(E::read(b)?) })
+    }
+}
+
+impl Wire for ApiError {
+    fn put(&self, out: &mut Vec<u8>) {
+        let (kind, text): (u8, String) = match self {
+            ApiError::BadRequest(m) => (0, m.clone()),
+            ApiError::NotFound(m) => (1, m.clone()),
+            ApiError::Conflict(m) => (2, m.clone()),
+            ApiError::Unauthorized(m) => (3, m.clone()),
+            ApiError::Forbidden(m) => (4, m.clone()),
+            ApiError::Query(f) => {
+                out.push(5);
+                put_text(f.code, out);
+                f.message.put(out);
+                return f.point.put(out);
+            }
+            ApiError::Standby | ApiError::Storage(Error::Fenced) => (6, String::new()),
+            ApiError::Storage(Error::Full(free)) => {
+                out.push(7);
+                return free.put(out);
+            }
+            ApiError::Storage(Error::Memory(used, limit)) => {
+                out.push(8);
+                return (*used, *limit).put(out);
+            }
+            ApiError::Storage(e) => (9, e.to_string()),
+            ApiError::Outside(m) => (9, m.clone()),
+        };
+        (kind, text).put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<ApiError> {
+        Some(match u8::read(b)? {
+            0 => ApiError::BadRequest(Wire::read(b)?),
+            1 => ApiError::NotFound(Wire::read(b)?),
+            2 => ApiError::Conflict(Wire::read(b)?),
+            3 => ApiError::Unauthorized(Wire::read(b)?),
+            4 => ApiError::Forbidden(Wire::read(b)?),
+            5 => {
+                let (code, message, point) = <(String, String, _)>::read(b)?;
+                let known = ["point_not_found", "not_found"].into_iter().find(|c| *c == code);
+                ApiError::Query(Fault { code: known.unwrap_or("bad_request"), message, point })
+            }
+            6 => {
+                String::read(b)?;
+                ApiError::Outside("a cell is changing its leader; try again in a moment".into())
+            }
+            7 => ApiError::Storage(Error::Full(u64::read(b)?)),
+            8 => {
+                let (used, limit) = Wire::read(b)?;
+                ApiError::Storage(Error::Memory(used, limit))
+            }
+            9 => ApiError::Outside(Wire::read(b)?),
+            _ => return None,
+        })
+    }
+}

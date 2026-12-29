@@ -776,9 +776,15 @@ fn metrics(app: &App) -> String {
     }
     for name in app.db.names() {
         if let Ok(c) = app.db.get(&name) {
-            let parts = c.read();
+            // Parts in other cells may not answer, and nobody waits for long.
+            let ask = || {
+                let parts = c.read();
+                Ok((parts.count(None), parts.state().indexed))
+            };
+            let time = std::time::Duration::from_secs(3);
+            let Ok((points, indexed)) = limits::run_for(time, ask).0 else { continue };
             let label = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", parts.count(None), parts.indexed());
+            out += &format!("grauri_points{{collection=\"{label}\"}} {}\ngrauri_indexed_vectors{{collection=\"{label}\"}} {}\n", points, indexed);
             for (name, count) in recall::NAMES {
                 out += &format!(
                     "grauri_{name}{{collection=\"{label}\"}} {}\n",

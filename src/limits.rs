@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-const SECONDS: u64 = 30;
+/// Time for a request that only reads.
+pub const USUAL: Duration = Duration::from_secs(30);
 /// Estimated memory of one answer and of what it needs on the way.
 const ONE: usize = 192 << 20;
 /// The same for all answers that are being made or sent.
@@ -52,7 +53,7 @@ thread_local! {
 }
 
 /// Unwinds to `run`. Locks are released on the way.
-struct Stop(String);
+struct Stop(ApiError);
 
 /// Memory of an answer. To be dropped once the answer is written.
 pub struct Held {
@@ -125,7 +126,12 @@ pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, H
     if !reads {
         return (f(), Held { counted: 0, size: 0, first: false });
     }
-    let until = Instant::now() + Duration::from_secs(SECONDS);
+    run_for(USUAL, f)
+}
+
+/// The same for a request that has only so much time.
+pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
+    let until = Instant::now() + time.min(USUAL);
     WORK.set(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
     let done = catch_unwind(AssertUnwindSafe(f));
     let held = WORK.take().map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
@@ -133,15 +139,51 @@ pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, H
     match done {
         Ok(r) => (r, held),
         Err(e) => match e.downcast::<Stop>() {
-            Ok(s) => (Err(ApiError::BadRequest(s.0)), held),
+            Ok(s) => (Err(s.0), held),
             Err(e) => resume_unwind(e),
         },
     }
 }
 
 fn stop(why: String) -> ! {
+    fail(ApiError::BadRequest(why))
+}
+
+/// Ends the request with this error, wherever it is. Only for requests that run within limits.
+pub fn fail(e: ApiError) -> ! {
     // No message in the log, unlike a panic.
-    resume_unwind(Box::new(Stop(why)))
+    resume_unwind(Box::new(Stop(e)))
+}
+
+/// The time that is left for the request of this thread, if it has a limit.
+pub fn left() -> Option<Duration> {
+    WORK.get().map(|w| w.until.saturating_duration_since(Instant::now()))
+}
+
+/// Calls `f` with every number below `n` at the same time, for work that mostly waits. What it
+/// needs counts for the request of this thread, and if one of them is stopped, all are.
+pub fn beside<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let outer = WORK.get();
+    let one = |i: usize| {
+        WORK.set(outer.map(|w| Work { ticks: 0, bytes: 0, held: 0, first: false, ..w }));
+        let done = catch_unwind(AssertUnwindSafe(|| f(i)));
+        let w = WORK.take();
+        // The thread of the request counts it from here on.
+        w.iter().for_each(|w| drop(Held { counted: w.held, size: 0, first: w.first }));
+        (done, w.map_or(0, |w| w.bytes))
+    };
+    let one = &one;
+    let all: Vec<_> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..n).map(|i| s.spawn(move || one(i))).collect();
+        threads.into_iter().map(|t| t.join()).collect()
+    });
+    let done = all.into_iter().map(|x| x.expect("panics were caught"));
+    done.map(|(done, bytes)| {
+        let done = done.unwrap_or_else(|e| resume_unwind(e));
+        spend(bytes);
+        done
+    })
+    .collect()
 }
 
 /// Counts steps of about 100 ns.
@@ -153,7 +195,8 @@ pub fn tick(steps: usize) {
         if w.ticks > 20_000 {
             w.ticks = 0;
             if Instant::now() > w.until {
-                stop(format!("the request needs more than {SECONDS} seconds; make it smaller"));
+                let seconds = USUAL.as_secs();
+                stop(format!("the request needs more than {seconds} seconds; make it smaller"));
             }
         }
         cell.set(Some(w));

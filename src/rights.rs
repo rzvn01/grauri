@@ -241,6 +241,22 @@ pub fn enter(rules: Arc<Rules>) -> Guard {
     Guard(())
 }
 
+/// The same in another cell, for the one collection that a question is about.
+pub fn enter_for(c: &Arc<Collection>, filters: Vec<Arc<Filter>>) -> Guard {
+    let rules = Arc::new(Rules { rules: BTreeMap::new(), open: BTreeSet::new() });
+    VIEW.set(Some(View { rules, seen: vec![(c.clone(), filters)], listed: Vec::new() }));
+    ACTIVE.set(true);
+    Guard(())
+}
+
+/// What limits this request in a collection, for its parts in other cells.
+pub fn sent(inner: &Inner) -> Vec<serde_json::Value> {
+    if !active() {
+        return Vec::new();
+    }
+    with(inner, |rules| rules.iter().map(|r| r.sent().clone()).collect())
+}
+
 /// Whether this thread answers a limited request.
 #[inline]
 pub fn active() -> bool {

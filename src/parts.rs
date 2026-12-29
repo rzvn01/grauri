@@ -7,15 +7,17 @@
 //! parts and merges what they return, so that the answer is the one of an undivided collection.
 //! A single part is asked in the same way, without merging.
 //!
-//! Limits and rules for documents belong to the thread of the request. The parts are called in
-//! this thread one after the other, and so share one budget. Another process needs the rest of
-//! the budget and the rules together with the call.
+//! Limits and rules for documents belong to the thread of the request. The parts in this process
+//! are called in this thread one after the other, and so share one budget. Parts in other cells
+//! (see `far`) are asked at the same time, and get the time that is left and the rules together
+//! with the question.
 use crate::collection::{Allowed, Inner, Later, SearchParams};
-use crate::db::{Change, Own, Update};
+use crate::db::{Change, Update};
 use crate::explain::{self, Sent};
+use crate::far::Far;
 use crate::filter::{hash, parse_date, Filter};
 use crate::formula::{Expr, Row};
-use crate::limits::{borrow, spend, tick, weight, Held};
+use crate::limits::{beside, borrow, spend, tick, weight, Held};
 use crate::packed::View;
 use crate::query::Shape;
 use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
@@ -27,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Every search visits all parts, so many of them cost much.
-const MOST: usize = 32;
+pub const MOST: usize = 32;
 /// So many points are put together at the same time.
 pub const TOGETHER: usize = 256;
 
@@ -219,9 +221,9 @@ pub struct Tally {
 /// A score that a candidate has in a branch. Most have none in most branches.
 #[derive(Clone, Copy)]
 pub struct Given {
-    candidate: u32,
-    branch: u32,
-    score: f32,
+    pub candidate: u32,
+    pub branch: u32,
+    pub score: f32,
 }
 
 /// Those of one candidate.
@@ -259,15 +261,22 @@ impl Candidates {
         out
     }
 
-    /// The scores of those that one part has. `at` tells where they were.
-    fn some(&self, at: &[usize]) -> Vec<Given> {
-        let mut scores = Vec::new();
-        for (candidate, old) in at.iter().enumerate() {
-            let own = of(&self.scores, *old).iter();
-            scores.extend(own.map(|s| Given { candidate: candidate as u32, ..*s }));
-        }
-        scores
+}
+
+/// The scores of some candidates. `at` tells where they were.
+pub fn pick(scores: &[Given], at: &[usize]) -> Vec<Given> {
+    let mut out = Vec::new();
+    for (candidate, old) in at.iter().enumerate() {
+        out.extend(of(scores, *old).iter().map(|s| Given { candidate: candidate as u32, ..*s }));
     }
+    out
+}
+
+/// What a part says about itself.
+pub struct State {
+    pub slots: usize,
+    pub indexed: usize,
+    pub payloads_failed: bool,
 }
 
 pub struct Order<'a> {
@@ -305,7 +314,8 @@ pub type Facets = BTreeMap<String, (Value, usize)>;
 /// Rules for documents are checked where a number is given out: `find`, `scan`, `sample`,
 /// `ordered`, `best` and `formula` leave hidden points out. What is asked about a number later is
 /// not checked again, so whoever makes a `Key` in another way has to check the rule.
-pub trait Part {
+pub trait Part: Sync {
+    fn state(&self) -> State;
     /// Room for points, also of deleted ones. Decides whether a search compares everything.
     fn slots(&self) -> usize;
     fn count(&self, filter: Option<&Filter>) -> usize;
@@ -325,10 +335,11 @@ pub trait Part {
     fn best(&self, s: &Search, scope: &Scope<u32>, c: &Counts, take: usize) -> ApiResult<Vec<(u32, f32)>>;
     /// Compares all points with a similarity.
     fn tally(&self, s: &Search, scope: &Scope<u32>, counts: &Counts, own: f32) -> ApiResult<Tally>;
-    /// The candidates are those in `among`. An error comes with the place of its candidate.
+    /// The candidates are those in `among`. An error comes with the place of its candidate. The
+    /// formula comes together with its JSON.
     fn formula(
         &self,
-        f: &Expr,
+        f: (&Expr, &Value),
         defaults: &Value,
         scope: &Scope<u32>,
         scores: &[Given],
@@ -343,9 +354,6 @@ pub trait Part {
     fn facet(&self, path: &str, filter: Option<&Filter>, all: &mut Facets) -> Option<Later>;
     /// Whether a point passes the filters, and the conditions that it fails.
     fn failed(&self, slot: u32, filters: &[&Filter], sent: &[Sent]) -> ApiResult<(bool, Vec<Value>)>;
-    /// What an update means for the points of this part. `own` are those that it names. An error
-    /// comes with the place of the point in the request.
-    fn changes(&self, update: &Update, own: Own) -> Result<Vec<Change>, (usize, ApiError)>;
 }
 
 /// Counts large values that are collected for a moment.
@@ -377,6 +385,10 @@ impl Inner {
 }
 
 impl Part for Inner {
+    fn state(&self) -> State {
+        State { slots: self.slots(), indexed: self.indexed(), payloads_failed: self.payloads_failed() }
+    }
+
     fn slots(&self) -> usize {
         self.slots()
     }
@@ -491,7 +503,7 @@ impl Part for Inner {
 
     fn formula(
         &self,
-        f: &Expr,
+        (f, _): (&Expr, &Value),
         defaults: &Value,
         scope: &Scope<u32>,
         scores: &[Given],
@@ -549,10 +561,6 @@ impl Part for Inner {
     fn failed(&self, slot: u32, filters: &[&Filter], sent: &[Sent]) -> ApiResult<(bool, Vec<Value>)> {
         Ok((self.matches(slot, Some(filters)), explain::conditions(self, slot, sent)?))
     }
-
-    fn changes(&self, update: &Update, own: Own) -> Result<Vec<Change>, (usize, ApiError)> {
-        update.changes(own, self)
-    }
 }
 
 /// Counts the values of one point.
@@ -587,54 +595,94 @@ fn random() -> impl FnMut(usize) -> usize {
 /// The locks are taken together and in ascending order, by readers and by whoever changes
 /// several parts, so nobody can wait for each other. Nobody asks for a second collection or for
 /// the same one again meanwhile. While they are held, the request sees one state. With parts in
-/// other processes that ends: each call then sees the state of its own moment.
-pub struct Parts<'a>(Vec<RwLockReadGuard<'a, Inner>>);
+/// other cells that ends: each call then sees the state of its own moment.
+pub struct Parts<'a> {
+    /// The parts in this process. If all are in other cells, a single one without points, which
+    /// has the settings.
+    here: Vec<RwLockReadGuard<'a, Inner>>,
+    far: Vec<Far>,
+}
 
 impl<'a> Parts<'a> {
     pub fn new(all: &'a [RwLock<Inner>]) -> Parts<'a> {
-        Parts(all.iter().map(|p| p.read()).collect())
+        Parts { here: all.iter().map(|p| p.read()).collect(), far: Vec::new() }
+    }
+
+    /// Parts in other cells. `settings` is a part without points and has the same settings.
+    pub fn far(settings: &'a RwLock<Inner>, far: Vec<Far>) -> Parts<'a> {
+        Parts { here: vec![settings.read()], far }
+    }
+
+    fn len(&self) -> usize {
+        if self.far.is_empty() {
+            self.here.len()
+        } else {
+            self.far.len()
+        }
+    }
+
+    /// Calls `f` for every part, and `put` with what comes back, in the order of the parts. Parts
+    /// in other cells are asked at the same time.
+    fn gather<T: Send>(
+        &self,
+        f: impl Fn(usize) -> T + Sync,
+        mut put: impl FnMut(usize, T) -> ApiResult<()>,
+    ) -> ApiResult<()> {
+        if self.far.is_empty() {
+            return (0..self.here.len()).try_for_each(|i| put(i, f(i)));
+        }
+        beside(self.far.len(), f).into_iter().enumerate().try_for_each(|(i, x)| put(i, x))
+    }
+
+    /// The same for what cannot fail.
+    fn from_all<T: Send>(&self, f: impl Fn(&dyn Part) -> T + Sync) -> Vec<T> {
+        let mut out = Vec::new();
+        let done = self.gather(|i| f(self.part(i)), |_, x| {
+            out.push(x);
+            Ok(())
+        });
+        debug_assert!(done.is_ok());
+        out
     }
 
     /// Only for what is the same in all parts: vector names, their settings, and the settings
     /// of payload indexes. The asking side knows these without a call.
     pub fn settings(&self) -> &Inner {
-        &self.0[0]
+        &self.here[0]
     }
 
-    /// The parts themselves, for work in the background that each process does for its own.
+    /// The parts in this process, for work in the background that each cell does for its own.
     pub fn each(&self) -> impl Iterator<Item = &Inner> {
-        self.0.iter().map(|p| &**p)
+        self.here.iter().map(|p| &**p)
     }
 
     /// Whether a search in these vectors may miss some of the nearest points.
     pub fn approximate(&self, name: &str, k: usize, p: SearchParams) -> bool {
+        if !self.far.is_empty() {
+            return false;
+        }
         let p = SearchParams { slots: self.slots(), ..p };
         self.each().any(|part| part.approximate(name, k, p))
     }
 
     /// Whether so few points pass that a search compares them one by one.
     pub fn compares_all(&self, scope: &Scope) -> bool {
-        let done = self.scoped(scope, |i, own| {
-            let few = self.0[i].within(own, |allowed| matches!(allowed, Allowed::Few(_)));
-            if few {
-                Ok(())
-            } else {
-                Err(ApiError::BadRequest(String::new()))
-            }
-        });
-        done.is_ok()
+        let own = self.scopes(scope);
+        self.far.is_empty()
+            && self.here.iter().enumerate().all(|(i, part)| {
+                part.within(&own.of(i), |allowed| matches!(allowed, Allowed::Few(_)))
+            })
     }
 
-    fn all(&self) -> impl Iterator<Item = &(impl Part + 'a)> {
-        self.0.iter().map(|p| &**p)
-    }
-
-    fn part(&self, i: usize) -> &(impl Part + 'a) {
-        &*self.0[i]
+    fn part(&self, i: usize) -> &dyn Part {
+        match self.far.get(i) {
+            Some(far) => far,
+            None => &*self.here[i],
+        }
     }
 
     fn alone(&self) -> bool {
-        self.0.len() == 1
+        self.len() == 1
     }
 
     pub fn id(&self, k: Key) -> PointId {
@@ -648,27 +696,32 @@ impl<'a> Parts<'a> {
 
     /// Calls `f` for each part with what belongs to it. `place` tells the part, and what the part
     /// is asked for. Answers come in the order of the list.
-    fn ask<I, O, T>(
+    fn ask<I, O: Sync, T: Send>(
         &self,
         all: &[I],
         place: impl Fn(&I) -> (usize, O),
-        f: impl Fn(usize, &[O]) -> Vec<T>,
+        f: impl Fn(usize, &[O]) -> Vec<T> + Sync,
     ) -> Vec<T> {
         if self.alone() {
             return f(0, &all.iter().map(|x| place(x).1).collect::<Vec<O>>());
         }
         let mut out: Vec<Option<T>> = all.iter().map(|_| None).collect();
-        for (i, (own, at)) in self.split(all, place).into_iter().enumerate() {
-            if !own.is_empty() {
-                f(i, &own).into_iter().zip(at).for_each(|(x, at)| out[at] = Some(x));
-            }
+        let own = self.split(all, place);
+        let asked: Vec<usize> = (0..own.len()).filter(|i| !own[*i].0.is_empty()).collect();
+        let found = |n: usize| f(asked[n], &own[asked[n]].0);
+        let all: Vec<Vec<T>> = match self.far.is_empty() || asked.len() < 2 {
+            true => (0..asked.len()).map(found).collect(),
+            false => beside(asked.len(), found),
+        };
+        for (i, found) in asked.iter().zip(all) {
+            found.into_iter().zip(&own[*i].1).for_each(|(x, at)| out[*at] = Some(x));
         }
         out.into_iter().map(|x| x.expect("everything belongs to one part")).collect()
     }
 
     /// What belongs to each part, and where it was in the list.
     fn split<I, O>(&self, all: &[I], place: impl Fn(&I) -> (usize, O)) -> Vec<(Vec<O>, Vec<usize>)> {
-        let mut out: Vec<(Vec<O>, Vec<usize>)> = self.0.iter().map(|_| (Vec::new(), Vec::new())).collect();
+        let mut out: Vec<(Vec<O>, Vec<usize>)> = (0..self.len()).map(|_| (Vec::new(), Vec::new())).collect();
         for (at, x) in all.iter().enumerate() {
             let (part, own) = place(x);
             out[part].0.push(own);
@@ -677,23 +730,19 @@ impl<'a> Parts<'a> {
         out
     }
 
-    /// Calls `f` for each part with the candidates that are its own.
-    fn scoped(&self, scope: &Scope, mut f: impl FnMut(usize, &Scope<u32>) -> ApiResult<()>) -> ApiResult<()> {
+    /// The scope for each part, with the candidates that are its own.
+    fn scopes<'s>(&self, scope: &Scope<'s>) -> Scopes<'s> {
         let own = scope.among.map(|all| {
-            let mut own = vec![Vec::new(); self.0.len()];
+            let mut own = vec![Vec::new(); self.len()];
             all.iter().for_each(|k| own[k.part()].push(k.slot));
             own
         });
-        for i in 0..self.0.len() {
-            let among = own.as_ref().map(|o| &o[i][..]);
-            f(i, &Scope { filters: scope.filters, without: scope.without, among })?;
-        }
-        Ok(())
+        Scopes { filters: scope.filters, without: scope.without, own }
     }
 
     /// None for points that are hidden or do not exist.
     pub fn find(&self, ids: &[PointId]) -> Vec<Option<Key>> {
-        let place = |id: &PointId| (part_of(*id, self.0.len()), *id);
+        let place = |id: &PointId| (part_of(*id, self.len()), *id);
         let names = |i: usize, own: &[PointId]| {
             self.part(i).find(own).into_iter().map(|s| Some(Key::new(i, s?))).collect()
         };
@@ -701,19 +750,21 @@ impl<'a> Parts<'a> {
     }
 
     pub fn count(&self, filter: Option<&Filter>) -> usize {
-        self.all().map(|p| p.count(filter)).sum()
+        self.from_all(|p| p.count(filter)).into_iter().sum()
     }
 
     pub fn slots(&self) -> usize {
-        self.all().map(|p| p.slots()).sum()
+        self.from_all(|p| p.slots()).into_iter().sum()
     }
 
-    pub fn indexed(&self) -> usize {
-        self.each().map(|p| p.indexed()).sum()
-    }
-
-    pub fn payloads_failed(&self) -> bool {
-        self.each().any(|p| p.payloads_failed())
+    /// All parts together.
+    pub fn state(&self) -> State {
+        let sum = State { slots: 0, indexed: 0, payloads_failed: false };
+        self.from_all(|p| p.state()).into_iter().fold(sum, |sum, x| State {
+            slots: sum.slots + x.slots,
+            indexed: sum.indexed + x.indexed,
+            payloads_failed: sum.payloads_failed || x.payloads_failed,
+        })
     }
 
     /// Points in the order of their ids, after the first `skip` ones.
@@ -732,13 +783,14 @@ impl<'a> Parts<'a> {
         }
         let mut out: Vec<Key> = Vec::new();
         let most = skip.saturating_add(limit);
-        for (i, p) in self.all().enumerate() {
-            let found = p.scan(from, filters, 0, most);
+        let done = self.gather(|i| self.part(i).scan(from, filters, 0, most), |i, found| {
             let _held = borrow((out.len() + found.len()) * SCORED);
             out.extend(found.into_iter().map(name(i)));
             out.sort_by_key(|k| self.id(*k));
             out.truncate(most);
-        }
+            Ok(())
+        });
+        debug_assert!(done.is_ok());
         out.drain(..skip.min(out.len()));
         out
     }
@@ -746,7 +798,7 @@ impl<'a> Parts<'a> {
     /// Every choice of `n` points is as likely as every other one. Those before an offset are as
     /// random as the others, so with `skip` there are only fewer if not enough are left.
     pub fn sample(&self, filters: Option<&[&Filter]>, skip: usize, n: usize) -> Vec<Key> {
-        let mut from: Vec<_> = self.all().map(|p| p.sample(filters, n)).collect();
+        let mut from: Vec<_> = self.from_all(|p| p.sample(filters, n));
         let mut left: usize = from.iter().map(|f| f.1).sum();
         let n = n.min(left.saturating_sub(skip));
         if let [(own, _)] = &from[..] {
@@ -771,8 +823,8 @@ impl<'a> Parts<'a> {
 
     pub fn ordered(&self, by: &Order, scope: &Scope, once: bool, limit: usize) -> Vec<(Key, Value)> {
         let mut rows: Vec<(f64, Key, Value)> = Vec::new();
-        let done = self.scoped(scope, |i, own| {
-            let found = self.part(i).ordered(by, own, once, limit);
+        let own = self.scopes(scope);
+        let done = self.gather(|i| self.part(i).ordered(by, &own.of(i), once, limit), |i, found| {
             rows.extend(found.into_iter().map(|(x, s, v)| (x, Key::new(i, s), v)));
             Ok(())
         });
@@ -793,7 +845,7 @@ impl<'a> Parts<'a> {
         };
         let mut sum = Counts::default();
         if needed {
-            self.all().try_for_each(|p| p.counts(s, corpus).map(|c| sum.add(&c)))?;
+            self.gather(|i| self.part(i).counts(s, corpus), |_, c| c.map(|c| sum.add(&c)))?;
         }
         Ok(sum)
     }
@@ -808,9 +860,9 @@ impl<'a> Parts<'a> {
         }
         let counts = self.counts(&s, corpus)?;
         let mut all: Scored = Vec::new();
-        self.scoped(scope, |i, own| {
-            let found = self.part(i).best(&s, own, &counts, take)?;
-            let found = found.into_iter().map(|(s, x)| (Key::new(i, s), x));
+        let own = self.scopes(scope);
+        self.gather(|i| self.part(i).best(&s, &own.of(i), &counts, take), |i, found| {
+            let found = found?.into_iter().map(|(s, x)| (Key::new(i, s), x));
             if self.alone() {
                 all = found.collect();
                 return Ok(());
@@ -843,8 +895,9 @@ impl<'a> Parts<'a> {
         let own = self.part(k.part()).best(s, &only, &counts, 1)?.first().map(|h| h.1);
         let mut sum = Tally::default();
         if let Some(own) = own {
-            self.scoped(scope, |i, scope| {
-                let t = self.part(i).tally(s, scope, &counts, own)?;
+            let scopes = self.scopes(scope);
+            self.gather(|i| self.part(i).tally(s, &scopes.of(i), &counts, own), |_, t| {
+                let t = t?;
                 sum.better += t.better;
                 sum.equal += t.equal;
                 sum.compared += t.compared;
@@ -855,19 +908,38 @@ impl<'a> Parts<'a> {
     }
 
     /// Scores by a formula, in no order.
-    pub fn formula(&self, f: &Expr, defaults: &Value, scope: &Scope, of: &Candidates) -> ApiResult<Scored> {
+    pub fn formula(
+        &self,
+        f: (&Expr, &Value),
+        defaults: &Value,
+        scope: &Scope,
+        of: &Candidates,
+    ) -> ApiResult<Scored> {
         let mut out = Vec::new();
         let mut failed: Option<(usize, ApiError)> = None;
-        for (i, (own, at)) in self.split(&of.keys, |k| (k.part(), k.slot)).into_iter().enumerate() {
-            let scores = if self.alone() { Cow::Borrowed(&of.scores[..]) } else { Cow::Owned(of.some(&at)) };
+        let own = self.split(&of.keys, |k| (k.part(), k.slot));
+        let ask = |i: usize| {
+            let (own, at) = &own[i];
+            let all = &of.scores[..];
+            let scores = if self.alone() { Cow::Borrowed(all) } else { Cow::Owned(pick(all, at)) };
             let scope = Scope { filters: scope.filters, without: scope.without, among: Some(&own[..]) };
-            match self.part(i).formula(f, defaults, &scope, &scores) {
+            self.part(i).formula(f, defaults, &scope, &scores)
+        };
+        self.gather(ask, |i, found| {
+            let at = &own[i].1;
+            match found {
                 Ok(found) => out.extend(found.into_iter().map(|(s, x)| (Key::new(i, s), x))),
-                // The first candidate that fails is the one to name, as in a single part.
-                Err((c, e)) if failed.as_ref().is_none_or(|f| at[c] < f.0) => failed = Some((at[c], e)),
-                Err(_) => {}
+                // The first candidate that fails is the one to name, as in a single part. A part
+                // that was asked for nothing can still fail to answer.
+                Err((c, e)) => {
+                    let c = at.get(c).copied().unwrap_or(0);
+                    if failed.as_ref().is_none_or(|f| c < f.0) {
+                        failed = Some((c, e));
+                    }
+                }
             }
-        }
+            Ok(())
+        })?;
         failed.map_or(Ok(out), |f| Err(f.1))
     }
 
@@ -923,12 +995,13 @@ impl<'a> Parts<'a> {
         self.part(k.part()).failed(k.slot, filters, sent)
     }
 
-    /// What an update changes in each part. Nothing is changed if any part refuses.
+    /// What an update changes in each part of this process. Nothing is changed if any part
+    /// refuses.
     pub fn changes(&self, mut update: Update) -> ApiResult<Vec<Vec<Change>>> {
-        let (own, mut out) = (update.split(self.0.len()), Vec::new());
+        let (own, mut out) = (update.split(self.here.len()), Vec::new());
         let mut failed: Option<(usize, ApiError)> = None;
-        for (part, own) in self.all().zip(own) {
-            match part.changes(&update, own) {
+        for (part, own) in self.each().zip(own) {
+            match update.changes(own, part) {
                 Ok(changes) => out.push(changes),
                 // The first mistake in the request is the one to name.
                 Err(e) if failed.as_ref().is_none_or(|f| e.0 < f.0) => failed = Some(e),
@@ -941,7 +1014,18 @@ impl<'a> Parts<'a> {
     /// Nobody has to wait while payloads are read from files.
     pub fn facet(self, path: &str, filter: Option<&Filter>) -> Facets {
         let mut all = Facets::new();
-        let later: Vec<Later> = self.all().filter_map(|p| p.facet(path, filter, &mut all)).collect();
+        if !self.far.is_empty() {
+            let own = |p: &dyn Part| {
+                let mut own = Facets::new();
+                p.facet(path, filter, &mut own);
+                own
+            };
+            for (text, (v, n)) in self.from_all(own).into_iter().flatten() {
+                all.entry(text).or_insert((v, 0)).1 += n;
+            }
+            return all;
+        }
+        let later: Vec<Later> = self.each().filter_map(|p| p.facet(path, filter, &mut all)).collect();
         drop(self);
         later.into_iter().for_each(|l| l.each(|p| tell(p, path, &mut all)));
         all
@@ -994,6 +1078,20 @@ impl<'a> Parts<'a> {
             }
             Stored::Here(v) => Ok(v),
         }
+    }
+}
+
+/// What a search may return, for each part.
+struct Scopes<'a> {
+    filters: Option<&'a [&'a Filter]>,
+    without: &'a HashSet<PointId>,
+    own: Option<Vec<Vec<u32>>>,
+}
+
+impl Scopes<'_> {
+    fn of(&self, part: usize) -> Scope<'_, u32> {
+        let among = self.own.as_ref().map(|o| &o[part][..]);
+        Scope { filters: self.filters, without: self.without, among }
     }
 }
 
