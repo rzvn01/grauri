@@ -117,8 +117,23 @@ def slow():
     begin = time.time()
     ok(A, "PUT", "/collections/f/index?wait=true", {"field_name": "n", "field_schema": "integer"}, timeout=200)
     took = time.time() - begin
-    end.set(), [t.join() for t in all]
+    # A collection that is deleted meanwhile holds up nobody either.
+    fill(A, "h")
+    late = threading.Thread(target=ask, args=(A, "PUT", "/collections/h/index?wait=true", {"field_name": "n", "field_schema": "integer"}), kwargs={"timeout": 200})
+    late.start()
+    time.sleep(2)
+    longest["g"] = 0
+    begin = time.time()
+    ok(A, "DELETE", "/collections/h", timeout=100)
+    assert time.time() - begin < 15, f"deleting took {time.time() - begin:.1f} s"
+    time.sleep(35)
+    assert longest["g"] < 6, longest
+    end.set(), [t.join() for t in all], late.join()
     time.sleep(12)
+    end = time.time() + 40
+    while parts(B) != 2:
+        assert time.time() < end, f"{parts(B)} parts are left"
+        time.sleep(1)
     assert took > 39 and "n" in ok(A, "GET", "/collections/f")["payload_schema"]
     assert longest["g"] < 6 and longest["f"] > 30, f"writes waited {longest}"
     stop()

@@ -2283,7 +2283,14 @@ impl Db {
         let Some(c) = self.collections.read().get(name).cloned() else {
             return Ok(false);
         };
-        let quiet = c.gate.quiet();
+        // Whoever asks for a part holds up all changes with a higher number meanwhile.
+        let quiet = match c.share {
+            0 => c.gate.quiet(),
+            _ => match c.gate.enter_within(SHORTLY) {
+                Some(entry) => entry.quiet(),
+                None => return Err(ApiError::Outside(far::OCCUPIED.into())),
+            },
+        };
         let mut aliases = self.aliases.read().clone();
         for old in aliases.iter().filter(|(_, to)| *to == name).map(|(a, _)| a.as_str()).chain([name]) {
             if !old.starts_with(HIDDEN) {

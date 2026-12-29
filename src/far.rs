@@ -164,6 +164,8 @@ pub type Term = (u64, u64, u64);
 /// The answer to a change of points while somebody has the collection for long, for example to
 /// build an index. Nothing was tried.
 pub const OCCUPIED: &str = "the collection is occupied";
+/// Changes of points wait so long for that.
+const OCCUPIED_FOR: Duration = Duration::from_secs(60);
 /// The answer to a change with a lower number.
 pub const OUTDATED: &str = "the front has sent something newer meanwhile";
 /// A change is tried again for so long while a cell does not answer.
@@ -347,12 +349,18 @@ impl Cells {
                 Ok((Err(ApiError::Outside(m)), _)) if m == OUTDATED => {
                     // Nothing was stored. Another change of this leader was lost meanwhile, or
                     // another one leads.
-                    if self.lost.load(Ordering::SeqCst) == term.2 || Instant::now() > end {
+                    let most = if way == Way::Slow { LONG } else { 2 * PATIENCE };
+                    if self.lost.load(Ordering::SeqCst) == term.2 || begun.elapsed() > most {
                         return Err(ApiError::Standby);
                     }
                 }
-                // As in an undivided collection, changes wait until it is done.
-                Ok((Err(ApiError::Outside(m)), _)) if m == OCCUPIED && begun.elapsed() < LONG => {
+                // As in an undivided collection, changes wait until it is done. But not for long: a
+                // client that has given up must not find its change after a newer one.
+                Ok((Err(ApiError::Outside(m)), _)) if m == OCCUPIED => {
+                    if what == DELETE || begun.elapsed() > OCCUPIED_FOR {
+                        let m = "a part of the collection is busy with a change of its settings. Nothing was changed there; try again later";
+                        return Err(ApiError::Outside(m.into()));
+                    }
                     std::thread::sleep(Duration::from_millis(200));
                     end = Instant::now() + PATIENCE;
                 }

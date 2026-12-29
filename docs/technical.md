@@ -68,6 +68,7 @@ What is different:
 - A write is stored by each cell for itself. If one of them fails, others may have stored their points, and the answer says so. Sending the request again is safe.
 - A search that needs a cell which does not answer fails and names it. Nothing is left out silently. It waits up to 20 seconds before that, so a change of the leader in a cell is only a pause.
 - A single request can see one part of a write a moment before the others.
+- While a part is busy with a change of its settings, for example with a new index, writes to this collection wait for up to a minute and then get an error. Build indexes before many programs write.
 - Settings, indexes and vector names are changed in all parts. If that is interrupted, the client gets an error, and the front brings all parts into line with its own settings within seconds. So a removal is finished, and an addition is taken back. Parts of deleted collections that are left are removed after 15 minutes.
 - Snapshots of divided collections are refused. `grauri copy` reads and writes them.
 - Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.

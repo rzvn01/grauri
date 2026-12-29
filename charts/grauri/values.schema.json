@@ -17,6 +17,7 @@
     },
     "imagePullSecrets": {"type": "array", "items": {"type": "object"}},
     "existingSecret": {"type": "string"},
+    "cells": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[^/,:\\s]+:[0-9]+$"}},
     "tokens": {"type": "boolean"},
     "oidc": {
       "type": "object",
