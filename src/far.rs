@@ -161,6 +161,9 @@ enum Lost {
 /// has given it up and something newer was stored.
 pub type Term = (u64, u64, u64);
 
+/// The answer to a change of points while somebody has the collection for long, for example to
+/// build an index. Nothing was tried.
+pub const OCCUPIED: &str = "the collection is occupied";
 /// The answer to a change with a lower number.
 pub const OUTDATED: &str = "the front has sent something newer meanwhile";
 /// A change is tried again for so long while a cell does not answer.
@@ -326,7 +329,10 @@ impl Cells {
         put: &dyn Fn(&mut Vec<u8>),
     ) -> ApiResult<()> {
         let db = self.db.upgrade().ok_or(ApiError::Standby)?;
-        let end = Instant::now() + PATIENCE;
+        let begun = Instant::now();
+        let mut end = begun + PATIENCE;
+        // Tests have this process at several places. It is always the first one.
+        let place = if matches!(self.places.get(cell), Some(Place::Here)) { 0 } else { cell };
         loop {
             let (front, epoch) = db.front_term()?;
             let term: Term = (epoch.0, epoch.1, self.lost.load(Ordering::SeqCst));
@@ -334,7 +340,7 @@ impl Cells {
             let sent = self.put_and_send::<()>(cell, name, (what, way), &[], &|q| {
                 front.put(q);
                 term.put(q);
-                cell.put(q);
+                place.put(q);
                 put(q);
             });
             match sent {
@@ -344,6 +350,11 @@ impl Cells {
                     if self.lost.load(Ordering::SeqCst) == term.2 || Instant::now() > end {
                         return Err(ApiError::Standby);
                     }
+                }
+                // As in an undivided collection, changes wait until it is done.
+                Ok((Err(ApiError::Outside(m)), _)) if m == OCCUPIED && begun.elapsed() < LONG => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    end = Instant::now() + PATIENCE;
                 }
                 Ok((done, _)) => return done,
                 Err(Lost::Never(_)) if Instant::now() < end => {
@@ -751,7 +762,7 @@ fn unread() -> ApiError {
 }
 
 /// `GRAURI_SLOW_SETTINGS_MS`, only for tests: as if all points had to be read.
-fn slowly() {
+pub fn slowly() {
     static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
     let given = GIVEN.get_or_init(|| std::env::var("GRAURI_SLOW_SETTINGS_MS").ok()?.parse().ok());
     given.iter().for_each(|ms| std::thread::sleep(Duration::from_millis(*ms)));
@@ -762,11 +773,13 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
     // Until the change is stored, nobody with a higher number begins. Changes of settings can take
     // long, and others must not wait for them. If one of them comes late, the front notices it and
     // puts it right.
-    let front = db.accept(&front, term, cell)?;
-    let _front = Some(front).filter(|_| what < SCHEMA);
-    if what >= SCHEMA {
+    let accepted = db.accept(&front, term, cell)?;
+    let _front = (what < SCHEMA).then_some(accepted);
+    // Asked again once the collection is free: others can have come first while this one waited.
+    let still = || {
         slowly();
-    }
+        db.still(term)
+    };
     match what {
         CHANGE => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
@@ -783,24 +796,24 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
             let (field, spec) = <(String, Option<Value>)>::read(b).ok_or_else(unread)?;
             let c = db.hidden(name)?;
             if c.held().settings().schema().get(&field).map(|f| &f.spec) != spec.as_ref() {
-                db.set_schema_of(&c, name, &field, spec.as_ref())?;
+                db.set_schema_of(&c, name, &field, spec.as_ref(), &still)?;
             }
         }
         SETTINGS => {
             let new = Value::read(b).ok_or_else(unread)?;
-            db.change_settings_of(&db.hidden(name)?, name, &new, false)?;
+            db.change_settings_of(&db.hidden(name)?, name, &new, false, &still)?;
         }
         REPLACE => {
             let new = Value::read(b).ok_or_else(unread)?;
-            db.change_settings_of(&db.hidden(name)?, name, &new, true)?;
+            db.change_settings_of(&db.hidden(name)?, name, &new, true, &still)?;
         }
         ADD_VECTOR => {
             let (vector, spec) = <(String, Value)>::read(b).ok_or_else(unread)?;
-            db.add_vector_to(&db.hidden(name)?, name, &vector, &spec)?;
+            db.add_vector_to(&db.hidden(name)?, name, &vector, &spec, &still)?;
         }
         REMOVE_VECTOR => {
             let vector = String::read(b).ok_or_else(unread)?;
-            db.remove_vector_from(&db.hidden(name)?, name, &vector)?;
+            db.remove_vector_from(&db.hidden(name)?, name, &vector, &still)?;
         }
         _ => return Err(unread()),
     }

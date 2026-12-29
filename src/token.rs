@@ -211,8 +211,8 @@ impl Token {
             let c = db.get(collection).map_err(gone)?;
             if c.placed.is_some() && !crate::far::waits() {
                 // Its points are in other cells. Whoever carries out the request asks them.
-                if let ["collections", _, "snapshots", ..] | ["snapshots", ..] = path {
-                    let m = "a token that depends on a collection in several cells does not allow snapshots";
+                if let ["collections", _, "snapshots", ..] | ["snapshots", ..] | ["metrics"] = path {
+                    let m = "a token that depends on a collection in several cells does not allow snapshots and metrics";
                     return Err(ApiError::Forbidden(m.into()));
                 }
             } else if crate::limits::run_for(crate::limits::USUAL, || {

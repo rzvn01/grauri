@@ -55,6 +55,11 @@ impl<T> Gate<T> {
         Entry { gate: self, handed: self.entry.lock() }
     }
 
+    /// None if somebody has the collection for longer than this.
+    pub fn enter_within(&self, time: std::time::Duration) -> Option<Entry<'_, T>> {
+        Some(Entry { gate: self, handed: self.entry.try_lock_for(time)? })
+    }
+
     /// Nobody changes the collection while this exists, and no change is on its way.
     pub fn quiet(&self) -> Quiet<'_, T> {
         self.enter().quiet()

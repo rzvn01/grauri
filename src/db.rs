@@ -172,6 +172,7 @@ pub struct Db {
     pub cells: OnceLock<Arc<Cells>>,
     /// See `accept`.
     front: RwLock<Front>,
+    naming: Mutex<()>,
     /// How often everything was loaded. Meanwhile, collections seem to be missing.
     loads: AtomicUsize,
     /// Parts that seem to belong to nothing, and since when.
@@ -286,6 +287,13 @@ fn grace() -> Duration {
     let given = GIVEN.get_or_init(|| std::env::var("GRAURI_ORPHAN_SECONDS").ok()?.parse().ok());
     Duration::from_secs(given.unwrap_or(900))
 }
+
+/// Asked once a collection is free for a change of its settings, whether it is still wanted.
+type Still<'a> = &'a dyn Fn() -> ApiResult<()>;
+
+/// A change of points in a part waits so long for the collection. Meanwhile it holds up all changes
+/// with a higher number.
+const SHORTLY: Duration = Duration::from_secs(3);
 
 type Early = BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>;
 
@@ -1083,6 +1091,7 @@ impl Db {
             backup: OnceLock::new(),
             cells: OnceLock::new(),
             front: RwLock::default(),
+            naming: Mutex::default(),
             loads: AtomicUsize::new(0),
             orphans: Mutex::default(),
             restores: AtomicUsize::new(0),
@@ -1275,7 +1284,7 @@ impl Db {
                     r.finish(self)?;
                 }
                 seen.insert(number);
-                open = Some((number, self.begin(name, meta.clone())?));
+                open = Some((number, self.begin(name, meta.clone(), true)?));
             }
             let (_, r) = open.as_mut().expect("just opened");
             let p = r.collection.point_of(&k, &v)?;
@@ -1297,7 +1306,7 @@ impl Db {
         }
         // Collections without points were not opened.
         for (_, (name, meta)) in found.iter().filter(|(number, _)| !seen.contains(number)) {
-            self.begin(name, meta.clone())?.finish(self)?;
+            self.begin(name, meta.clone(), true)?.finish(self)?;
         }
         if only.is_none() {
             let actions: Vec<Value> = aliases
@@ -1773,6 +1782,11 @@ impl Db {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
         let term = engine.term().map_err(|_| ApiError::Standby)?;
         if self.front.read().front.is_empty() {
+            // All parts of the first collection are made at once, and there must be one name.
+            let _one = self.naming.lock();
+            if !self.front.read().front.is_empty() {
+                return self.front_term();
+            }
             // The first time. The front is a cell as well, so it is noted there.
             let new = uuid::Uuid::new_v4().simple().to_string();
             drop(self.accept(&new, (term.0, term.1, 0), 0));
@@ -1805,9 +1819,15 @@ impl Db {
         if !self.leads_now() {
             return Err(ApiError::Standby);
         }
+        // A server that was started once as a front, but has nothing yet, can become a cell.
+        let empty = || {
+            let all = self.collections.read();
+            all.iter().all(|(name, c)| c.placed.is_none() && !name.starts_with(HIDDEN))
+        };
+        let unused = |seen: &Front| seen.front.is_empty() || seen.front != front && seen.cell == 0 && empty();
         let right = |seen: &Front| {
             let why = match seen {
-                Front { front: known, .. } if known.is_empty() => return Ok(()),
+                seen if unused(seen) => return Ok(()),
                 Front { front: known, .. } if known != front => {
                     "this server is a cell of another installation".to_string()
                 }
@@ -1821,7 +1841,7 @@ impl Db {
         loop {
             let seen = self.front.read();
             right(&seen)?;
-            let known = if seen.front.is_empty() { None } else { Some(seen.term) };
+            let known = if unused(&seen) { None } else { Some(seen.term) };
             match Some(term).cmp(&known) {
                 std::cmp::Ordering::Less => return Err(ApiError::Outside(far::OUTDATED.into())),
                 std::cmp::Ordering::Equal => return Ok(seen),
@@ -1829,7 +1849,7 @@ impl Db {
             }
             let mut seen = self.front.write();
             right(&seen)?;
-            if seen.front.is_empty() || term > seen.term {
+            if unused(&seen) || term > seen.term {
                 let new = Front { front: front.to_string(), term, cell };
                 let raw = serde_json::to_vec(&new).expect("a name and numbers");
                 let _kept = self.write(vec![Op::Put(FRONT.into(), raw)])?;
@@ -1841,6 +1861,15 @@ impl Db {
     /// How many parts of collections of the front are here.
     pub fn parts_held(&self) -> usize {
         self.collections.read().keys().filter(|n| n.starts_with(HIDDEN)).count()
+    }
+
+    /// Whether nothing with a higher number was here since a change was accepted. Whoever asks has a
+    /// collection, and others can wait for that while they are accepted.
+    pub(crate) fn still(&self, term: Term) -> ApiResult<()> {
+        match self.front.read_recursive().term > term {
+            true => Err(ApiError::Outside(far::OUTDATED.into())),
+            false => Ok(()),
+        }
     }
 
     /// Everything here that belongs to collections of the front.
@@ -2044,7 +2073,7 @@ impl Db {
         if let Some(placed) = &c.placed {
             self.tell(placed, far::SETTINGS, |_, q| new.put(q))?;
         }
-        self.change_settings_of(&c, name, new, false)
+        self.change_settings_of(&c, name, new, false, &|| Ok(()))
     }
 
     /// `whole`: these are all settings, not only some that change.
@@ -2054,17 +2083,21 @@ impl Db {
         name: &str,
         new: &Value,
         whole: bool,
+        still: Still,
     ) -> ApiResult<()> {
         let turn = self.turn();
         let _changes = self.lock(c, name)?;
+        still()?;
         let real = self.name_of(c)?;
         let old = c.config.read().clone();
         let mut config = if whole { new.clone() } else { old.clone() };
-        for (k, v) in new.as_object().into_iter().flatten().filter(|(k, v)| !v.is_null() && *k != "vectors") {
+        let some = new.as_object().filter(|_| !whole);
+        for (k, v) in some.into_iter().flatten().filter(|(k, v)| !v.is_null() && *k != "vectors") {
             change_setting(&mut config, k, v);
         }
         let single = config["vectors"].get("size").is_some_and(|s| !s.is_object());
-        for (vector, new) in new["vectors"].as_object().into_iter().flatten() {
+        let named = new["vectors"].as_object().filter(|_| !whole);
+        for (vector, new) in named.into_iter().flatten() {
             let one = if single && vector.is_empty() {
                 Some(&mut config["vectors"])
             } else {
@@ -2129,7 +2162,7 @@ impl Db {
                 spec.put(q);
             })?;
         }
-        self.add_vector_to(&c, name, vector, spec)
+        self.add_vector_to(&c, name, vector, spec, &|| Ok(()))
     }
 
     pub(crate) fn add_vector_to(
@@ -2138,6 +2171,7 @@ impl Db {
         name: &str,
         vector: &str,
         spec: &Value,
+        still: Still,
     ) -> ApiResult<u64> {
         let odd = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
         if vector.len() > 200 || vector.contains(odd) || [".", ".."].contains(&vector) {
@@ -2151,7 +2185,7 @@ impl Db {
         let keys = ["size", "distance", "datatype", "multivector_config", "modifier"];
         let given: Map<String, Value> =
             given.clone().into_iter().filter(|(k, v)| keys.contains(&k.as_str()) && !v.is_null()).collect();
-        self.change_vectors(c, name, |config, versions| {
+        self.change_vectors(c, name, still, |config, versions| {
             if config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
                 config["vectors"] = json!({"": config["vectors"]});
             }
@@ -2177,15 +2211,21 @@ impl Db {
         let c = self.get(name)?;
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
         // Here first: whoever finds only a part of it removed goes on, see `align`.
-        let done = self.remove_vector_from(&c, name, vector)?;
+        let done = self.remove_vector_from(&c, name, vector, &|| Ok(()))?;
         if let Some(placed) = &c.placed {
             self.tell(placed, far::REMOVE_VECTOR, |_, q| put_text(vector, q))?;
         }
         Ok(done)
     }
 
-    pub(crate) fn remove_vector_from(&self, c: &Arc<Collection>, name: &str, vector: &str) -> ApiResult<u64> {
-        self.change_vectors(c, name, |config, _| {
+    pub(crate) fn remove_vector_from(
+        &self,
+        c: &Arc<Collection>,
+        name: &str,
+        vector: &str,
+        still: Still,
+    ) -> ApiResult<u64> {
+        self.change_vectors(c, name, still, |config, _| {
             if vector.is_empty() && config["vectors"].get("size").is_some_and(|s| !s.is_object()) {
                 config["vectors"] = json!({});
                 return Ok(true);
@@ -2200,10 +2240,12 @@ impl Db {
         &self,
         c: &Arc<Collection>,
         name: &str,
+        still: Still,
         edit: impl FnOnce(&mut Value, &mut BTreeMap<String, u64>) -> ApiResult<bool>,
     ) -> ApiResult<u64> {
         let turn = self.turn();
         let _changes = self.lock(c, name)?;
+        still()?;
         let real = self.name_of(c)?;
         let old = (c.config.read().clone(), c.versions.read().clone());
         let (mut config, mut versions) = old.clone();
@@ -2421,7 +2463,7 @@ impl Db {
                 SNAPSHOT if open.is_none() => {
                     let to = section.take().ok_or_else(damaged)?;
                     let meta = serde_json::from_slice(&payload).map_err(|_| damaged())?;
-                    *open = Some(self.begin(&to, meta)?);
+                    *open = Some(self.begin(&to, meta, false)?);
                 }
                 SNAPSHOT => {
                     if let Some(row) = last.replace(payload) {
@@ -2455,9 +2497,10 @@ impl Db {
         Ok(done)
     }
 
-    fn begin(&self, name: &str, mut meta: Value) -> ApiResult<Restore> {
-        // Parts of collections in several cells have names that clients cannot use.
-        if !name.starts_with(HIDDEN) || meta["share"].is_null() {
+    /// `own`: it comes from a backup. Then it can be a part of a collection in several cells, with a
+    /// name that clients cannot use.
+    fn begin(&self, name: &str, mut meta: Value, own: bool) -> ApiResult<Restore> {
+        if !own || !name.starts_with(HIDDEN) || meta["share"].is_null() {
             check_name(name)?;
         }
         let mut number = self.admin.lock();
@@ -2522,7 +2565,7 @@ impl Db {
                 spec.cloned().put(q);
             })?;
         }
-        self.set_schema_of(&c, name, field, spec)
+        self.set_schema_of(&c, name, field, spec, &|| Ok(()))
     }
 
     pub(crate) fn set_schema_of(
@@ -2531,9 +2574,11 @@ impl Db {
         name: &str,
         field: &str,
         spec: Option<&Value>,
+        still: Still,
     ) -> ApiResult<u64> {
         let turn = if spec.is_some() { self.turn() } else { None };
         let _changes = self.lock(c, name)?;
+        still()?;
         let real = self.name_of(c)?;
         let more = if spec.is_some() { c.held().slots() * 64 } else { 0 };
         let _claim = self.claim(turn, more, more)?;
@@ -2632,12 +2677,14 @@ impl Db {
         };
         let done = crate::limits::beside(asked.len(), one);
         let some = done.iter().any(Result::is_ok);
+        // If a part says that nothing was tried, others can still have done something.
+        let nothing = done.iter().all(|d| matches!(d, Err(ApiError::Standby)));
         done.into_iter().collect::<ApiResult<()>>().map_err(|e| match e {
             ApiError::Outside(m) if some => {
                 ApiError::Outside(format!("{m}. Other parts of the collection have stored their points"))
             }
             // The relay would send all of it again.
-            ApiError::Standby if some && !again => ApiError::Outside(
+            ApiError::Standby if !nothing && !again => ApiError::Outside(
                 "the leader changed. Some parts of the collection have stored their points, others not"
                     .into(),
             ),
@@ -2647,7 +2694,16 @@ impl Db {
     }
 
     fn update_here(&self, c: &Collection, name: &str, update: Update, again: bool) -> ApiResult<u64> {
-        let entry = self.enter(c, name)?;
+        let entry = match c.share {
+            0 => self.enter(c, name)?,
+            _ => match c.gate.enter_within(SHORTLY) {
+                None => return Err(ApiError::Outside(far::OCCUPIED.into())),
+                Some(_) if c.gate.is_closed() => {
+                    return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")))
+                }
+                Some(entry) => entry,
+            },
+        };
         if !update.is_plain() {
             // It would be worked out from points that others are about to replace.
             entry.settle();

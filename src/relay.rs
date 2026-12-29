@@ -384,6 +384,28 @@ fn mark(headers: &mut HeaderMap, at: &Position) {
     }
 }
 
+/// Notices within about 30 seconds that the other machine is gone, also while it only computes and
+/// says nothing.
+fn keep_alive(tcp: &TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let options = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+    ];
+    for (level, name, value) in options {
+        let value: libc::c_int = value;
+        let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the socket is open, and the option is a whole number that lives until the call ends.
+        let done = unsafe { libc::setsockopt(tcp.as_raw_fd(), level, name, (&raw const value).cast(), size) };
+        if done != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Connector {
     /// Certificate that the other side has to show. Empty: no encryption.
@@ -471,6 +493,7 @@ impl tower::Service<Uri> for Connector {
             let tcp = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(address));
             let tcp = tcp.await.map_err(late)??;
             tcp.set_nodelay(true)?;
+            keep_alive(&tcp)?;
             if expected.is_empty() {
                 return Ok(Io(TokioIo::new(Stream::Plain(tcp))));
             }

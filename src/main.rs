@@ -1104,7 +1104,9 @@ async fn run() {
                 h.group().iter().for_each(|g| g.renew_certificate(&f));
             }
         });
-        tokio::spawn(tls.renew(std::time::Duration::from_secs(60), notice));
+        // Other cells can show a new certificate before this server has read it.
+        let every = if cells.is_some() { 5 } else { 60 };
+        tokio::spawn(tls.renew(std::time::Duration::from_secs(every), notice));
     }
     tokio::join!(listen(&address, rest, tls.clone(), ha.clone()), listen(&grpc_address, grpc, tls, ha));
 }

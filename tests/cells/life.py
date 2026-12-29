@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What can go wrong around cells while nothing fails: wrong lists, a setting that takes long, a new
+"""What can go wrong around cells: wrong lists, a setting that takes long or is interrupted, a new
 certificate, and a backup that is restored into new servers.
 usage: life.py <grauri binary> [part ...]
 
@@ -99,30 +99,62 @@ def lists():
 
 
 def slow():
-    """A change of settings can take longer than any other request, and writes go on meanwhile."""
+    """A change of settings can take longer than any other request. Changes of the same collection
+    wait for it, as always, and those of others go on."""
     start("b", B, GRAURI_SLOW_SETTINGS_MS="40000"), start("d", D), start("a", A, GRAURI_CELLS=OTHERS)
-    fill(A, n=300)
-    longest, end = 0, threading.Event()
+    fill(A), fill(A, "g")
+    longest, end = {"f": 0, "g": 0}, threading.Event()
 
-    def write():
-        nonlocal longest
+    def write(name):
         n = 1000
         while not end.is_set():
             n += 1
             begin = time.time()
-            ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": n * 10 + i, "vector": [1, 1], "payload": {"n": 1}} for i in range(6)]})
-            longest = max(longest, time.time() - begin)
-    t = threading.Thread(target=write)
-    t.start()
+            ok(A, "PUT", f"/collections/{name}/points?wait=true", {"points": [{"id": n * 10 + i, "vector": [1, 1], "payload": {"n": 1}} for i in range(6)]}, timeout=200)
+            longest[name] = max(longest[name], time.time() - begin)
+    all = [threading.Thread(target=write, args=(n,)) for n in longest]
+    [t.start() for t in all]
     begin = time.time()
     ok(A, "PUT", "/collections/f/index?wait=true", {"field_name": "n", "field_schema": "integer"}, timeout=200)
     took = time.time() - begin
-    end.set(), t.join()
+    end.set(), [t.join() for t in all]
     time.sleep(12)
     assert took > 39 and "n" in ok(A, "GET", "/collections/f")["payload_schema"]
-    assert longest < 5, f"a write waited {longest:.1f} s"
+    assert longest["g"] < 6 and longest["f"] > 30, f"writes waited {longest}"
     stop()
-    print(f"slow: an index after {took:.0f} s, the longest write meanwhile took {longest:.2f} s", flush=True)
+    print(f"slow: an index after {took:.0f} s, the longest write to another collection meanwhile took {longest['g']:.1f} s", flush=True)
+
+
+def interrupted():
+    """A change of settings that reaches only some cells is taken back or finished everywhere."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS)
+    fill(A), ok(A, "PUT", "/collections/two", {"vectors": {"x": {"size": 2, "distance": "Dot"}, "y": {"size": 2, "distance": "Dot"}}, "shard_number": 3})
+    ok(A, "PUT", "/collections/two/points?wait=true", {"points": [{"id": i, "vector": {"x": [i, 1], "y": [1, i]}} for i in range(60)]})
+    before = {n: ok(A, "GET", f"/collections/{n}")["config"] for n in ("f", "two")}
+    stop("b")
+    for method, path, body in (("PATCH", "/collections/f", {"hnsw_config": {"m": 24}, "quantization_config": {"scalar": {"type": "int8"}}}), ("PUT", "/collections/f/index?wait=true", {"field_name": "n", "field_schema": "integer"}),
+                               ("PUT", "/collections/two/vectors/z", {"dense": {"size": 2, "distance": "Dot"}}), ("DELETE", "/collections/two/vectors/y", None)):
+        status, answer = ask(A, method, path, body, timeout=100)
+        assert status != 200, (method, path, answer)
+    start("b", B)
+    time.sleep(14)
+    log = open(f"{ROOT}/a.log").read()
+    assert "brought up to date" not in log, log[-500:]
+    after = {n: ok(A, "GET", f"/collections/{n}")["config"] for n in ("f", "two")}
+    assert after["f"] == before["f"] and list(after["two"]["params"]["vectors"]) == ["x"], after
+    # The parts must agree with that: names that are gone can be made again and are empty.
+    ok(A, "PUT", "/collections/two/vectors/y", {"dense": {"size": 2, "distance": "Dot"}})
+    assert not ok(A, "POST", "/collections/two/points/query", {"query": [1, 1], "using": "y", "limit": 99})["points"], "old vectors are back"
+    ok(A, "PATCH", "/collections/f", {"hnsw_config": {"m": 24}}), ok(A, "PUT", "/collections/f/index?wait=true", {"field_name": "n", "field_schema": "integer"})
+    assert count(A) == 300 and len(ok(A, "POST", "/collections/f/points/query", {"query": [1, 1], "limit": 999})["points"]) == 300
+    # What a cell says about itself.
+    stop("a")
+    start("a", A, GRAURI_CELLS=OTHERS)
+    time.sleep(12)
+    log = open(f"{ROOT}/a.log").read()
+    assert "brought up to date" not in log and count(A, "two") == 60, log[-500:]
+    stop()
+    print("interrupted: all parts agree again", flush=True)
 
 
 def certificate():
@@ -176,7 +208,7 @@ def clean():
     [p.kill() for p in procs.values()]
 
 
-for part in sys.argv[2:] or ["lists", "slow", "certificate"]:
+for part in sys.argv[2:] or ["lists", "slow", "interrupted", "certificate"]:
     globals()[part]()
     for n in ("a", "b", "d"):
         if os.path.exists(f"{ROOT}/{n}"):
