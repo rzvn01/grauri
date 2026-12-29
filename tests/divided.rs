@@ -4,9 +4,10 @@ use grauri::db::Db;
 use grauri::far::Cells;
 use grauri::{api, limits};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, LazyLock, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// The first one is undivided, the others have so many parts. The parts of the last ones are
@@ -36,9 +37,16 @@ struct Cell {
 impl Cell {
     fn start() -> Cell {
         let dir = tempfile::tempdir().unwrap();
-        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        // The system may name a port again before its server listens, and tests run side by side.
+        static USED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+        let free = || loop {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            if USED.lock().unwrap().insert(a.port()) {
+                break a.to_string();
+            }
+        };
         let address = free();
-        let process = Command::new(env!("CARGO_BIN_EXE_grauri"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_grauri"))
             .env("GRAURI_DATA", dir.path())
             .env("GRAURI_ADDRESS", &address)
             .env("GRAURI_GRPC_ADDRESS", free())
@@ -52,6 +60,7 @@ impl Cell {
             assert!(Instant::now() < end, "the cell does not start");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(process.try_wait().unwrap().is_none(), "the cell has ended");
         Cell { process, address, _dir: dir }
     }
 }
