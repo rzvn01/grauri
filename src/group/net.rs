@@ -25,7 +25,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SIGN: &str = "x-grauri-sign";
 const NONCE: &str = "x-grauri-nonce";
@@ -304,7 +304,17 @@ impl Group {
             serde_json::from_str(meta).map_err(|e| e.to_string())?;
         let raft = self.raft.get().ok_or("this member is just starting")?;
         let engine = self.engine.get().ok_or("this member is just starting")?;
-        let _one = self.receiving.try_lock().map_err(|_| "the contents are on their way already")?;
+        let mut one = self.receiving.try_lock().map_err(|_| "the contents are on their way already")?;
+        // Together with what is there now, which stays until everything has come.
+        let narrow = || {
+            let (free, all) = crate::fsio::room(&self.dir).ok()?;
+            let why =
+                "the volume has too little room to take over the contents beside what it has; make it larger";
+            (free < crate::fsio::reserve(all)).then(|| format!("{why} ({} MB are free)", free >> 20))
+        };
+        if one.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return Err("there was too little room a moment ago".into());
+        }
         let new = Incoming::new(&self.dir, engine.status().epoch).map_err(|e| e.to_string())?;
         let mut new = Some(new);
         let mut parts = Parts { body, have: Vec::new() };
@@ -312,6 +322,11 @@ impl Group {
         loop {
             let part = parts.next(&self.key, nonce, number).await?;
             number += 1;
+            if let Some(why) = narrow() {
+                eprintln!("{why}");
+                *one = Some(Instant::now());
+                return Err(why);
+            }
             let last = part.is_empty();
             let mut own = new.take().expect("it is put back");
             let done = tokio::task::spawn_blocking(move || -> Result<_, Error> {
@@ -434,6 +449,24 @@ impl Link {
     }
 }
 
+/// A member is getting everything. Its next entries stay in the log for a while.
+struct Copy(Arc<Group>, u64);
+
+impl Copy {
+    fn new(group: Arc<Group>, to: u64, last: u64) -> Copy {
+        group.copies.lock().insert(to, (last, None));
+        Copy(group, to)
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.copies.lock().get_mut(&self.1) {
+            c.1 = Some(Instant::now());
+        }
+    }
+}
+
 impl RaftNetworkV2<Kind> for Link {
     type SnapshotData = Contents;
 
@@ -492,6 +525,8 @@ impl RaftNetworkV2<Kind> for Link {
         let group = self.group.clone();
         let meta = String::from_utf8(json(&(vote, &snapshot.meta))).expect("json is text");
         // The parts are signed with a number of this transfer, which the head has to name.
+        let last = snapshot.meta.last_log_id.map_or(0, |i| i.index);
+        let _copy = Copy::new(self.group.clone(), self.to, last);
         let transfer = group.send_contents(self.to, self.address(), meta, snapshot.snapshot, o.hard_ttl());
         tokio::select! {
             done = transfer => {

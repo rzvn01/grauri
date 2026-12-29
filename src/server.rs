@@ -22,7 +22,8 @@ const FIRST: Duration = Duration::from_secs(20);
 /// Time for the headers of a request, also counted while a connection is idle.
 const HEADERS: Duration = Duration::from_secs(75);
 const MOST: usize = 10_000;
-/// The next part of a request has to arrive in this time, and all of it in the other.
+/// The next part of a request has to arrive in this time, and all of it in the other. Pods of a
+/// group send each other everything they have, which takes as long as it takes.
 const PART: Duration = Duration::from_secs(30);
 const WHOLE: Duration = Duration::from_secs(1800);
 
@@ -188,9 +189,10 @@ where
         let service = TowerToHyperService::new(router.clone().layer(axum::middleware::map_request(
             move |mut r: axum::extract::Request| async move {
                 r.extensions_mut().insert(Source(from));
+                let whole = if r.uri().path() == "/group/contents" { 24 * WHOLE } else { WHOLE };
                 r.map(|body| {
                     let after = |t| Box::pin(tokio::time::sleep(t));
-                    Body::new(Timed { body, part: after(PART), whole: after(WHOLE) })
+                    Body::new(Timed { body, part: after(PART), whole: after(whole) })
                 })
             },
         )));

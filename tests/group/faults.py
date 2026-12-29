@@ -11,6 +11,8 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
   late      the same, and the leader dies while the new volume gets everything
   half      a new volume takes the place of an old one, and the leader dies between the two
             steps of that change
+  again     the leader is alone for a while, but nobody else can lead: it goes on in the same
+            time of leading, with changes that nobody got an answer for
   two       kill two at once: nobody may acknowledge anything until one is back
   all       kill all at once and start them with another API key
   crash     let one end by itself in the middle of writing a file
@@ -21,7 +23,7 @@ that acknowledged it, and values never go backwards. A write is all or nothing."
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "two", "all", "crash"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash"]
 NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
@@ -291,6 +293,29 @@ def carry_out(fault):
         if code is None:
             end(victim, signal.SIGKILL)
         start(victim)
+    elif kind == "again":
+        dead, alone = R.sample(others, 2)
+        name = f"x{sum(rounds.values())}"
+        call(first, "PUT", f"/collections/{name}", {"vectors": {}})
+        end(dead, signal.SIGKILL)
+        cut(alone, True)
+        try:
+            asked = []
+            for what, body in ((("DELETE", f"/collections/{name}"), None), (("PUT", f"/collections/{name}-new"), {"vectors": {}})):
+                asked.append(threading.Thread(target=attempt, args=(first, *what, body)))
+                asked[-1].start()
+            time.sleep(R.uniform(2.3, 5))
+        finally:
+            cut(alone, False)
+        leader()
+        [t.join() for t in asked]
+        start(dead)
+        ready(dead)
+        # Whoever leads must know what became of them.
+        until = time.time() + 20
+        while len(have := {n: str(sorted(x["name"] for x in call(n, "GET", "/collections")["collections"])) for n in NODES}) and len(set(have.values())) > 1:
+            assert time.time() < until, f"the servers have different collections: {have}, leader {leaders()}"
+            time.sleep(0.1)
     elif kind == "two":
         both = R.sample(NODES, 2)
         [end(n, signal.SIGKILL) for n in both]
@@ -312,6 +337,13 @@ def carry_out(fault):
             call(on, "PUT", C + "/points?wait=true", {"points": [{"id": 10_000 + i * 10 + j % 3, "vector": [1, 1], "payload": {"n": 0, "big": big}} for j in range(8)]}, timeout=60)
         start(victim)
     return kind
+
+
+def attempt(n, method, path, body):
+    try:
+        call(n, method, path, body)
+    except OSError:
+        pass
 
 
 def members(want, patience=60):
