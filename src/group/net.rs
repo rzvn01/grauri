@@ -259,7 +259,7 @@ impl Group {
         }
         if what == "hello" {
             let other: Hello = read(body)?;
-            self.met(&other);
+            self.met(&other, false);
             return Ok(json(&self.hello()));
         }
         let raft = self.raft.get().ok_or("this member is just starting")?;
@@ -293,7 +293,7 @@ impl Group {
             "lead" => Ok(json(&raft.handle_transfer_leader(read(body)?).await.map_err(|e| text(&e))?)),
             "join" => {
                 let other: Hello = read(body)?;
-                self.met(&other);
+                self.met(&other, false);
                 self.let_in(other).await?;
                 Ok(json(&true))
             }

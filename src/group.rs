@@ -11,7 +11,7 @@ pub mod state;
 use crate::engine::{read_manifest, Engine, Error, Lead, Op, Pending};
 use crate::follow::Beat;
 use crate::frame;
-use crate::relay::Connector;
+use crate::relay::{Connector, UNKNOWN};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use net::{Hello, Links};
@@ -309,7 +309,9 @@ impl Group {
         };
         // The one that all share, and the one that the leader names in its signed messages.
         let shared = self.fingerprint.lock().unwrap().clone();
-        let named = self.known.lock().get(&id).map(|(h, _)| h.fingerprint.clone()).unwrap_or_default();
+        // Without a message so far, its address is from the log and may belong to somebody else by now.
+        let named = self.known.lock().get(&id).map(|(h, _)| h.fingerprint.clone());
+        let named = named.unwrap_or_else(|| UNKNOWN.into());
         let both = [shared, named].into_iter().filter(|f| !f.is_empty()).collect::<Vec<_>>();
         let fingerprint = both.join(",");
         let (address, grpc) = (member.address, member.grpc);
@@ -346,17 +348,28 @@ impl Group {
         }
     }
 
-    fn met(&self, other: &Hello) {
-        self.known.lock().insert(other.id, (other.clone(), Instant::now()));
+    /// `answered`: it answered a question of this pod just now. Another message may be an old one that
+    /// somebody recorded, so it cannot say by itself that a member has no certificate.
+    fn met(&self, other: &Hello, answered: bool) {
+        let (mut known, mut other) = (self.known.lock(), other.clone());
+        if other.fingerprint.is_empty() && !answered {
+            let said = |h: &Hello| h.fingerprint.is_empty() && h.member.address == other.member.address;
+            if !known.get(&other.id).is_some_and(|(h, _)| said(h)) {
+                other.fingerprint = UNKNOWN.into();
+            }
+        }
+        known.insert(other.id, (other, Instant::now()));
     }
 
     async fn greet(&self) -> Vec<Hello> {
         let me = self.hello();
         let time = Duration::from_secs(2);
-        let all = self.others.iter().map(|a| self.ask::<_, Hello>("hello", 0, a, &me, time));
-        let all: Vec<Hello> = futures_util::future::join_all(all).await.into_iter().flatten().collect();
-        all.iter().for_each(|h| self.met(h));
-        all
+        let ask = async |a: &String| {
+            let hello = self.ask::<_, Hello>("hello", 0, a, &me, time).await.ok()?;
+            self.met(&hello, true);
+            Some(hello)
+        };
+        futures_util::future::join_all(self.others.iter().map(ask)).await.into_iter().flatten().collect()
     }
 
     /// Tells the others the own address, and becomes a member if this volume is none.

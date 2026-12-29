@@ -317,6 +317,9 @@ impl Relay {
             // Versions before 0.16 name no certificate if they were given none.
             return Sent::Unreached;
         }
+        if leader.fingerprint == UNKNOWN {
+            return Sent::Unreached;
+        }
         let scheme = if leader.fingerprint.is_empty() { "http" } else { "https" };
         self.expected.lock().unwrap().clone_from(&leader.fingerprint);
         let rest = r.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -496,6 +499,10 @@ impl tower::Service<Uri> for Connector {
             tcp.set_nodelay(true)?;
             keep_alive(&tcp)?;
             if expected.is_empty() {
+                if uri.scheme_str() == Some("https") {
+                    // Another request, to a leader of an old version, came in between.
+                    return Err(std::io::ErrorKind::ConnectionRefused.into());
+                }
                 return Ok(Io(TokioIo::new(Stream::Plain(tcp))));
             }
             let mut config = config(expected).map_err(std::io::Error::other)?;
@@ -523,6 +530,9 @@ struct Pinned {
     expected: String,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
+
+/// Instead of a fingerprint: the leader has not named one so far, which is not the same as having none.
+pub const UNKNOWN: &str = "unknown";
 
 pub fn fingerprint(cert: &CertificateDer) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, cert);

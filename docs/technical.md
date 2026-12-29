@@ -93,6 +93,7 @@ How it works:
 - Without a majority, nothing is acknowledged. The pods that are left still answer searches. If the pod is restarted then, it answers again once there is a leader, because it cannot know what it has missed.
 - A read with `consistency` asks a majority whether the leader still leads.
 - The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate. Requests of clients that a pod passes on to the leader are always encrypted, see [Security](../SECURITY.md#inside-a-cluster).
+- To set or remove `tlsSecret`, scale the StatefulSet to 0 first. Pods with and without it do not understand each other, so an update of one pod after the other would stop at the first one.
 
 A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
 

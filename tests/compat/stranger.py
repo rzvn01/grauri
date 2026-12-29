@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """No key reaches a stranger that has the address of a leader that failed, and pods without a certificate talk
-encrypted. usage: stranger.py <binary> [<binary of the first leader>]"""
+encrypted. usage: stranger.py <binary> [<binary of the first leader>]   (the leader has to be 0.16 or later)"""
 import atexit, http.client, json, os, socket, subprocess, sys, tempfile, threading, time
 from qdrant_client import QdrantClient, models as m
 
@@ -45,7 +45,7 @@ class Between(threading.Thread):
 
     def __init__(self, port):
         super().__init__(daemon=True)
-        self.seen, self.guests = bytearray(), 0
+        self.first, self.guests = set(), 0
         self.s = socket.socket()
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.s.bind(("127.0.0.1", port))
@@ -61,8 +61,8 @@ class Between(threading.Thread):
     def read(self, c):
         c.settimeout(3)
         try:
+            self.first.add(c.recv(16, socket.MSG_PEEK))
             while part := c.recv(65536):
-                self.seen += part
                 if b"\r\n\r\n" in part:
                     c.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
         except OSError:
@@ -103,11 +103,12 @@ def write_grpc(i):
 writers = [threading.Thread(target=w, args=(i,)) for i in range(20) for w in (write, write_grpc)]
 [w.start() for w in writers], [w.join() for w in writers]
 assert stranger.guests and second_port.guests, "the standby asked nobody, so this shows nothing"
-assert KEY.encode() not in second_port.seen, "the stranger got the key over gRPC"
-assert KEY.encode() not in stranger.seen, f"the stranger got the key: {bytes(stranger.seen[:200])}"
+# Nothing but the beginning of TLS, which ends when the stranger cannot prove who it is.
+plain = [b for b in stranger.first | second_port.first if b[:1] != b"\x16"]
+assert not plain, f"the stranger got requests in plain text: {plain}"
 assert answers == [200] * 40, answers
 wait(lambda: call(1, "POST", "/collections/a/points/count", {"exact": True})[1]["result"]["count"] == 91)
-print(f"a stranger was asked {stranger.guests + second_port.guests} times and learned no key, and all changes were made")
+print(f"a stranger was asked {stranger.guests + second_port.guests} times and learned nothing, and all changes were made")
 second.terminate()
 assert second.wait(20) == 0
 print("stranger ok")

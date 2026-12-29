@@ -16,7 +16,8 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
   two       kill two at once: nobody may acknowledge anything until one is back
   all       kill all at once and start them with another API key
   crash     let one end by itself in the middle of writing a file
-  stranger  kill the leader, and somebody else has its address at once and says yes to everything
+  stranger  kill the leader, and somebody else has its address at once and says yes to everything;
+            sometimes a standby starts just then and finds nobody else
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
@@ -219,11 +220,13 @@ def silence():
 
 STRANGER = r'''
 import socket, sys, threading
-def read(c):
+def read(c, port):
     c.settimeout(3)
+    first = True
     try:
         while part := c.recv(65536):
-            sys.stdout.buffer.write(part + b"\n"), sys.stdout.flush()
+            print(port, first, repr(part), flush=True)
+            first = False
             # Clients that ask it directly get nothing: no server can protect them.
             if b"x-grauri-forwarded" in part:
                 yes = b'{"result":{"operation_id":1,"status":"completed"},"status":"ok","time":0}'
@@ -234,7 +237,7 @@ def read(c):
 def serve(port):
     s = socket.create_server(("0.0.0.0", port), backlog=64)
     while True:
-        threading.Thread(target=read, args=(s.accept()[0],), daemon=True).start()
+        threading.Thread(target=read, args=(s.accept()[0], port), daemon=True).start()
 [threading.Thread(target=serve, args=(p,)).start() for p in (7000, 7001)]
 '''
 
@@ -252,16 +255,32 @@ def carry_out(fault):
         start(victim)
     elif kind == "stranger":
         end(victim, signal.SIGKILL)
-        with open(f"{ROOT}/stranger.txt", "wb+") as heard:
+        lonely = R.random() < 0.5
+        with open(f"{ROOT}/stranger.txt", "w+") as heard:
             p = subprocess.Popen(["ip", "netns", "exec", SPACE[victim], sys.executable, "-c", STRANGER], stdout=heard)
             try:
-                time.sleep(R.uniform(3, 7))
+                if lonely:
+                    # It knows the leader only from its own log.
+                    procs[others[1]].send_signal(signal.SIGSTOP)
+                    end(others[0], signal.SIGKILL)
+                    start(others[0])
+                    until = time.time() + R.uniform(3, 6)
+                    while time.time() < until:
+                        try:
+                            call(others[0], "PUT", "/collections/nothing", {"vectors": {}}, timeout=2)
+                        except (OSError, http.client.HTTPException, ValueError):
+                            time.sleep(0.02)
+                else:
+                    time.sleep(R.uniform(3, 7))
             finally:
                 p.kill(), p.wait()
+                procs[others[1]].send_signal(signal.SIGCONT)
             heard.seek(0)
-            heard = heard.read()
-        assert heard, "nobody asked the stranger, so this shows nothing"
-        assert not [part for part in heard.split(b"\r\n\r\n") if b"x-grauri-forwarded" in part and KEY.encode() in part], "a standby gave the key to a stranger"
+            heard = heard.read().splitlines()
+        plain = [line for line in heard if "x-grauri-forwarded" in line or "PRI * HTTP/2" in line]
+        assert not plain, f"a standby passed a request on to a stranger: {plain[0][:200]}"
+        # A standby that has just started knows no certificate, so it may ask nobody.
+        assert lonely or any(line.startswith("7000 True b'\\x16") for line in heard), "no standby asked the stranger, so this shows nothing"
         start(victim)
     elif kind == "freeze":
         procs[victim].send_signal(signal.SIGSTOP)
