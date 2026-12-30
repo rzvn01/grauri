@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""What can go wrong around cells: wrong lists, a setting that takes long or is interrupted, a new
-certificate, and a backup that is restored into new servers.
+"""What can go wrong around cells: wrong lists, a setting that takes long or is interrupted, parts
+that move to other cells, a new certificate, and a backup that is restored into new servers.
 usage: life.py <grauri binary> [part ...]
 
 Needs openssl for the certificate, and for the backup an S3 server: S3, S3_KEY, S3_SECRET and S3_CA."""
-import atexit, http.client, json, os, shutil, signal, ssl, subprocess, sys, tempfile, threading, time
+import atexit, http.client, json, os, random, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, uuid
 
 BIN, KEY, BASE = sys.argv[1], "the-key-of-all-cells", int(os.environ.get("PORT", 7500))
 ROOT, procs = tempfile.mkdtemp(prefix="cells-life-"), {}
@@ -172,6 +172,218 @@ def interrupted():
     print("interrupted: all parts agree again", flush=True)
 
 
+E, SECOND = BASE + 30, BASE + 40
+MORE = f"{OTHERS},127.0.0.1:{E}"
+
+
+def place(port, name="f"):
+    """The cell of each part."""
+    c = ok(port, "GET", f"/collections/{name}/cluster")
+    cells = {s["shard_id"]: s.get("peer_id", 0) for s in c["local_shards"] + c["remote_shards"]}
+    assert c["peer_id"] == 0 and sorted(cells) == list(range(c["shard_count"])), c
+    return [cells[i] for i in range(c["shard_count"])]
+
+
+def move(port, part, source, target, name="f"):
+    return ask(port, "POST", f"/collections/{name}/cluster", {"move_shard": {"shard_id": part, "from_peer_id": source, "to_peer_id": target}}, timeout=150)
+
+
+def scroll(port, name="f"):
+    return ok(port, "POST", f"/collections/{name}/points/scroll?consistency=all", {"limit": 100000, "with_vector": True})["points"]
+
+
+def moved():
+    """A part goes to a cell that was added later, and everything in it stays as it was."""
+    r = random.Random(7)
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS)
+    ok(A, "PUT", "/collections/f", {"vectors": {"x": {"size": 24, "distance": "Cosine"}, "m": {"size": 4, "distance": "Dot", "multivector_config": {"comparator": "max_sim"}}}, "sparse_vectors": {"s": {}}, "shard_number": 3})
+    ok(A, "PUT", "/collections/f/index?wait=true", {"field_name": "n", "field_schema": "integer"})
+    some = lambda n: [r.uniform(-1, 1) for _ in range(n)]
+    sparse = lambda: {"indices": sorted(r.sample(range(60), 5)), "values": some(5)}
+    name = lambda i: i if i % 3 else str(uuid.UUID(int=i * 7919 + 1))
+    one = lambda i: {"id": name(i), "vector": {"x": some(24), "m": [some(4), some(4)], "s": sparse()}, "payload": {"n": i, "text": "ä word " * r.randrange(60), "list": [i, None, {"a": 0.1 * i}]}}
+    for at in [*range(0, 6000, 500), 1000]:
+        ok(A, "PUT", "/collections/f/points?wait=true", {"points": [one(i) for i in range(at, at + 500)]})
+    ok(A, "POST", "/collections/f/points/delete?wait=true", {"points": [name(i) for i in range(2000, 2300)]})
+    asked = [{"query": some(24), "using": "x"} for _ in range(9)] + [{"query": sparse(), "using": "s"} for _ in range(9)] + [{"query": [some(4), some(4)], "using": "m"} for _ in range(9)]
+    asked += [{**q, "filter": {"must": [{"key": "n", "range": {"gte": 700, "lt": 2500}}]}} for q in asked]
+    # The index of a copy is built anew, so its size is left out.
+    about = lambda: {k: v for k, v in ok(A, "GET", "/collections/f").items() if k != "indexed_vectors_count"}
+    look = lambda: (scroll(A), [ok(A, "POST", "/collections/f/points/query", {**q, "limit": 30, "params": {"exact": True}}) for q in asked], about())
+    before = look()
+    assert len(before[0]) == 5700
+    stop("a")
+    start("e", E), start("a", A, GRAURI_CELLS=MORE)
+    where, all = [0, 1, 2], (A, B, D, E)
+    assert place(A) == where
+    # Between two other cells, from the front to another one, and back to the front.
+    for part, target in ((1, 3), (0, 3), (1, 0)):
+        begin = time.time()
+        answer = move(A, part, where[part], target)
+        assert answer[0] == 200 and answer[1]["result"] is True, answer
+        where[part] = target
+        assert place(A) == where and [parts(p) for p in all] == [where.count(c) for c in range(4)], (where, [parts(p) for p in all])
+        after = look()
+        assert after[0] == before[0], "the points are not the same"
+        for q, old, new in zip(asked, before[1], after[1]):
+            assert old == new, f"{q} finds something else: {[x for x in zip(old['points'], new['points']) if x[0] != x[1]][:3]}"
+        assert after[2] == before[2], (before[2], after[2])
+        print(f"moved: part {part} to cell {target} in {time.time() - begin:.1f} s, {len(after[0])} points and {len(asked)} searches are the same", flush=True)
+    for part, source, target, why in ((1, 1, 2, "is in cell 0"), (1, 0, 0, "another cell"), (1, 0, 4, "another cell"), (3, 0, 1, "3 parts")):
+        status, body = move(A, part, source, target)
+        assert status == 400 and why in str(body), (status, body)
+    ok(A, "PUT", "/collections/one", {"vectors": {}})
+    assert place(A, "one") == [0] and move(A, 0, 0, 1, "one")[0] == 400 and move(A, 0, 0, 1, "none")[0] == 404
+    status, body = ask(A, "POST", "/collections/f/cluster", {"replicate_shard": {"shard_id": 0, "from_peer_id": 0, "to_peer_id": 1}})
+    assert status == 400 and "move_shard" in str(body), (status, body)
+    # It is stored, and what comes later finds the new place.
+    stop()
+    start("b", B), start("d", D), start("e", E), start("a", A, GRAURI_CELLS=MORE)
+    assert place(A) == where and look() == before
+    ok(A, "PUT", "/collections/f/index?wait=true", {"field_name": "text", "field_schema": "text"})
+    ok(A, "PUT", "/collections/f/points?wait=true", {"points": [one(i) for i in range(7000, 7100)]})
+    time.sleep(12)
+    assert count(A) == 5800 and [parts(p) for p in all] == [where.count(c) for c in range(4)]
+    assert "stays" not in open(f"{ROOT}/a.log").read()
+    stop()
+    print("moved: refusals, a restart and later changes are right", flush=True)
+
+
+def moves():
+    """Parts go back and forth while others write, delete and read. Nobody gets an error."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS, GRAURI_SLOW_MOVE_MS="60")
+    ok(A, "PUT", "/collections/f", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 3})
+    for at in range(0, 9000, 1000):
+        ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [i, 1], "payload": {"n": i, "text": "x" * 900}} for i in range(at, at + 1000)]})
+    end, wrong, acked, done = threading.Event(), [], [0] * 4, {"writes": 0, "reads": 0, "longest": 0}
+    own, short = (lambda t: [10000 + t * 100 + i for i in range(12)]), (lambda t: [20000 + t * 100 + i for i in range(6)])
+
+    def guarded(f):
+        def g(*a):
+            try:
+                f(*a)
+            except BaseException as e:
+                wrong.append(repr(e)[:400])
+        return g
+
+    @guarded
+    def write(t):
+        n = 0
+        while not end.is_set():
+            n += 1
+            begin = time.time()
+            ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [n, i], "payload": {"n": n}} for i in own(t) + short(t)]}, timeout=100)
+            acked[t] = n
+            ok(A, "POST", "/collections/f/points/delete?wait=true", {"points": short(t)}, timeout=100)
+            done["longest"] = max(done["longest"], time.time() - begin)
+            got = {p["id"]: p["payload"]["n"] for p in ok(A, "POST", "/collections/f/points", {"ids": own(t) + short(t)})}
+            assert got == {i: n for i in own(t)}, f"writer {t} has written {n} and deleted {short(t)}, and finds {got}"
+            done["writes"] += 1
+
+    @guarded
+    def read():
+        seen = {}
+        while not end.is_set():
+            t = random.randrange(4)
+            floor = acked[t]
+            got = {p["id"]: p["payload"]["n"] for p in ok(A, "POST", "/collections/f/points", {"ids": own(t)})}
+            back = [(i, got.get(i), max(floor, seen.get(i, 0))) for i in own(t) if floor and got.get(i, 0) < max(floor, seen.get(i, 0))]
+            assert not back, f"values went backwards (point, now, before): {back}"
+            seen |= got
+            done["reads"] += 1
+    all = [threading.Thread(target=write, args=(t,)) for t in range(4)] + [threading.Thread(target=read) for _ in range(2)]
+    [t.start() for t in all]
+    where = place(A)
+    for k in range(10):
+        part, goal = k % 3, list(acked)
+        target = (where[part] + 1 + k % 2) % 3
+        answer = move(A, part, where[part], target)
+        assert answer[0] == 200, answer
+        where[part] = target
+        late = time.time() + 30
+        while any(a <= b for a, b in zip(acked, goal)) and not wrong:
+            assert time.time() < late, "writes do not go on"
+            time.sleep(0.02)
+        assert place(A) == where and not wrong, (where, wrong)
+    end.set(), [t.join() for t in all]
+    assert not wrong, wrong
+    check = lambda: {p["id"]: p["payload"]["n"] for p in scroll(A)} == {**{i: i for i in range(9000)}, **{i: acked[t] for t in range(4) for i in own(t)}}
+    assert check() and [parts(p) for p in (A, B, D)] == [where.count(c) for c in range(3)]
+    stop()
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS)
+    assert check() and place(A) == where
+    stop()
+    print(f"moves: 10 moves, {done['writes']} writes with a delete and {done['reads']} reads meanwhile, all right; the longest write took {done['longest']:.1f} s", flush=True)
+
+
+STEPS = ["looks for the part", "makes room for the copy", "waits for changes that have begun", "copies points", "compares the copies", "stores the new place", "goes on with the new copy", "removes the other copy"]
+
+
+def killed():
+    """The leader of the front dies at every step of a move. After that, one entry says where the part
+    is, it is complete there and nowhere else, and it can be moved again."""
+    start("b", B), start("d", D)
+    front = {"a": A, "a2": SECOND}
+    run = lambda n: start(n, front[n], GRAURI_DATA=f"{ROOT}/a", GRAURI_CACHE=f"{ROOT}/cache-{n}", GRAURI_ADVERTISE="127.0.0.1", HOSTNAME=n, GRAURI_TAKEOVER_SECONDS="2", GRAURI_CELLS=OTHERS, GRAURI_SLOW_MOVE_MS="500", GRAURI_ORPHAN_SECONDS="1")
+    run("a"), run("a2")
+
+    def patiently(f, *a, seconds=40, **k):
+        end = time.time() + seconds
+        while True:
+            try:
+                return f(*a, **k)
+            except (OSError, AssertionError):
+                assert time.time() < end, "the front does not go on"
+                time.sleep(0.1)
+
+    def leads():
+        [n] = [n for n in front if n in procs and "grauri_leader 1" in ask(front[n], "GET", "/metrics")[1]]
+        return n
+    fill(A)
+    n, chosen = 300, [int(s) for s in os.environ.get("STEPS", "0,1,2,3,4,5,6,7").split(",")]
+    for step in [STEPS[s] for s in chosen]:
+        lead = patiently(leads)
+        other = next(x for x in front if x != lead)
+        before = patiently(place, front[other])
+        source, target = before[1], 3 - before[1]
+        asking = threading.Thread(target=lambda: patiently(lambda: None) or quiet(move, front[lead], 1, source, target))
+        asking.start()
+        end = time.time() + 30
+        while (now := [t["comment"] for t in ok(front[lead], "GET", "/collections/f/cluster")["shard_transfers"]]) != [step]:
+            assert time.time() < end and asking.is_alive(), (step, now)
+            time.sleep(0.01)
+        procs[lead].kill()
+        procs.pop(lead).wait()
+        asking.join()
+        right = target if STEPS.index(step) >= STEPS.index("goes on with the new copy") else source
+        # Writes go on at the place that counts, before anything is tidied up.
+        points = {"points": [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(n, n + 30)]}
+        patiently(ok, front[other], "PUT", "/collections/f/points?wait=true", points)
+        n += 30
+        now = place(front[other])
+        assert now == [0, right, 2], (step, now, right)
+        run(lead)
+        whole = lambda: [(p["id"], p["payload"]["n"], p["vector"]) for p in scroll(front[other])] == [(i, i, [i, 1]) for i in range(n)]
+        assert whole(), f"{step}: points are missing"
+        end = time.time() + 45
+        while (have := [parts(B), parts(D)]) != [now.count(1), now.count(2)]:
+            assert time.time() < end, f"{step}: the cells have {have} parts, but the parts are in {now}"
+            time.sleep(0.2)
+        assert place(front[other]) == now and whole(), f"{step}: the wrong copy was removed"
+        answer = move(front[other], 1, right, 3 - right)
+        assert answer[0] == 200, (step, answer)
+        assert place(front[other]) == [0, 3 - right, 2] and whole() and [parts(B), parts(D)] == [int(right == 2), 1 + int(right == 1)]
+        print(f"killed: when it {step}, the part is in the {'new' if right == target else 'old'} cell with all {n} points, and moves again", flush=True)
+    stop()
+
+
+def quiet(f, *a):
+    try:
+        return f(*a)
+    except OSError:
+        return None
+
+
 def certificate():
     def new():
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=x", "-keyout", f"{ROOT}/k", "-out", f"{ROOT}/c"], check=True, stderr=subprocess.DEVNULL)
@@ -223,9 +435,9 @@ def clean():
     [p.kill() for p in procs.values()]
 
 
-for part in sys.argv[2:] or ["lists", "slow", "interrupted", "certificate"]:
+for part in sys.argv[2:] or ["lists", "slow", "interrupted", "moved", "moves", "killed", "certificate"]:
     globals()[part]()
-    for n in ("a", "b", "d"):
+    for n in ("a", "b", "d", "e", "a2"):
         if os.path.exists(f"{ROOT}/{n}"):
             os.rename(f"{ROOT}/{n}", f"{ROOT}/{part}-{n}")
         if os.path.exists(f"{ROOT}/{n}.log"):

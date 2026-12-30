@@ -147,6 +147,15 @@ pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResul
     }
 }
 
+/// Runs `f` without the limits of the request of this thread. For changes that are carried out for
+/// it in this process: they always run to the end.
+pub fn unlimited<T>(f: impl FnOnce() -> T) -> T {
+    let outer = WORK.replace(None);
+    let done = catch_unwind(AssertUnwindSafe(f));
+    WORK.set(outer);
+    done.unwrap_or_else(|e| resume_unwind(e))
+}
+
 fn stop(why: String) -> ! {
     fail(ApiError::BadRequest(why))
 }
