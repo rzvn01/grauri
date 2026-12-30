@@ -4,7 +4,7 @@
 //! collections.
 //!
 //! `Far` is the side that asks, for one part and one request. `answer` is the other side.
-use crate::collection::{prepare, Inner, Later, SearchParams};
+use crate::collection::{as_stored, prepare, Inner, Later, SearchParams};
 use crate::db::{Collection, Db, Update};
 use crate::engine::Error;
 use crate::explain::Sent;
@@ -382,6 +382,26 @@ impl Cells {
         }
     }
 
+    /// The next points of one part after `after`, in the order of their ids and encoded as in a
+    /// snapshot: at most `most`, and fewer if they are large. One answer is one state of the part.
+    pub fn rows(
+        &self,
+        placed: &Placed,
+        part: usize,
+        after: Option<PointId>,
+        most: usize,
+    ) -> ApiResult<Vec<(PointId, Vec<u8>)>> {
+        let cell = self.name(placed.cells[part]);
+        let rows = self.ask(placed, part, (ROWS, Way::Strict), &[], &|q| (after, most).put(q));
+        rows.map_err(|e| match e {
+            // The cell has answered, but without its name.
+            ApiError::NotFound(m) | ApiError::Outside(m) if !m.starts_with(&cell) => {
+                ApiError::Outside(format!("{cell} cannot give the points of its part: {m}"))
+            }
+            e => e,
+        })
+    }
+
     /// All parts in a cell: their names, settings and payload indexes.
     pub fn list(&self, cell: usize) -> ApiResult<Vec<(String, Value, Value)>> {
         match self.put_and_send(cell, "", (LIST, Way::Strict), &[], &|_| {}) {
@@ -443,6 +463,13 @@ const POINTS: u8 = 13;
 const FACET: u8 = 14;
 const FAILED: u8 = 15;
 const LIST: u8 = 16;
+/// The next points of a part as they are stored, for a snapshot.
+const ROWS: u8 = 40;
+/// Once an answer to that has so many bytes, the rest comes with the next one. Smaller answers are
+/// not refused because of large ones at the same time.
+const PAGE: usize = 2 << 20;
+/// The same as `CHANGE`, for points of a snapshot: their vectors are as they are stored.
+pub const STORED: u8 = 41;
 /// From here on, something changes.
 pub const CHANGE: u8 = 64;
 pub const CREATE: u8 = 65;
@@ -715,11 +742,12 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
         reply(0, 0, Err(ApiError::Outside("this cell has another version than the front".into())));
         return out;
     };
-    if reads && what >= CHANGE {
+    let changes = what >= CHANGE || what == STORED;
+    if reads && changes {
         reply(0, 0, Err(unread()));
         return out;
     }
-    if what >= CHANGE {
+    if changes {
         let done = change(db, &name, what, b);
         if matches!(done, Err(ApiError::Storage(Error::Fenced))) && db.ha.is_none() {
             // Answers from this process would be outdated from now on.
@@ -789,8 +817,9 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
         db.still(term)
     };
     match what {
-        CHANGE => {
+        CHANGE | STORED => {
             let (update, again) = (Update::read(b).ok_or_else(unread)?, bool::read(b).ok_or_else(unread)?);
+            let _stored = (what == STORED).then(as_stored);
             db.change_part(name, update, again)?;
         }
         CREATE => {
@@ -1009,6 +1038,22 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
                 _ => Err(Fault::no_point(id)),
             })?;
             found.put(out);
+        }
+        ROWS => {
+            let (after, most) = <(Option<PointId>, usize)>::read(b).ok_or_else(unread)?;
+            let inner = c.parts[0].read();
+            let (mut rows, mut size) = (Vec::new(), 0);
+            // `scan` begins with the id itself.
+            for slot in inner.scan(after, None).filter(|s| Some(inner.id(*s)) != after) {
+                let raw = inner.point(slot).encode();
+                limits::spend(raw.len());
+                size += raw.len();
+                rows.push((inner.id(slot), raw));
+                if rows.len() >= most || size > PAGE {
+                    break;
+                }
+            }
+            rows.put(out);
         }
         _ => return Err(unread()),
     }

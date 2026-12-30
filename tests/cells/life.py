@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """What can go wrong around cells: wrong lists, a setting that takes long or is interrupted, a new
-certificate, and a backup that is restored into new servers.
+certificate, snapshots of collections in parts, also while others write, and a backup that is
+restored into new servers.
 usage: life.py <grauri binary> [part ...]
 
 Needs openssl for the certificate, and for the backup an S3 server: S3, S3_KEY, S3_SECRET and S3_CA."""
-import atexit, http.client, json, os, shutil, signal, ssl, subprocess, sys, tempfile, threading, time
+import atexit, http.client, json, os, random, re, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, uuid
 
 BIN, KEY, BASE = sys.argv[1], "the-key-of-all-cells", int(os.environ.get("PORT", 7500))
 ROOT, procs = tempfile.mkdtemp(prefix="cells-life-"), {}
@@ -69,7 +70,44 @@ def parts(port):
     return int(text.split("\ngrauri_parts ")[1].split()[0])
 
 
-A, B, D = BASE, BASE + 10, BASE + 20
+def file(port, method, path, data=None, kind="application/octet-stream"):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        c.request(method, path, data, {"content-type": kind, "api-key": KEY})
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def snapshot(port, name=None):
+    """Makes one of a collection, or of everything, and gives its place and contents."""
+    path = (f"/collections/{name}" if name else "") + "/snapshots"
+    made = ok(port, "POST", path)
+    assert made["name"] in [s["name"] for s in ok(port, "GET", path)], made
+    status, data = file(port, "GET", f"{path}/{made['name']}")
+    assert status == 200 and len(data) == made["size"], (status, len(data), made)
+    return f"{path}/{made['name']}", data
+
+
+def upload(port, data, name=None):
+    form = b'--end-of-file\r\ncontent-disposition: form-data; name="snapshot"; filename="x"\r\n\r\n' + data + b"\r\n--end-of-file--\r\n"
+    status, body = file(port, "POST", (f"/collections/{name}" if name else "") + "/snapshots/upload", form, "multipart/form-data; boundary=end-of-file")
+    return status, json.loads(body)
+
+
+def everything(port, name):
+    """All points, and the settings without the number of parts."""
+    about = ok(port, "GET", f"/collections/{name}")
+    about["config"]["params"].pop("shard_number")
+    return ok(port, "POST", f"/collections/{name}/points/scroll", {"limit": 100000, "with_vector": True})["points"], about["config"], about["payload_schema"]
+
+
+def files():
+    return sorted(os.path.join(d, f) for d, _, names in os.walk(f"{ROOT}/a/snapshots") for f in names)
+
+
+A, B, D, ALONE = BASE, BASE + 10, BASE + 20, BASE + 30
 OTHERS = f"127.0.0.1:{B},127.0.0.1:{D}"
 
 
@@ -192,6 +230,162 @@ def certificate():
     print("certificate: cells are reached with the new one", flush=True)
 
 
+def various(port, name, n=4500):
+    """A collection with all kinds of vectors and ids, whose parts need several pages."""
+    r, v = random.Random(5), lambda distance, **k: {"size": 4, "distance": distance, **k}
+    ok(port, "PUT", f"/collections/{name}", {
+        "vectors": {"cos": v("Cosine"), "half": v("Cosine", datatype="float16"), "bytes": v("Dot", datatype="uint8"), "rows": v("Cosine", multivector_config={"comparator": "max_sim"}), "again": v("Euclid"), "gone": v("Dot")},
+        "sparse_vectors": {"words": {"modifier": "idf"}}, "shard_number": 3, "hnsw_config": {"m": 24}, "quantization_config": {"scalar": {"type": "int8"}}, "on_disk_payload": True, "metadata": {"made": "for a test"}})
+    id = lambda i: i if i % 3 else str(uuid.UUID(int=r.getrandbits(128)))
+    row = lambda: [r.gauss(0, 1) for _ in range(4)]
+
+    def one(i):
+        vectors = {"cos": row(), "half": row(), "bytes": [r.randrange(256) for _ in range(4)], "rows": [row() for _ in range(1 + i % 3)], "again": row(), "gone": row(), "words": {"indices": sorted(r.sample(range(900), 3)), "values": [0.5, r.random(), 2]}}
+        payload = {"n": i, "text": f"word {i % 7}", "deep": {"list": [i / 7, None, {"ä": True}]}, "large": 2 ** 60 + i} if i % 5 else {}
+        return {"id": id(i), "vector": {k: x for k, x in vectors.items() if r.random() < 0.8}, "payload": payload | ({"fill": "x" * 1_500_000} if i % 600 == 1 else {})}
+    points = [one(i) for i in range(n)]
+    for at in range(0, n, 500):
+        ok(port, "PUT", f"/collections/{name}/points?wait=true", {"points": points[at:at + 500]})
+    # Vectors of names that were removed stay in the files. One of the names comes back.
+    [ok(port, "DELETE", f"/collections/{name}/vectors/{x}") for x in ("again", "gone")]
+    ok(port, "PUT", f"/collections/{name}/vectors/again", {"dense": {"size": 2, "distance": "Dot"}})
+    ok(port, "PUT", f"/collections/{name}/points?wait=true", {"points": [p | {"vector": {"again": [r.random(), 1], "cos": row()}} for p in points[::9]]})
+    for field, kind in (("n", "integer"), ("text", {"type": "text", "scoring": True})):
+        ok(port, "PUT", f"/collections/{name}/index?wait=true", {"field_name": field, "field_schema": kind})
+    ok(port, "POST", f"/collections/{name}/points/delete?wait=true", {"points": [p["id"] for p in points[::11]]})
+
+
+def snapshots():
+    """A collection in parts is written to one file like any other, and the file is read anywhere."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS), start("alone", ALONE)
+    various(A, "s")
+    before, held = everything(A, "s"), lambda: [parts(p) for p in (A, B, D)]
+    assert len(before[0]) == 4090 and any("again" in p["vector"] for p in before[0]) and not any("gone" in p["vector"] for p in before[0])
+    place, data = snapshot(A, "s")
+    status, body = upload(ALONE, data, "s")
+    assert status == 200 and everything(ALONE, "s") == before, (status, body)
+    print(f"snapshots: {len(data) >> 20} MB with {len(before[0])} points of three cells are the same on a server without cells", flush=True)
+    # With cells, it is in parts again, and what was there before is gone at once.
+    divided = lambda n: ok(A, "GET", f"/collections/{n}")["config"]["params"]["shard_number"] == 3
+    recover = lambda path, where, **k: ok(A, "PUT", f"{path}/snapshots/recover", {"location": f"file:///data/snapshots/{where}", **k})
+    assert held() == [1, 1, 1]
+    for _ in range(2):
+        assert recover("/collections/t", f"s/{place.rsplit('/', 1)[1]}") is True
+        assert everything(A, "t") == before and divided("t") and held() == [2, 2, 2], held()
+        ok(A, "POST", "/collections/t/points/delete?wait=true", {"points": [1, 2]}), ok(A, "PUT", "/collections/t/points?wait=true", {"points": [{"id": 4, "vector": {}}]})
+    status, body = upload(A, data[:-1], "t")
+    assert status == 400 and everything(A, "t") != before and held() == [2, 2, 2], (status, body, held())
+    assert upload(A, data, "t")[0] == 200 and everything(A, "t") == before and held() == [2, 2, 2], held()
+    # One without parts, in whose files a vector has another name.
+    various(ALONE, "v")
+    status, body = upload(A, snapshot(ALONE, "v")[1], "v")
+    assert status == 200 and everything(A, "v") == everything(ALONE, "v") and divided("v") and held() == [3, 3, 3], (status, body, held())
+    ok(A, "PUT", "/collections/v/vectors/gone", {"dense": {"size": 1, "distance": "Dot"}}), ok(A, "DELETE", "/collections/v")
+    stop("a")
+    start("a", A, GRAURI_CELLS=OTHERS)
+    assert everything(A, "t") == before == everything(A, "s") and held() == [2, 2, 2], held()
+    print("snapshots: recovered with cells, the same points and settings are in parts again", flush=True)
+    ok(A, "DELETE", "/collections/t"), ok(ALONE, "DELETE", "/collections/v")
+    # Everything, with collections in parts and others, and without what is hidden.
+    fill(A, "none", 1), ok(A, "POST", "/collections/none/points/delete?wait=true", {"points": [0]})
+    ok(A, "PUT", "/collections/one", {"vectors": {"size": 2, "distance": "Cosine"}})
+    ok(A, "PUT", "/collections/one/points?wait=true", {"points": [{"id": i, "vector": [i, 3], "payload": {"n": i}} for i in range(50)]})
+    ok(A, "POST", "/collections/aliases", {"actions": [{"create_alias": {"collection_name": "s", "alias_name": "nick"}}]})
+    all_of_it = {n: everything(A, n) for n in ("s", "none", "one", "nick")}
+    full, whole = snapshot(A)
+    ok(ALONE, "DELETE", "/collections/s")
+    status, body = upload(ALONE, whole)
+    assert status == 200 and {n: everything(ALONE, n) for n in all_of_it} == all_of_it, (status, body)
+    assert sorted(c["name"] for c in ok(ALONE, "GET", "/collections")["collections"]) == ["none", "one", "s"]
+    recover("", full.rsplit("/", 1)[1], replace=True)
+    assert {n: everything(A, n) for n in all_of_it} == all_of_it and [divided(n) for n in all_of_it] == [True, True, False, True] and held() == [2, 2, 2], held()
+    # A cell has nothing that would be complete. Its files name also parts that are gone.
+    hidden = {m.decode() for d, _, names in os.walk(f"{ROOT}/b") for f in names for m in re.findall(rb"part/[0-9a-f]{32}/\d+", open(f"{d}/{f}", "rb").read())}
+    assert len(hidden) >= 2, hidden
+    for path in ["/snapshots"] + [f"/collections/{h.replace('/', '%2F')}/snapshots" for h in hidden]:
+        status, body = ask(B, "POST", path)
+        assert status in (400, 404), (path, status, body)
+    print("snapshots: everything is in one file, and cells refuse to make one:", ask(B, "POST", "/snapshots")[1]["status"]["error"], flush=True)
+    # A cell is away.
+    kept = files()
+    stop("d")
+    answers = {}
+    ways = {"one": lambda: ask(A, "POST", "/collections/s/snapshots", timeout=100), "all": lambda: ask(A, "POST", "/snapshots", timeout=100), "back": lambda: upload(A, data, "u")}
+    asked = [threading.Thread(target=lambda w=w: answers.update({w: ways[w]()})) for w in ways]
+    [t.start() for t in asked], [t.join() for t in asked]
+    for way in ways:
+        status, body = answers[way]
+        assert status == 502 and f"127.0.0.1:{D}" in body["status"]["error"], (way, status, body)
+    assert files() == kept and len(kept) == 2, files()
+    assert ask(A, "GET", "/collections/u")[0] == 404
+    print("snapshots: without a cell, no file and an error:", answers["all"][1]["status"]["error"], flush=True)
+    start("d", D)
+    assert held() == [2, 2, 2] and everything(A, "s") == before, held()
+    ok(A, "DELETE", place), ok(A, "DELETE", full)
+    assert ok(A, "GET", "/collections/s/snapshots") == ok(A, "GET", "/snapshots") == [] and files() == []
+    place, data = snapshot(A, "nick")
+    assert upload(ALONE, data, "t")[0] == 200 and everything(ALONE, "t") == before
+    ok(A, "DELETE", place)
+    # A cell that has lost its part does answer.
+    stop("d"), shutil.rmtree(f"{ROOT}/d"), start("d", D)
+    status, body = ask(A, "POST", "/collections/s/snapshots")
+    assert status == 502 and f"127.0.0.1:{D}" in body["status"]["error"] and files() == [], (status, body, files())
+    stop()
+    print("snapshots: a cell without its part is named:", body["status"]["error"], flush=True)
+
+
+def writers():
+    """A snapshot while others write: whatever was there all the time is in it, whatever was gone
+    before is not, and every point is as it was at some moment of the call."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS), start("alone", ALONE)
+    ok(A, "PUT", "/collections/w", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 3})
+    n, each, end = 12000, 8, threading.Event()
+    # For each point what was sent: begin, end and value. None: it was deleted.
+    done = {i: [(0, 0, 0)] for i in range(n)}
+    put = lambda ids, v: ok(A, "PUT", "/collections/w/points?wait=true", {"points": [{"id": i, "vector": [v, i], "payload": {"v": v}} for i in ids]})
+    [put(range(at, at + 1000), 0) for at in range(0, n, 1000)]
+
+    def work(me):
+        r, v = random.Random(me), 0
+        while not end.is_set():
+            v += 1
+            # The other half stays as it is.
+            ids = {r.randrange(n // each) * each + me for _ in range(6)}
+            begin = time.monotonic()
+            gone = v % 2
+            ok(A, "POST", "/collections/w/points/delete?wait=true", {"points": list(ids)}) if gone else put(ids, v)
+            now = time.monotonic()
+            [done[i].append((begin, now, None if gone else v)) for i in ids]
+    # If the test fails, they do not keep it from ending.
+    clients = [threading.Thread(target=work, args=(me,), daemon=True) for me in range(4)]
+    [t.start() for t in clients]
+    made = []
+    for _ in range(12):
+        time.sleep(0.3)
+        begin = time.monotonic()
+        name = ok(A, "POST", "/collections/w/snapshots")["name"]
+        made.append((begin, time.monotonic(), name))
+    end.set(), [t.join() for t in clients]
+    meanwhile = missing = changed = 0
+    for begin, now, name in made:
+        assert upload(ALONE, file(A, "GET", f"/collections/w/snapshots/{name}")[1], "w")[0] == 200
+        found = {p["id"]: p for p in everything(ALONE, "w")[0]}
+        assert found.keys() <= done.keys()
+        for i, log in done.items():
+            # A value was there until the next change ended, and not before its own began.
+            right = [x[2] for x, after in zip(log, log[1:] + [None]) if x[0] <= now and (after is None or after[1] >= begin)]
+            v = found[i]["payload"]["v"] if i in found else None
+            assert v in right, f"the point {i} is {v} in {name}, not one of {right}"
+            assert v is None or found[i]["vector"] == [v, i], found[i]
+            meanwhile += len(right) > 1
+            missing += v is None
+            changed += v not in (None, 0)
+    calls = sum(m[1] - m[0] for m in made)
+    print(f"writers: {len(made)} snapshots in {calls:.1f} s, {sum(map(len, done.values())) - n} changes, {meanwhile} of them during a call; {changed} points had a new value, {missing} were deleted", flush=True)
+    assert meanwhile > 100 and missing > 100 and changed > 100
+    stop()
+
+
 def backup():
     s3 = os.environ["S3"]  # https://address/bucket
     env = lambda n: {"GRAURI_BACKUP_URL": f"{s3}/cells-{os.getpid()}-{n}", "GRAURI_BACKUP_ACCESS_KEY": os.environ["S3_KEY"], "GRAURI_BACKUP_SECRET_KEY": os.environ["S3_SECRET"], **({"GRAURI_BACKUP_CA": os.environ["S3_CA"]} if "S3_CA" in os.environ else {})}
@@ -212,8 +406,7 @@ def backup():
     assert ok(A, "POST", "/collections/f/points/scroll", {"limit": 1000, "with_vector": True}) == before
     ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [1, 1]} for i in range(300, 330)]})
     assert count(A) == 330 and count(A, "one") == 1
-    status, body = ask(A, "POST", "/collections/f/snapshots")
-    assert status == 400 and "cells" in str(body), (status, body)
+    snapshot(A, "f")
     stop()
     print("backup: the same points from new servers", flush=True)
 
@@ -223,9 +416,9 @@ def clean():
     [p.kill() for p in procs.values()]
 
 
-for part in sys.argv[2:] or ["lists", "slow", "interrupted", "certificate"]:
+for part in sys.argv[2:] or ["lists", "slow", "interrupted", "certificate", "snapshots", "writers"]:
     globals()[part]()
-    for n in ("a", "b", "d"):
+    for n in ("a", "b", "d", "alone"):
         if os.path.exists(f"{ROOT}/{n}"):
             os.rename(f"{ROOT}/{n}", f"{ROOT}/{part}-{n}")
         if os.path.exists(f"{ROOT}/{n}.log"):

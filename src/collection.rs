@@ -17,6 +17,7 @@ use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -46,10 +47,32 @@ pub enum Type {
     Bytes,
 }
 
+thread_local! {
+    static STORED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Ends what `as_stored` has begun.
+pub struct AsStored(());
+
+impl Drop for AsStored {
+    fn drop(&mut self) {
+        STORED.set(false);
+    }
+}
+
+/// From now on, the vectors that this thread prepares were stored before. Whoever normalises them
+/// again changes their last digits.
+pub fn as_stored() -> AsStored {
+    STORED.set(true);
+    AsStored(())
+}
+
 impl Params {
     /// Brings a vector into the form in which it is stored and compared.
     fn prepare(&self, v: &mut [f32]) -> ApiResult<()> {
-        self.distance.prepare(v);
+        if !STORED.get() {
+            self.distance.prepare(v);
+        }
         match self.kind {
             Type::Full => {}
             Type::Half => v.iter_mut().for_each(|x| *x = half::f16::from_f32(*x).to_f32()),

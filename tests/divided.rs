@@ -767,6 +767,44 @@ fn a_request_that_took_too_long_is_told_all_its_time() {
     assert!(e.starts_with("Late(") && e.contains("more than 3 seconds;"), "{e}");
 }
 
+/// A snapshot has the same points and settings on every server, with cells and without.
+#[test]
+fn snapshots_are_read_with_and_without_cells() {
+    divide();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let (front, alone) = (open(dirs[0].path(), true), open(dirs[1].path(), false));
+    let (mut r, mut config) = (Random(21), config());
+    config["shard_number"] = json!(3);
+    ask(&front, &Access::Full, "PUT", "collections/c", &config);
+    // More than a page for each part.
+    for from in (0..3600).step_by(300) {
+        let list: Vec<Value> = (from..from + 300).map(|i| point(&mut r, i)).collect();
+        ask(&front, &Access::Full, "PUT", "collections/c/points", &json!({"points": list}));
+    }
+    let index = json!({"field_name": "n", "field_schema": "integer"});
+    ask(&front, &Access::Full, "PUT", "collections/c/index", &index);
+    let all = |db: &Db, name: &str| {
+        let body = json!({"limit": 5000, "with_vector": true});
+        let points = ask(db, &Access::Full, "POST", &format!("collections/{name}/points/scroll"), &body);
+        (points, ask(db, &Access::Full, "GET", &format!("collections/{name}"), &Value::Null))
+    };
+    let write = |db: &Db| {
+        let mut raw = Vec::new();
+        db.export(Some("c"), &mut raw).unwrap();
+        raw
+    };
+    let (before, raw) = (all(&front, "c"), write(&front));
+    alone.import(Some("c"), false, &mut &raw[..]).unwrap();
+    assert!(all(&alone, "c") == before && alone.parts_held() == 0);
+    // Back to the cells, under a new name and in place of the first one.
+    front.import(Some("d"), false, &mut &write(&alone)[..]).unwrap();
+    front.import(Some("c"), true, &mut &raw[..]).unwrap();
+    assert!(["c", "d"].iter().all(|n| all(&front, n) == before && front.get(n).unwrap().placed.is_some()));
+    assert_eq!(front.parts_held(), 6, "the parts of the first one are gone");
+    assert!(front.import(Some("e"), false, &mut &raw[..raw.len() - 1]).is_err());
+    assert!(front.get("e").is_err() && front.parts_held() == 6);
+}
+
 /// Readers see all changes of a batch or none, and nobody waits for ever.
 #[test]
 fn a_batch_becomes_visible_at_once() {
