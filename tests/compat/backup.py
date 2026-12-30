@@ -101,15 +101,18 @@ print("backup: unchanged data is not uploaded again")
 
 # b follows a, so every moment has b <= a <= b + 1.
 stop = threading.Event()
-count = [0]
+count, broken = [0], []
 
 
 def write():
     w = QdrantClient(url="http://127.0.0.1:7800", prefer_grpc=False, check_compatibility=False)
-    while not stop.is_set():
-        count[0] += 1
-        for n in "ab":
-            w.upsert(n, [m.PointStruct(id=1, vector=[1.0], payload={"n": count[0]})], wait=True)
+    try:
+        while not stop.is_set():
+            count[0] += 1
+            for n in "ab":
+                w.upsert(n, [m.PointStruct(id=1, vector=[1.0], payload={"n": count[0]})], wait=True)
+    except Exception as e:
+        broken.append(e)
 
 
 t = threading.Thread(target=write)
@@ -123,6 +126,7 @@ for _ in range(6):
     moments.append((b["name"], low - 1, count[0]))
 stop.set()
 t.join()
+assert not broken, f"a write failed during a backup: {broken}"
 server(7810)
 n = wait(7810)
 for name, low, high in moments:

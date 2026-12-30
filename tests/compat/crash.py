@@ -109,6 +109,8 @@ while time.time() < end:
     # What was lost stays in the collection, and nothing more is written to it.
     if lost:
         break
+# Only acknowledged changes are in gone: a server that refuses every change must not pass.
+assert lost or all(gone), f"a thread had no acknowledged change in {rounds} rounds: {[len(g) for g in gone]}"
 if not lost:
     c.delete_collection("crash")
 p.kill()

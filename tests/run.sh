@@ -20,6 +20,7 @@
 #   NFS_DIR            a directory on NFS, like /mnt/node2 after tests/nfs/setup.sh
 #   MODELS_DIR         model files, with MODEL_NAME and MODEL_REFERENCE for tests/compat/models.py and
 #                      ZOO_REFERENCES, the folder with the files of tests/compat/zoo-reference.py
+#   GRAURI_COMMIT      the commit of the sources, as in the build (default: what git says)
 #   PYTHON             a Python with the packages of tests/requirements.txt (default: python3)
 #   RESULTS            the folder for the outputs (default: a new one in the temporary folder)
 
@@ -30,8 +31,9 @@ if [ "$1" = --beside ]; then # --beside <port> <command ...>: the command runs b
   answers() { (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; }
   # A server that is there already would be tested instead of the program.
   if answers; then echo "port $port is in use"; exit 1; fi
-  data=$(mktemp -d) || exit 2
-  GRAURI_DATA=$data GRAURI_ADDRESS=127.0.0.1:$port GRAURI_GRPC_ADDRESS=127.0.0.1:$((port + 1)) "$GRAURI_BIN" &
+  data=$(mktemp -d) && said=$(mktemp) || exit 2
+  trap 'echo "output of the server:"; cat "$said"; rm -rf "$data" "$said"' EXIT
+  GRAURI_DATA=$data GRAURI_ADDRESS=127.0.0.1:$port GRAURI_GRPC_ADDRESS=127.0.0.1:$((port + 1)) "$GRAURI_BIN" > "$said" 2>&1 &
   server=$!
   for _ in $(seq 150); do
     if answers || ! kill -0 "$server" 2> /dev/null; then break; fi
@@ -42,7 +44,8 @@ if [ "$1" = --beside ]; then # --beside <port> <command ...>: the command runs b
   kill "$server" || e=1
   wait "$server"; s=$?
   [ $s = 0 ] || { echo "the server ended with $s"; e=1; }
-  rm -rf "$data"
+  # A panic in one task does not end the server.
+  ! grep -q "panicked at" "$said" || { echo "the server had a panic"; e=1; }
   exit $e
 fi
 
@@ -86,7 +89,7 @@ case $PYTHON in */*) PYTHON=$(here "$PYTHON");; esac
 if [ -z "$list" ]; then
   RESULTS=$(here "${RESULTS:-$(mktemp -d "${TMPDIR:-/tmp}/grauri-tests-XXXXXX")}")
   mkdir -p "$RESULTS" || exit 2
-  work=$(mktemp -d) || exit 2
+  work=$(mktemp -d "${TMPDIR:-/tmp}/grauri-run-XXXXXX") || exit 2
   trap 'rm -rf "$work"' EXIT
   # The Rust tests and other work build programs again during the run, so copies are tested.
   copy() { if [ -f "$1" ] && [ -x "$1" ]; then cp "$1" "$work/$2" && echo "$work/$2"; else echo "$1"; fi; }
@@ -97,21 +100,47 @@ cd "$(dirname "$self")/.." || exit 2
 for v in $(compgen -e); do
   case $v in
     GRAURI_BIN|GRAURI_COMMIT) ;;
-    GRAURI_*|CELLS|GRPC|LARGE|METRICS|NET|ON_DISK|ONLY|PARTS|PORT|QUANTIZED) unset "$v";;
+    GRAURI_*|BACKUP_TEST_DIR|CELLS|FAILOVER_TLS|GRPC|LARGE|LOG|METRICS|NET|ON_DISK|ONLY|PARTS|PORT|QUANTIZED|ROOT|SEED) unset "$v";;
   esac
 done
 # Local servers are asked directly, and a test that is stopped has written all it printed.
 export GRAURI_BIN QDRANT_TOKENS_KEY PYTHONUNBUFFERED=1 NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 export no_proxy=$NO_PROXY
 read -r _ _ _ _ own _ < /proc/$$/stat
-# A signal ends the test that runs, and the others count as not run.
-stop=; trap 'stop=1' INT TERM
+# A signal, also the one of a terminal that is gone, ends the test that runs. The others count as not run.
+stop=; trap 'stop=1' INT TERM HUP
+# A wrong setting ends the program after its first line, which has the version and the commit.
+line=
+if [ -z "$list" ] && [ -f "$GRAURI_BIN" ] && [ -x "$GRAURI_BIN" ]; then line=$(GRAURI_TOKENS=wrong timeout 10 "$GRAURI_BIN" 2> /dev/null | head -n 1); fi
 
 on_nfs() { [ "$(stat -f -c %T "$1" 2> /dev/null)" = nfs ]; }
+
+sources() { # the commit of the sources, found like in build.rs
+  local now
+  read -r now _ <<< "$GRAURI_COMMIT"
+  if [ -z "$now" ] && [ -e .git ]; then
+    now=$(git -c safe.directory='*' rev-parse HEAD 2> /dev/null)
+    [ -z "$(git -c safe.directory='*' status --porcelain -- src web proto tests build.rs Cargo.toml Cargo.lock 2> /dev/null)" ] || now=$now-dirty
+  fi
+  echo "${now:-unknown}"
+}
+
+left() { # the programs of an earlier test or run that are still there in this network
+  local p
+  for p in $(find /proc/[0-9]*/exe -maxdepth 0 -lname '*/grauri-run-*' 2> /dev/null); do
+    [ "$(readlink "${p%exe}ns/net")" != "$(readlink /proc/self/ns/net)" ] || echo "${p//[!0-9]/}"
+  done
+}
 
 lacks() { # says what is missing of the need $1
   case $1 in
     bin) [ -f "$GRAURI_BIN" ] && [ -x "$GRAURI_BIN" ] || echo "GRAURI_BIN is not a program";;
+    commit) local now; now=$(sources)
+      case $now in
+        unknown|*-dirty) echo "the sources are at commit $now";;
+        "${line##* }") ;;
+        *) echo "GRAURI_BIN says \"$line\", the sources are at commit $now";;
+      esac;;
     old) [ -f "$OLD_BIN" ] && [ -x "$OLD_BIN" ] || echo "OLD_BIN is not a program";;
     torture) [ -f "$TORTURE_BIN" ] && [ -x "$TORTURE_BIN" ] || echo "TORTURE_BIN is not a program";;
     qdrant) [ -n "$QDRANT_URL" ] || echo "QDRANT_URL is not set";;
@@ -134,19 +163,23 @@ named() { # is the test $2, or the test of which it is one of three runs, in the
   return 1
 }
 
-all=" " rows=() failed=() missing=()
+all=" " part=0 rows=() failed=() missing=()
 row() { rows+=("$(printf '%-20s %4s %8s' "$1" "$2" "$3")${4:+  $4}"); }
 
 t() { # t <name> <needs> <seconds after which it is stopped> <command ...>
-  local name=$1 needs=$2 limit=$3 need why= start seconds e job group note=
+  local name=$1 needs=$2 limit=$3 need why= start seconds e job group gone note=
   shift 3
   all="$all$name "
   [ ${#chosen[@]} = 0 ] || named "${chosen[*]}" "$name" || return 0
+  part=$((part + 1))
   if [ -n "$list" ]; then printf '%-20s %s\n' "$name" "$needs"; return 0; fi
   rm -f "$RESULTS/$name.txt"
   for need in $needs; do why=${why:-$(lacks "$need")}; done
   [ -z "$stop" ] || why="the run was interrupted"
   if [ -n "$why" ] && named "$allow" "$name" && [ -z "$stop" ]; then row "$name" - - "not run, and allowed: $why"; return 0; fi
+  # Its server would be tested instead of the program. One that was just killed needs a moment to end.
+  [ -n "$why" ] || for _ in 1 2 3 4 5; do gone=$(left); [ -n "$gone" ] || break; sleep 1; done
+  [ -z "$gone" ] || why="a program of an earlier test is still there, process ${gone//$'\n'/ }"
   if [ -n "$why" ]; then row "$name" - - "not run: $why"; missing+=("$name"); return 0; fi
   echo "$(date +%H:%M:%S) $name"
   rm -f "$work/group"; start=$SECONDS
@@ -174,6 +207,8 @@ thrice() { # the same test three times: every run must pass
 py() { echo "$PYTHON tests/$1"; }
 beside=(bash "$self" --beside 7333); G=http://127.0.0.1:7333
 
+# The Rust tests test the sources and the others the program, so both must be from one commit.
+t program "bin commit" 60 echo "$line"
 t fmt "cargo-fmt" 600 cargo fmt --check
 t clippy "cargo-clippy" 7200 cargo clippy --all-targets -- -D warnings
 t rust "cargo" 21600 bash "$self" --rust "$RESULTS/rust.txt"
@@ -249,8 +284,8 @@ printf '%-20s %4s %8s\n' test exit seconds
 printf '%s\n' "${rows[@]}"
 echo
 echo "outputs: $RESULTS"
-# A wrong setting ends the program after its first line, which has the version and the commit.
-[ -n "$(lacks bin)" ] || echo "program: $(GRAURI_TOKENS=wrong timeout 10 "$GRAURI_BIN" 2> /dev/null | head -n 1)"
+[ -z "$line" ] || echo "program: $line"
+[ ${#chosen[@]} = 0 ] || echo "only a part: $part of $(wc -w <<< "$all") tests were chosen"
 [ ${#failed[@]} = 0 ] || echo "failed: ${failed[*]}"
 [ ${#missing[@]} = 0 ] || echo "not run: ${missing[*]}"
 [ ${#failed[@]} = 0 ] && [ ${#missing[@]} = 0 ] || exit 1

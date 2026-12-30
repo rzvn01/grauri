@@ -49,13 +49,16 @@ c.create_collection("empty", vectors_config={})
 c.create_vector_name("snap2", "later", m.SparseVectorNameConfig(sparse=m.SparseVectorConfig()))
 c.delete_vector_name("snap2", "s")
 kept = {n: everything(n) for n in ("snap", "snap2", "empty")}
-stop, n = threading.Event(), [0]
+stop, n, broken = threading.Event(), [0], []
 
 
 def change():
-    while not stop.is_set():
-        n[0] += 1
-        c.upsert("moving", [m.PointStruct(id=i, vector={}, payload={"v": n[0]}) for i in range(300)], wait=True)
+    try:
+        while not stop.is_set():
+            n[0] += 1
+            c.upsert("moving", [m.PointStruct(id=i, vector={}, payload={"v": n[0]}) for i in range(300)], wait=True)
+    except Exception as e:
+        broken.append(e)
 
 
 c.create_collection("moving", vectors_config={})
@@ -65,6 +68,7 @@ time.sleep(0.5)
 full = c.create_full_snapshot()
 stop.set()
 t.join()
+assert not broken, f"a write failed during the snapshot: {broken}"
 assert full.name in [x.name for x in c.list_full_snapshots()] and n[0] > 3
 data = requests.get(f"{url}/snapshots/{full.name}").content
 assert len(data) == full.size
