@@ -701,6 +701,11 @@ impl Collection {
         }
     }
 
+    /// Whether payload indexes of a part are worth building again.
+    fn outdated(&self) -> bool {
+        self.parts.iter().any(|p| p.read().outdated())
+    }
+
     /// Memory that will be needed for what is not done yet. Never waits for a change.
     fn expected(&self) -> usize {
         let all: Option<Vec<_>> = self.parts.iter().map(|p| p.try_read()).collect();
@@ -1914,7 +1919,10 @@ impl Db {
         }
         let _changes = c.gate.quiet();
         c.apply(own);
-        c.compact(memory::short(0).is_some(), false);
+        // Here all collections and a takeover wait. The indexer builds payload indexes again.
+        if !c.outdated() {
+            c.compact(memory::short(0).is_some(), false);
+        }
     }
 
     fn absorb_settings(&self, k: &[u8], v: Option<Vec<u8>>) -> Result<(), Error> {
@@ -3280,10 +3288,11 @@ fn tend(
         }
     }
     payloads(part);
-    if number == 0 && memory::short(0).is_some() {
+    let short = memory::short(0).is_some();
+    if number == 0 && (short || c.outdated()) {
         let _hold = c.gate.hold();
         if !c.gate.is_closed() {
-            c.compact(true, true);
+            c.compact(short, true);
         }
     }
     let (begun, due) = {

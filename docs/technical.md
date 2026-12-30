@@ -156,7 +156,9 @@ Sparse vectors and multi-vectors are always in memory: `on_disk` and quantizatio
 
 The room of deleted points is used again once there are more of them than others, and at least 5,000, or 1,000 and a tenth when memory is short. The points that are left get new places while searches go on. The search index is kept unless it lost too much; then it is built again, and searches compare all points until then.
 
-A changed payload leaves its old values in the payload indexes, and filters read the payloads of such points. Once so many payloads were changed that they are a quarter of the points, the payload indexes of the collection are built again. Searches go on meanwhile, changes of the collection wait, and the old indexes keep their room until the new ones are ready. Writing a payload that is the same as before changes nothing.
+A changed payload leaves its old values in the payload indexes, and filters read the payloads of such points. The payload indexes of the collection are built again once a quarter as many payloads were changed as there are points, or once changes made one of the indexes a quarter larger, or larger by a quarter of the points if that is more. For that, every payload is read once. Searches go on meanwhile, changes of the collection wait, and the old indexes keep their room until the new ones are ready. On a standby, following the log waits as well if a change of the same collection comes meanwhile.
+
+A payload that is written again and is the same as before changes nothing in the indexes. If it is in a file, it is read to be sure of that, one read for each point while searches of the collection wait, so loading the same points again takes longer when the cache directory is on a slow file system. A point with quantized or `on_disk` vectors is always stored anew when it is written with its vectors.
 
 ### Payloads in files
 
