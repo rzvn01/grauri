@@ -1595,14 +1595,25 @@ impl Inner {
         true
     }
 
+    /// Whether `index_step` has work for graph nodes that are reserved.
+    pub fn index_begun(&self) -> bool {
+        let begun = |d: &Column| d.params.m > 0 && (d.indexed < d.graph.len() || !d.open.is_empty());
+        self.dense.values().any(begun)
+    }
+
+    /// Whether `index_reserve` has graph nodes to reserve.
+    pub fn index_due(&self) -> bool {
+        let (total, share) = (self.slots.len(), self.share);
+        let lacks = |d: &Column| d.params.m > 0 && d.graph.len() < total && due(d, total, share);
+        self.dense.values().any(lacks)
+    }
+
     /// Reserves graph nodes for vectors that are not indexed yet.
     pub fn index_reserve(&mut self) -> bool {
-        let total = self.slots.len();
+        let (total, share) = (self.slots.len(), self.share);
         let mut any = false;
-        // What waits is compared one by one, so it counts for all parts together.
-        let more = INDEX_FROM / 4 / self.share;
         for d in self.dense.values_mut().filter(|d| d.params.m > 0) {
-            if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= more) {
+            if due(d, total, share) {
                 d.graph.grow(total);
                 any = true;
             }
@@ -1820,6 +1831,13 @@ fn check(expected: usize, got: usize) -> ApiResult<()> {
     }
     let msg = format!("Wrong input: Vector dimension error: expected dim: {expected}, got {got}");
     Err(ApiError::BadRequest(msg))
+}
+
+/// Whether so many vectors wait for the graph that it should take them in. What waits is
+/// compared one by one, so it counts for all parts together.
+fn due(d: &Column, total: usize, share: usize) -> bool {
+    let waiting = total - d.indexed;
+    waiting >= INDEX_FROM || (d.indexed > 0 && waiting >= INDEX_FROM / 4 / share)
 }
 
 fn max_sim(metric: Distance, size: usize, a: &[f32], b: &[f32]) -> f32 {
