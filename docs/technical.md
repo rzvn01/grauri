@@ -493,11 +493,11 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `
 
 | Alert | Problem | Expression | Waiting time |
 | --- | --- | --- | --- |
-| `GrauriNoLeader` | No pod leads, so nothing can be written | `(max(grauri_leader) or vector(0)) < 1` | 2 minutes |
+| `GrauriNoLeader` | No pod reports that it leads. Nothing can be written, or Prometheus cannot read the pods | `(max(grauri_leader) or vector(0)) < 1` | 2 minutes |
 | `GrauriPodMissing` | A pod is missing or does not answer | `(sum(up{job="grauri"}) or vector(0)) < 2` | 10 minutes |
-| `GrauriBackupTooOld` | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` | 15 minutes |
+| `GrauriBackupTooOld` | The last backup is too old | `time() - max(max_over_time(grauri_backup_last_success_timestamp_seconds[370m])) > 108000` | 15 minutes |
 | `GrauriBackupUnknown` | No pod reports a backup | `absent(grauri_backup_last_success_timestamp_seconds)` | 6 hours |
-| `GrauriBackupNotProven` | No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 691200` | 15 minutes |
+| `GrauriBackupNotProven` | No backup was proven lately | `time() - max(max_over_time(grauri_backup_check_last_success_timestamp_seconds[25h])) > 691200` | 15 minutes |
 | `GrauriProofUnknown` | No pod reports a proven backup | `absent(grauri_backup_check_last_success_timestamp_seconds)` | 1 day |
 | `GrauriRecallLow` | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` | 1 hour |
 | `GrauriDiskNearlyFull` | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` | 10 minutes |
@@ -506,7 +506,7 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `
 These are the rules of a release `grauri` with the default settings. The chart fits them to the installation:
 
 - Every metric gets `{job="<release>",namespace="<namespace>"}`, so that several installations in one Prometheus stay apart. The ServiceMonitor gives the metrics the name of the service as `job`. If your Prometheus reads the pods in another way, use the same name there.
-- `GrauriPodMissing` compares with `replicas`: `sum(up)` counts the pods that answer Prometheus. When no pod is up, there is nothing to count, and `or vector(0)` puts 0 there. So this rule and `GrauriNoLeader` fire then as well.
+- `GrauriPodMissing` compares with `replicas`: `sum(up)` counts the pods that answer Prometheus. When no pod is up, there is nothing to count, and `or vector(0)` puts 0 there. So this rule and `GrauriNoLeader` fire then as well. They also fire when the pods work but Prometheus cannot read them, for example because the secret has no entry with the name in `serviceMonitor.keyName`.
 - `GrauriNoLeader` is there with more than one pod, the four rules about backups with `backup.url`, the two about proofs only if `backup.checkHours` is not 0, and `GrauriRecallLow` if `recallSeconds` is not 0.
 - A backup may be late by a quarter of `backup.hours`, at most by six hours: 108000 seconds are 24 hours and six more. A proof may be late by a day: 691200 seconds are the 168 hours of `backup.checkHours` and 24 more.
-- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket within a minute. If a backup is due then, it makes that one before it asks for the last proof. A bucket without a backup, or without a proven one, has no time. The rules about the age say nothing while the time is missing, so `GrauriBackupUnknown` and `GrauriProofUnknown` fire if it stays missing for as long as a backup or a proof may be late.
+- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket within a minute. If a backup is due then, it makes that one before it asks for the last proof. A bucket without a backup, or without a proven one, has no time. `GrauriBackupUnknown` and `GrauriProofUnknown` fire if the time stays missing for as long as a backup or a proof may be late. Until then, the rules about the age go on with the last time that Prometheus has read: `max_over_time` looks back ten minutes longer than `GrauriBackupUnknown` waits, and an hour longer than `GrauriProofUnknown`. So a restart does not end an alert about an old backup.

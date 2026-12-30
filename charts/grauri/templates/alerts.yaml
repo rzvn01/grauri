@@ -17,7 +17,7 @@ spec:
   groups:
     - name: {{ .Release.Name }}
       rules:
-        # "or vector(0)": when no pod is up, there is nothing to count.
+        # "or vector(0)": when no pod is up or none can be read, there is nothing to count.
         {{- if gt (int .Values.replicas) 1 }}
         - alert: GrauriNoLeader
           expr: (max(grauri_leader{{ $of }}) or vector(0)) < 1
@@ -25,7 +25,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: No pod leads, so nothing can be written
+            summary: No pod reports that it leads. Nothing can be written, or Prometheus cannot read the pods
         {{- end }}
         - alert: GrauriPodMissing
           expr: (sum(up{{ $of }}) or vector(0)) < {{ int .Values.replicas }}
@@ -35,8 +35,10 @@ spec:
           annotations:
             summary: A pod is missing or does not answer
         {{- if .Values.backup.url }}
+        # A new leader may not know the time. The last one that was read counts until the rule about
+        # the missing time has taken over, so a restart does not end the alert.
         - alert: GrauriBackupTooOld
-          expr: time() - max(grauri_backup_last_success_timestamp_seconds{{ $of }}) > {{ add (mul $hours 3600) (mul $late 60) }}
+          expr: time() - max(max_over_time(grauri_backup_last_success_timestamp_seconds{{ $of }}[{{ add $late 10 }}m])) > {{ add (mul $hours 3600) (mul $late 60) }}
           for: 15m
           labels:
             severity: warning
@@ -52,7 +54,7 @@ spec:
             summary: No pod reports a backup
         {{- if gt (int .Values.backup.checkHours) 0 }}
         - alert: GrauriBackupNotProven
-          expr: time() - max(grauri_backup_check_last_success_timestamp_seconds{{ $of }}) > {{ mul (add (int .Values.backup.checkHours) 24) 3600 }}
+          expr: time() - max(max_over_time(grauri_backup_check_last_success_timestamp_seconds{{ $of }}[25h])) > {{ mul (add (int .Values.backup.checkHours) 24) 3600 }}
           for: 15m
           labels:
             severity: warning
