@@ -32,7 +32,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_BACKUP_SECRET_KEY` | Secret | empty | S3 secret key |
 | `GRAURI_BACKUP_REGION` | `backup.region` | `us-east-1` | Region for the signature |
 | `GRAURI_BACKUP_HOURS` | `backup.hours` | `24` | Hours between two backups, 1 to 744 |
-| `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | 1 to 3650. Older backups are removed, except the newest three that hold a collection |
+| `GRAURI_BACKUP_KEEP_DAYS` | `backup.keepDays` | `14` | 1 to 3650. Older backups are removed, except the newest three that hold a collection and the newest three that hold points |
 | `GRAURI_BACKUP_CHECK_HOURS` | `backup.checkHours` | `168` | The newest backup is restored for a check when the last check is this many hours old, 1 to 744. `0` turns it off. It downloads the whole backup and needs that much free space in the cache directory, see [Technical notes](technical.md#checks) |
 | `GRAURI_BACKUP_LOG_SECONDS` | `backup.logSeconds` | `0` | Not with `GRAURI_GROUP`. The logs are copied to the backup storage this often, 5 to 3600 seconds, so that any time can be restored, see [Technical notes](technical.md#restoring-a-chosen-time). `0` turns it off |
 | `GRAURI_BACKUP_CA` | `backup.caConfigMap` | empty | Certificate authority of the S3 server (PEM), in addition to the public ones |

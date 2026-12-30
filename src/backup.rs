@@ -57,7 +57,24 @@ pub(crate) struct Index {
     pub follows: Option<String>,
 }
 
+/// How much a backup or an installation holds.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub enum Holds {
+    Nothing,
+    /// Collections without points.
+    Collections,
+    Points,
+}
+
 impl Index {
+    fn holds(&self) -> Holds {
+        match self.collections.values().max() {
+            None => Holds::Nothing,
+            Some(0) => Holds::Collections,
+            Some(_) => Holds::Points,
+        }
+    }
+
     pub fn place(&self) -> Option<Place> {
         let (log, at) = self.log.as_ref()?;
         Some((u64::from_str_radix(log, 16).ok()?, *at))
@@ -159,6 +176,8 @@ pub struct Backup {
     in_use: Mutex<Vec<String>>,
     /// A backup is needed before its time.
     pub(crate) wanted: AtomicBool,
+    /// Only a part of a backup is back here: none is made on time before this Unix time.
+    partial: AtomicI64,
     pub(crate) progress: Mutex<trail::Progress>,
     pub(crate) runtime: tokio::runtime::Handle,
     /// Unix time of the newest good backup, 0 if unknown.
@@ -354,6 +373,7 @@ impl Backup {
             restoring: Mutex::default(),
             in_use: Mutex::default(),
             wanted: AtomicBool::new(false),
+            partial: AtomicI64::new(0),
             progress: Mutex::default(),
             runtime,
             last: AtomicI64::new(0),
@@ -553,15 +573,19 @@ impl Backup {
         let now = chrono::Utc::now();
         let mut names = self.names().await?;
         let limit = now.timestamp() - self.plan.keep_days * 86_400;
-        // Empty ones do not count, or an installation without data would push the real ones out.
-        let mut kept = Vec::new();
+        // Those without data do not count, or an installation without any would push the real ones
+        // out. Three with points stay as well.
+        let (mut kept, mut some, mut full) = (Vec::new(), 0, 0);
         for n in names.iter().rev() {
-            if kept.len() == KEEP_LEAST {
+            if full == KEEP_LEAST {
                 break;
             }
-            if !self.index(n).await?.collections.is_empty() {
+            let holds = self.index(n).await?.holds();
+            if holds == Holds::Points || (holds == Holds::Collections && some < KEEP_LEAST) {
                 kept.push(n.clone());
             }
+            some += usize::from(holds > Holds::Nothing);
+            full += usize::from(holds == Holds::Points);
         }
         let in_use = self.in_use.lock().clone();
         let too_old = |n: &&String| {
@@ -647,7 +671,15 @@ impl Backup {
         let _one = self.checking.try_lock().ok_or_else(|| ApiError::Conflict("a check is running".into()))?;
         let name = ask["backup"].as_str().unwrap_or("latest");
         let names = self.runtime.block_on(self.names()).map_err(ApiError::Outside)?;
-        let name = if name == "latest" { names.last() } else { names.iter().find(|n| *n == name) };
+        // The same one as for a restore.
+        let real = match name {
+            "latest" => self.runtime.block_on(self.real(&names)).map_err(ApiError::Outside)?,
+            _ => None,
+        };
+        let name = match name {
+            "latest" => real.as_ref().or(names.last()),
+            _ => names.iter().find(|n| *n == name),
+        };
         let name = name.ok_or_else(|| ApiError::NotFound("no such backup".into()))?;
         let _hold = self.hold(name);
         let start = Instant::now();
@@ -751,11 +783,26 @@ impl Backup {
     /// The newest backup that holds a collection, if there is one.
     async fn real(&self, names: &[String]) -> Result<Option<String>> {
         for n in names.iter().rev() {
-            if !self.index(n).await?.collections.is_empty() {
+            if self.index(n).await?.holds() > Holds::Nothing {
                 return Ok(Some(n.clone()));
             }
         }
         Ok(None)
+    }
+
+    /// The most that one of the backups holds.
+    async fn most(&self) -> Result<Holds> {
+        let mut most = Holds::Nothing;
+        for n in self.names().await?.iter().rev() {
+            let holds = self.index(n).await?.holds();
+            if holds > most {
+                most = holds;
+            }
+            if most == Holds::Points {
+                break;
+            }
+        }
+        Ok(most)
     }
 
     /// The backup for a restore, if there is one.
@@ -856,23 +903,53 @@ impl Backup {
             }
             let mut files = self.download(&index, &dir, &mut |n| care.step(n)).await?;
             files.append(&mut later.files);
-            Ok::<_, Bad>(Some((name, files, index.collections.is_empty())))
+            Ok::<_, Bad>(Some((name, files, index)))
         };
         let found = self.runtime.block_on(work)?;
-        let (name, files, empty) =
+        let (name, files, index) =
             found.ok_or_else(|| ApiError::NotFound("no such backup, or it has no such collection".into()))?;
-        let restored = db.restore(dir.path(), &files, only, to, replace, accounts)?;
+        let before = db.begun();
+        let result = db.restore(dir.path(), &files, only, to, replace, accounts);
+        let left = match &result {
+            Ok(r) => only.is_none() && !accounts && r.users + r.keys > 0,
+            Err(_) => false,
+        };
+        let part = match &result {
+            Ok(_) if only.is_none() => left && db.takes_accounts().is_ok(),
+            Ok(_) => index.collections.keys().any(|c| !db.has(c)),
+            Err(_) => db.begun() != before,
+        };
+        // A backup on time would now be the latest, without what is not back yet.
+        let mut pause = String::new();
+        if part {
+            let until = chrono::Utc::now().timestamp() + self.plan.every.as_secs() as i64;
+            self.partial.store(until, Ordering::Relaxed);
+            pause = format!("no backup is made on time before {}", time_text(until as u64 * 1000));
+            println!("backup: only a part was restored, so {pause}");
+        } else if only.is_none() && result.is_ok() {
+            self.partial.store(0, Ordering::Relaxed);
+        }
+        let restored = result?;
+        let (users, keys, restored) = (restored.users, restored.keys, restored.collections);
         if let (Some(c), true) = (only, restored.is_empty()) {
             return Err(ApiError::NotFound(format!("there was no collection {c} at that time")));
         }
         let mut done = json!({"backup": name, "collections": restored});
-        if empty && restored.is_empty() {
-            done["note"] = json!("this backup is empty: it holds no collections");
+        let mut notes = Vec::new();
+        if index.holds() == Holds::Nothing && restored.is_empty() {
+            notes.push("this backup is empty: it holds no collections".to_string());
+        }
+        if left {
+            notes.push(format!("its accounts were not restored (users: {users}, API keys: {keys})"));
+        }
+        if part {
+            notes.push(format!("only a part is back, so {pause}"));
+        }
+        if !notes.is_empty() {
+            done["note"] = json!(notes.join("; "));
         }
         if accounts {
-            // There were none before, so these are the ones of the backup.
-            let all = db.accounts.read();
-            done["accounts"] = json!({"users": all.users.len(), "keys": all.keys.len()});
+            done["accounts"] = json!({"users": users, "keys": keys});
         }
         let mut at = String::new();
         if let Some(t) = time {
@@ -895,14 +972,15 @@ impl Backup {
         let me = self.clone();
         let work = move || {
             let mut wait = Duration::from_secs(10);
-            // The bucket holds a backup with collections, and this installation has none.
-            let mut spared = false;
+            // The most that a backup in the bucket holds, as far as it was asked.
+            let mut there = Holds::Nothing;
             loop {
                 std::thread::sleep(wait);
                 let Some(db) = db.upgrade() else { return };
                 wait = Duration::from_secs(20);
                 if !db.still_leads() {
                     me.last.store(0, Ordering::Relaxed);
+                    there = Holds::Nothing;
                     continue;
                 }
                 if me.last.load(Ordering::Relaxed) == 0 {
@@ -919,16 +997,19 @@ impl Backup {
                         }
                     }
                 }
-                let age = chrono::Utc::now().timestamp() - me.last.load(Ordering::Relaxed);
+                let now = chrono::Utc::now().timestamp();
+                let age = now - me.last.load(Ordering::Relaxed);
                 let due = age >= me.plan.every.as_secs() as i64 || me.wanted.load(Ordering::SeqCst);
-                if due && me.restoring.is_locked() {
-                    // Collections come back one by one, so a backup would hold only some of them.
+                // Collections come back one by one, so a backup would hold only some of them.
+                let part = me.restoring.is_locked() || now < me.partial.load(Ordering::Relaxed);
+                if !due || part {
                     continue;
                 }
-                if due && !spared && db.is_empty() {
-                    // A new installation would put an empty backup in front of the real ones.
-                    match me.runtime.block_on(async { me.real(&me.names().await?).await }) {
-                        Ok(real) => spared = real.is_some(),
+                let here = db.holds();
+                if here < Holds::Points && there <= here {
+                    // A new installation would put a backup without data in front of the real ones.
+                    match me.runtime.block_on(me.most()) {
+                        Ok(most) => there = most,
                         Err(e) => {
                             me.failures.fetch_add(1, Ordering::Relaxed);
                             eprintln!("backup: {e}");
@@ -936,15 +1017,14 @@ impl Backup {
                             continue;
                         }
                     }
-                    if spared {
-                        let why = "the storage has backups with collections";
-                        println!("backup: none is made on time while there is no collection here: {why}");
+                    if there > here {
+                        println!("backup: none is made on time: the storage has backups with more data");
                     }
                 }
-                if due && spared && db.is_empty() {
+                if there > here {
                     continue;
                 }
-                if due && me.run(&db).is_err() {
+                if me.run(&db).is_err() {
                     wait = Duration::from_secs(300);
                 }
             }
