@@ -120,6 +120,7 @@ lacks() { # says what is missing of the need $1
     model) [ -d "$MODELS_DIR" ] && [ -n "$MODEL_NAME" ] && [ -f "$MODEL_REFERENCE" ] || echo "MODELS_DIR, MODEL_NAME and MODEL_REFERENCE are not set";;
     zoo) [ -d "$MODELS_DIR" ] && [ -d "$ZOO_REFERENCES" ] || echo "MODELS_DIR and ZOO_REFERENCES are not set";;
     root) [ "$(id -u)" = 0 ] || echo "it needs root";;
+    cargo-*) cargo "${1#cargo-}" --version > /dev/null 2>&1 || echo "cargo ${1#cargo-} is not installed";;
     py:*) $PYTHON -c "import ${1#py:}" > /dev/null 2>&1 || echo "$PYTHON cannot import ${1#py:}";;
     *) command -v "$1" > /dev/null || echo "$1 is not installed";;
   esac
@@ -170,8 +171,8 @@ thrice() { # the same test three times: every run must pass
 py() { echo "$PYTHON tests/$1"; }
 beside=(bash "$self" --beside 7333); G=http://127.0.0.1:7333
 
-t fmt "cargo" 600 cargo fmt --check
-t clippy "cargo" 7200 cargo clippy --all-targets -- -D warnings
+t fmt "cargo-fmt" 600 cargo fmt --check
+t clippy "cargo-clippy" 7200 cargo clippy --all-targets -- -D warnings
 t rust "cargo" 21600 bash "$self" --rust "$RESULTS/rust.txt"
 
 t names "bin py:qdrant_client" 600 $(py compat/names.py) "$GRAURI_BIN" "$work/names"
