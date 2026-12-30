@@ -781,12 +781,70 @@ def newcomer():
     r = call(1, "POST", "/backups/restore", {"backup": "latest"})
     assert r["backup"] == real[-1] and r["collections"] == ["docs"] and "note" not in r, r
     assert rows(1, "docs") == want and len(want) == 51
+    # It has no accounts, so a restore that asks for them is refused.
+    code, why = call(1, "POST", "/backups/restore", {"backup": "latest", "replace": True, "accounts": True}, fine=False)
+    assert code == 400 and "no users and no API keys" in why, why
     # Three newer ones with data, and the old ones go.
     new = [backup(1) for _ in range(3)]
     now = stored("newcomer")
     assert not set(real) & set(now) and set(empty + new) <= set(now), now
     stop(1)
     print("newcomer: an empty installation leaves the real backups alone, and latest is the newest with data")
+
+
+def early():
+    """An application creates its collection before the restore. It has no points, so the real backups stay."""
+    server(0, "early")
+    create(0, "docs")
+    put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(50)])
+    backup(0)
+    want = rows(0, "docs")
+    stop(0)
+    real = [aged("early", b, 40 - i) for i, b in enumerate(stored("early"))]
+    server(1, "early")
+    create(1, "own")
+    time.sleep(35)
+    assert stored("early") == real, "an installation without points made a backup on time"
+    # Asked for, they are made, and the three newest with points stay beside them.
+    new = [backup(1) for _ in range(3)]
+    assert stored("early") == real + new, "backups without points pushed the real ones out"
+    assert call(1, "POST", "/backups/restore", {"backup": real[-1]})["collections"] == ["docs"]
+    assert rows(1, "docs") == want and len(want) == 50
+    stop(1)
+    print("early: collections without points leave the real backups alone")
+
+
+def piece():
+    """After a restore of only a part, no backup on time becomes the latest."""
+    server(0, "piece")
+    for c in "ab":
+        create(0, c)
+        put(0, c, [{"id": i, "vector": [i, 1], "payload": {"c": c}} for i in range(10)])
+    backup(0)
+    want = {c: rows(0, c) for c in "ab"}
+    stop(0)
+    real = [aged("piece", b, 9 - i) for i, b in enumerate(stored("piece"))]
+    # One restores a single collection, and for the other a restore of everything fails after the first one.
+    server(1, "piece"), server(2, "piece")
+    r = call(1, "POST", "/backups/restore", {"backup": "latest", "collection": "a"})
+    assert r["collections"] == ["a"] and "no backup is made on time before" in r["note"], r
+    create(2, "own")
+    call(2, "POST", "/collections/aliases", {"actions": [{"create_alias": {"alias_name": "b", "collection_name": "own"}}]})
+    code, why = call(2, "POST", "/backups/restore", {"backup": "latest", "replace": True}, fine=False)
+    assert code == 409 and "Alias" in why, why
+    assert rows(2, "a") == want["a"]
+    time.sleep(35)
+    assert stored("piece") == real, "a part became a backup on time"
+    r = call(1, "POST", "/backups/restore", {"backup": "latest", "collection": "b"})
+    assert r["backup"] == real[-1] and rows(1, "b") == want["b"], r
+    call(2, "POST", "/collections/aliases", {"actions": [{"delete_alias": {"alias_name": "b"}}]})
+    r = call(2, "POST", "/backups/restore", {"backup": "latest", "replace": True})
+    assert r["backup"] == real[-1] and sorted(r["collections"]) == ["a", "b"] and "note" not in r, r
+    assert {c: rows(2, c) for c in "ab"} == want
+    # Everything is back, so backups go on.
+    assert set(index("piece", on_time("piece", real))["collections"]) == {"a", "b", "own"}
+    stop(1), stop(2)
+    print("piece: no backup on time while only a part is back, and one after everything is")
 
 
 def cell():
@@ -873,13 +931,18 @@ def accounts():
         time.sleep(0.5)
     assert r[0] == 200, r
     stop(0)
+    real = [aged("accounts", b, 9 - i) for i, b in enumerate(stored("accounts"))]
 
     # Without the option, the data comes back and nobody else gets in.
     server(1, "accounts", GRAURI_API_KEY=MAIN, GRAURI_READ_ONLY_API_KEY="read-only", GRAURI_TOKENS="true")
     code, r, _ = send(1, "POST", "/backups/restore", {"backup": "latest"})
     assert code == 200 and r["collections"] == ["docs"] and "accounts" not in r, r
+    assert "users: 1, API keys: 1" in r["note"] and "no backup is made on time before" in r["note"], r
     assert send(1, "GET", "/collections", key=key)[0] == 401 and sign_in(1, WORD)[0] == 401
     assert send(1, "GET", "/users")[1] == {"users": []} and send(1, "GET", "/keys")[1] == {"keys": []}
+    # A backup on time would have no accounts, and it would be the latest.
+    time.sleep(35)
+    assert stored("accounts") == real, "a backup without the accounts was made on time"
     # A token that may restore everything is still not the main key.
     all = {"backup": "latest", "replace": True, "accounts": True}
     manage = token({"access": "m"})
@@ -911,12 +974,23 @@ def accounts():
         assert code == 409 and "of its own" in r["error"], r
         assert send(n, "GET", "/collections")[1]["collections"] == [] and len(send(n, "GET", "/users")[1]["users"]) + len(send(n, "GET", "/keys")[1]["keys"]) == 1
         stop(n)
+    # If a collection cannot be restored, the accounts are already there.
+    server(4, "accounts", GRAURI_API_KEY=MAIN)
+    assert send(4, "PUT", "/collections/own", {"vectors": {"size": 2, "distance": "Dot"}})[0] == 200
+    assert send(4, "POST", "/collections/aliases", {"actions": [{"create_alias": {"alias_name": "docs", "collection_name": "own"}}]})[0] == 200
+    code, r, _ = send(4, "POST", "/backups/restore", all)
+    assert code == 409 and "Alias" in r["error"], r
+    assert send(4, "GET", "/collections", key=key)[0] == 200 and sign_in(4, WORD)[0] == 200
+    assert send(4, "POST", "/collections/aliases", {"actions": [{"delete_alias": {"alias_name": "docs"}}]})[0] == 200
+    code, r, _ = send(4, "POST", "/backups/restore", {"backup": all["backup"], "replace": True})
+    assert code == 200 and r["collections"] == ["docs"], r
+    stop(4)
     print("accounts: users and keys come back for the main key, into an installation without any")
 
 
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-parts = {f.__name__: f for f in (proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, halfway, accounts)}
+parts = {f.__name__: f for f in (proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, early, piece, cell, halfway, accounts)}
 only = os.environ.get("ONLY", ",".join(parts)).split(",")
 assert set(only) <= parts.keys(), f"ONLY names parts that do not exist: {set(only) - parts.keys()}"
 for name, part in parts.items():

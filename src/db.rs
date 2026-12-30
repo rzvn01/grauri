@@ -1,6 +1,6 @@
 //! Collections on top of the storage engine.
 use crate::accounts::{self, Accounts, Save};
-use crate::backup::Backup;
+use crate::backup::{Backup, Holds};
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
@@ -173,17 +173,18 @@ impl Restore {
             self.abort(db);
             return written;
         }
-        let (name, own, made) = (self.name.clone(), self.own, self.made().cloned());
-        if made.is_some() {
+        let (name, own) = (self.name.clone(), self.own);
+        if self.made().is_some() {
             // The parts know their vectors only by the present names.
             self.collection.versions.write().clear();
         }
         let old = match self.show(db) {
             Ok(old) => old,
-            Err(e) => {
-                // If nobody knows whether the entry is stored, the parts may be needed.
-                if let Some(made) = made.filter(|_| !is_unsure(&e)) {
-                    db.delete_parts(&name, &made);
+            Err(failed) => {
+                let (e, me) = *failed;
+                // If nobody knows whether the entry is stored, the points may be needed.
+                if !is_unsure(&e) {
+                    me.abort(db);
                 }
                 return Err(e);
             }
@@ -198,15 +199,19 @@ impl Restore {
     }
 
     /// Stores the entry, with which everybody finds the collection, and returns the one before it.
-    /// After an error, the entry is not visible. No other cell is asked here: parts in this process
-    /// need `admin` as well.
-    fn show(self, db: &Db) -> ApiResult<Option<Arc<Collection>>> {
-        let Restore { name, collection: c, .. } = self;
+    /// After an error, the entry is not visible, and what was restored comes back. No other cell is
+    /// asked here: parts in this process need `admin` as well.
+    fn show(self, db: &Db) -> Result<Option<Arc<Collection>>, Box<(ApiError, Restore)>> {
         let _admin = db.admin.lock();
-        let old = db.collections.read().get(&name).cloned();
+        let old = db.collections.read().get(&self.name).cloned();
         {
             let quiet = old.as_ref().map(|o| o.gate.quiet());
-            let _kept = db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+            let entry = Op::Put(format!("{META}{}", self.name).into(), self.collection.meta());
+            let _kept = match db.write(vec![entry]) {
+                Ok(kept) => kept,
+                Err(e) => return Err(Box::new((e, self))),
+            };
+            let Restore { name, collection: c, .. } = self;
             db.collections.write().insert(name, Arc::new(c));
             quiet.iter().for_each(|q| q.close());
         }
@@ -217,6 +222,15 @@ impl Restore {
 /// Whether nobody knows after this error if a new entry is stored.
 fn is_unsure(e: &ApiError) -> bool {
     matches!(e, ApiError::Storage(Error::Io(_) | Error::Stopped(_) | Error::Fenced))
+}
+
+/// What a restore has brought back.
+#[derive(Debug)]
+pub struct Restored {
+    pub collections: Vec<String>,
+    /// Users and keys of the backup, also if they were left out.
+    pub users: usize,
+    pub keys: usize,
 }
 
 pub struct Db {
@@ -1426,7 +1440,7 @@ impl Db {
         to: Option<&str>,
         replace: bool,
         people: bool,
-    ) -> ApiResult<Vec<String>> {
+    ) -> ApiResult<Restored> {
         self.once(|| self.restore_all(dir, files, only, to, replace, people))
     }
 
@@ -1444,13 +1458,13 @@ impl Db {
         to: Option<&str>,
         replace: bool,
         people: bool,
-    ) -> ApiResult<Vec<String>> {
+    ) -> ApiResult<Restored> {
         if people {
             self.takes_accounts()?;
         }
         // First pass: names, settings, aliases and accounts.
         let (mut found, mut aliases) = (BTreeMap::new(), BTreeMap::new());
-        let mut known: Save = Vec::new();
+        let (mut known, mut users, mut keys): (Save, usize, usize) = (Vec::new(), 0, 0);
         merged(dir, files, &Default::default(), &mut |k, v| {
             let Some(v) = v else { return Ok(()) };
             if k == ALIASES {
@@ -1462,10 +1476,13 @@ impl Db {
                     let number = meta["number"].as_u64().ok_or_else(|| damaged(&k))?;
                     found.insert(number, (to.map_or(name, String::from), meta));
                 }
-            } else if let Some(name) = k.strip_prefix(accounts::PREFIX.as_bytes()).filter(|_| people) {
+            } else if let Some(name) = k.strip_prefix(accounts::PREFIX.as_bytes()) {
                 // The secret stays behind, so that no session of the old installation is valid.
                 let name = String::from_utf8_lossy(name).into_owned();
-                if name.starts_with("user/") || name.starts_with("key/") {
+                let (user, key) = (name.starts_with("user/"), name.starts_with("key/"));
+                users += usize::from(user);
+                keys += usize::from(key);
+                if people && (user || key) {
                     if !Accounts::default().apply(&name, Some(&v)) {
                         return Err(damaged(&k));
                     }
@@ -1489,6 +1506,15 @@ impl Db {
                 "these collections exist: {list}. Use `replace` or `as`"
             )));
         }
+        if people {
+            if known.is_empty() {
+                let how = "Choose an older one by its name, or restore without `accounts`";
+                return Err(bad(format!("this backup holds no users and no API keys. {how}")));
+            }
+            // Before the collections, so that nothing is replaced if somebody has created an account
+            // meanwhile. Asked again with the lock.
+            self.change_accounts(|a| without_accounts(a).map(|_| ((), known)))?;
+        }
         // Second pass: points, collection by collection.
         let mut open = None;
         let filled = self.restore_points(dir, files, &found, &mut open);
@@ -1504,11 +1530,7 @@ impl Db {
                 .collect();
             self.change_aliases(&Value::Array(actions))?;
         }
-        if people {
-            // Asked again with the lock: somebody may have created an account meanwhile.
-            self.change_accounts(|a| without_accounts(a).map(|_| ((), known)))?;
-        }
-        Ok(found.into_values().map(|f| f.0).collect())
+        Ok(Restored { collections: found.into_values().map(|f| f.0).collect(), users, keys })
     }
 
     /// Each collection becomes visible when it is complete. If this fails, `open` is the one that is not.
@@ -1990,9 +2012,25 @@ impl Db {
         self.collections.read().keys().filter(|n| !n.starts_with(HIDDEN)).cloned().collect()
     }
 
-    /// Whether there is no collection here, and no part of one of another cell either.
-    pub fn is_empty(&self) -> bool {
-        self.collections.read().is_empty()
+    /// Parts of collections of other cells count, and so do collections whose points are in other cells.
+    pub fn holds(&self) -> Holds {
+        // The list is not locked while a part is waited for.
+        let all: Vec<Arc<Collection>> = self.collections.read().values().cloned().collect();
+        let full = |c: &Arc<Collection>| c.placed.is_some() || c.parts.iter().any(|p| p.read().len() > 0);
+        match all.is_empty() {
+            true => Holds::Nothing,
+            false if all.iter().any(full) => Holds::Points,
+            false => Holds::Collections,
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.collections.read().contains_key(name)
+    }
+
+    /// The number of the newest collection. It grows with each one that is begun.
+    pub fn begun(&self) -> u64 {
+        *self.admin.lock()
     }
 
     pub fn aliases(&self) -> BTreeMap<String, String> {
@@ -3468,7 +3506,7 @@ mod tests {
             Ok(())
         };
         merged(db.dir(), &now.segments, &Default::default(), &mut count).unwrap();
-        assert_eq!((left, db.is_empty()), (0, true));
+        assert_eq!((left, db.names().len()), (0, 0));
     }
 
     /// Two collections share what is left of the memory. Each write fits, but not both.
