@@ -264,6 +264,11 @@ fn session_key(secret: &[u8]) -> hmac::Key {
 /// Changes to store: the key below `PREFIX` and the new value, None to delete.
 pub type Save = Vec<(String, Option<Vec<u8>>)>;
 
+/// Whether an entry below `PREFIX` is of a kind that is stored here.
+pub(crate) fn known(key: &str) -> bool {
+    matches!(key.split_once('/'), Some(("user" | "key" | "secret" | "ended", _)))
+}
+
 fn stored<T: Serialize>(kind: &str, name: &str, v: &T) -> (String, Option<Vec<u8>>) {
     (format!("{kind}/{name}"), Some(serde_json::to_vec(v).expect("accounts are valid json")))
 }

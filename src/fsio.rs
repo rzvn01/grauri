@@ -150,6 +150,8 @@ pub fn publish_exclusive(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<boo
         Ok(()) => true,
         // A retransmitted request can report EEXIST for our own success.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_fresh(dst)? == bytes,
+        // Whoever published this version has removed the drafts of others for it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && dst.exists() => read_fresh(dst)? == bytes,
         Err(e) => return Err(e),
     };
     crash_point("manifest-after-link");

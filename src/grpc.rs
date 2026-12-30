@@ -165,7 +165,12 @@ impl Service {
             }
             Err(ApiError::Storage(e)) => {
                 eprintln!("write failed: {e}");
-                Err(Status::resource_exhausted(e.to_string()))
+                let mut said = e.to_string();
+                // Nobody else has the contents, so the client learns how to keep them.
+                if self.db.ha.is_none() && self.db.found_damage() {
+                    said += &format!(". {}", crate::engine::AFTER_DAMAGE);
+                }
+                Err(Status::resource_exhausted(said))
             }
         }
     }

@@ -33,8 +33,12 @@ pub enum Error {
     Corrupt(String),
     /// The data has a format that this version does not know.
     Newer(u64),
+    /// The data has an entry of a kind that this version does not know.
+    Unknown(String),
     /// The data is intact, but does not go with the settings of the server.
     Unfit(String),
+    /// A setting is wrong, and going on with it would harm the data.
+    Setting(String),
     /// Another process owns the data now.
     Fenced,
     /// A standby has missed changes and must load everything again.
@@ -57,7 +61,11 @@ impl std::fmt::Display for Error {
                 f,
                 "a newer version of Grauri wrote this data (format {format}); start that version or a later one, nothing was changed"
             ),
-            Error::Unfit(e) => write!(f, "{e}"),
+            Error::Unknown(entry) => write!(
+                f,
+                "a newer version of Grauri wrote this data (the entry {entry} is not known here); start that version or a later one, nothing was deleted"
+            ),
+            Error::Unfit(e) | Error::Setting(e) => write!(f, "{e}"),
             Error::Behind => write!(f, "changes were missed; the data must be loaded again"),
             Error::Fenced => write!(f, "another process took over this data directory"),
             Error::Stopped(e) => write!(f, "writes stopped after an earlier failure: {e}"),
@@ -97,7 +105,12 @@ pub struct Options {
     pub group_bytes: usize,
     /// Refuse a directory that has been used before.
     pub only_new: bool,
+    /// Nobody else can take over, so the log says what helps once a file turns out damaged.
+    pub alone: bool,
 }
+
+/// What helps once an instance without standbys finds a damaged file while it runs.
+pub const AFTER_DAMAGE: &str = "The contents in memory are complete, but a start would fail on the damaged file. Copy all collections to another server with `grauri copy` before any restart; a snapshot cannot be made in this state";
 
 impl Default for Options {
     fn default() -> Self {
@@ -105,7 +118,7 @@ impl Default for Options {
         static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
         let given = GIVEN.get_or_init(|| std::env::var("GRAURI_FLUSH_BYTES").ok()?.parse().ok());
         let flush_bytes = given.unwrap_or(64 << 20);
-        Options { flush_bytes, max_segments: 8, group_bytes: 8 << 20, only_new: false }
+        Options { flush_bytes, max_segments: 8, group_bytes: 8 << 20, only_new: false, alone: false }
     }
 }
 
@@ -226,7 +239,8 @@ enum Msg {
 pub struct Status {
     pub epoch: u64,
     version: AtomicU64,
-    failed: AtomicBool,
+    /// When the writer failed, and whether it was because a file is damaged.
+    failed: OnceLock<(Instant, bool)>,
     /// The engine is about to end.
     ending: AtomicBool,
     /// Somebody else keeps the changes until they are in a segment, so the log is not synced.
@@ -244,7 +258,17 @@ impl Status {
     }
 
     pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::SeqCst)
+        self.failed.get().is_some()
+    }
+
+    /// How long ago the writer failed.
+    pub fn failed_for(&self) -> Option<Duration> {
+        self.failed.get().map(|f| f.0.elapsed())
+    }
+
+    /// Whether the writer stopped because it found a damaged file.
+    pub fn found_damage(&self) -> bool {
+        self.failed.get().is_some_and(|f| f.1)
     }
 
     /// Log and length after the last write.
@@ -589,7 +613,7 @@ impl Writer {
         let status = Arc::new(Status {
             epoch: claimed.epoch,
             version: AtomicU64::new(claimed.version),
-            failed: AtomicBool::new(false),
+            failed: OnceLock::new(),
             ending: AtomicBool::new(false),
             kept_elsewhere: AtomicBool::new(false),
             pins: AtomicU64::new(0),
@@ -860,8 +884,11 @@ impl Writer {
             if !matches!(e, Error::Fenced) {
                 eprintln!("writing has ended: {e}");
             }
+            if self.options.alone && matches!(e, Error::Corrupt(_)) {
+                eprintln!("{AFTER_DAMAGE}");
+            }
             self.failed = Some(e.clone());
-            self.status.failed.store(true, Ordering::SeqCst);
+            let _ = self.status.failed.set((Instant::now(), matches!(e, Error::Corrupt(_))));
         }
         r
     }
@@ -1085,11 +1112,29 @@ impl Writer {
                         && !self.manifest.before.iter().any(|b| b.0 == name)
                 }
                 ("manifest", Some(version)) => version + 8 < self.manifest.version,
+                ("tmp", _) => self.is_old_draft(&name),
                 _ => false,
             };
             if stale {
                 let _ = fs::remove_file(self.dir.join(name));
             }
+        }
+    }
+
+    /// Whether the draft of a manifest was left behind. Nobody can publish it any more once its
+    /// version is taken. Later owners have higher ones, and still need theirs. A draft that was
+    /// cut off does not say its version, but nobody needs a day to write one.
+    fn is_old_draft(&self, name: &str) -> bool {
+        let path = self.dir.join(name);
+        let read = || {
+            let checked: Checked = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let whole = crc32fast::hash(checked.manifest.as_bytes()) == checked.crc;
+            serde_json::from_str::<Manifest>(&checked.manifest).ok().filter(|_| whole)
+        };
+        let age = || fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok();
+        match read() {
+            Some(draft) => draft.version <= self.manifest.epoch,
+            None => age().is_some_and(|age| age > Duration::from_secs(24 * 3600)),
         }
     }
 
@@ -1686,5 +1731,64 @@ mod tests {
         let mut t = Trail { since: 0, logs: vec![log("a")] };
         let end = (1..200_000u64).find(|n| !t.grow(n * 1000, *n));
         assert_eq!(end, Some(TRAIL_MARKS as u64 + 1));
+    }
+
+    /// A crash while a manifest is published leaves its draft behind. The next owner removes
+    /// those that nobody can publish any more, and no others.
+    #[test]
+    fn drafts_of_earlier_owners_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        e.write(vec![Op::Put(b"k".into(), b"v".into())]).unwrap();
+        drop(e);
+        let old = read_manifest(dir.path(), None).unwrap().unwrap();
+        let draft = |name: &str, m: Manifest| {
+            let manifest = serde_json::to_string(&m).unwrap();
+            let checked = Checked { crc: crc32fast::hash(manifest.as_bytes()), manifest };
+            fs::write(dir.path().join(name), serde_json::to_vec(&checked).unwrap()).unwrap();
+        };
+        let next = old.version + 1;
+        draft("tmp-earlier", Manifest { version: next, ..old.clone() });
+        // Somebody who wanted to claim the directory and did not get to it.
+        draft("tmp-claim", Manifest { version: next, epoch: next, ..old.clone() });
+        // Somebody who claims it after the next owner.
+        draft("tmp-later", Manifest { version: next + 1, epoch: next + 1, ..old.clone() });
+        for name in ["tmp-cut", "tmp-cut-long-ago"] {
+            fs::write(dir.path().join(name), b"{\"crc\":1,\"mani").unwrap();
+        }
+        let long_ago = SystemTime::now() - Duration::from_secs(25 * 3600);
+        let cut = OpenOptions::new().write(true).open(dir.path().join("tmp-cut-long-ago")).unwrap();
+        cut.set_modified(long_ago).unwrap();
+        let e = Engine::open(dir.path(), Options::default()).unwrap();
+        assert_eq!(e.status().epoch, next);
+        let there = |name: &str| dir.path().join(name).exists();
+        assert!(!there("tmp-earlier") && !there("tmp-claim") && !there("tmp-cut-long-ago"));
+        // The second one may just be being written.
+        assert!(there("tmp-later") && there("tmp-cut"));
+        assert!(!there(&format!("tmp-{}", e.token())));
+        assert_eq!(e.take_values().get(b"k".as_slice()), Some(&b"v".to_vec()));
+    }
+
+    /// Two want the same version, and the faster one removes the draft of the other before that
+    /// one publishes it. It has lost then, which is no failure of the storage.
+    #[test]
+    fn whoever_loses_its_draft_to_a_faster_owner_tries_the_next_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, first) = (dir.path().to_path_buf(), Arc::new(Mutex::new(None)));
+        let faster = first.clone();
+        fsio::tests::stand_still("manifest-before-link", move || {
+            let drafts = || {
+                let names = fs::read_dir(&path).unwrap().map(|f| f.unwrap().file_name());
+                names.filter(|n| n.to_string_lossy().starts_with("tmp-")).count()
+            };
+            assert_eq!(drafts(), 1);
+            *faster.lock().unwrap() = Some(Engine::open(&path, Options::default()).unwrap());
+            assert_eq!(drafts(), 0);
+        });
+        let second = Engine::open(dir.path(), Options::default()).unwrap();
+        let first = first.lock().unwrap().take().unwrap();
+        assert!(second.status().epoch > first.status().epoch);
+        assert!(second.is_owner() && !first.is_owner());
+        assert!(matches!(first.write(vec![Op::Put(b"k".into(), b"v".into())]), Err(Error::Fenced)));
     }
 }

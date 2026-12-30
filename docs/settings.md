@@ -25,7 +25,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_CELLS` | `cells` | empty | Collections with a `shard_number` are divided over several installations, see [Collections over several machines](technical.md#collections-over-several-machines). The other ones, as `grauri-cell-1:6333,grauri-cell-2:6333`. New ones go to the end, none is ever removed |
 | `GRAURI_GROUP` | `storage.perPod` | empty | Every pod has its own volume, see [High availability](technical.md#a-volume-for-each-pod). The fixed names of all pods with their port, the same list everywhere: `grauri-0.pods:6333,grauri-1.pods:6333,grauri-2.pods:6333`. Needs 3, 5 or 7 pods, `GRAURI_ADVERTISE`, `GRAURI_API_KEY`, and the name of the own pod in `HOSTNAME` |
 | `GRAURI_TAKEOVER_SECONDS` | `takeoverSeconds` | `5` | Silence of the leader after which a standby takes over, 2 to 300 |
-| `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections and for payloads with `on_disk_payload`. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space |
+| `GRAURI_CACHE` | `cache.nodeDiskSize` | `cache` in the data directory | Directory for the original vectors of quantized collections and for payloads with `on_disk_payload`. It is emptied and filled again at every start, so a local disk is a good place. Every instance needs its own space. Grauri does not start if this is the data directory, or holds a file `OWNER` or one that begins with `manifest-`: emptying it would delete data |
 | `GRAURI_MODELS` | `models.existingClaim` | empty | Directory with embedding models, see [Technical notes](technical.md#models-in-the-server) |
 | `GRAURI_BACKUP_URL` | `backup.url` | empty | Turns on backups: `https://server/bucket/folder`, or `http://` in a trusted network. The folder is required and must belong to this installation alone |
 | `GRAURI_BACKUP_ACCESS_KEY` | Secret | empty | S3 access key. It needs to read, write, list and delete objects in the folder |
@@ -44,7 +44,7 @@ Every setting is an environment variable. The Helm column names the chart value 
 
 Certificate files are checked every minute. A renewed certificate is used for new connections without a restart; incomplete files are ignored and logged.
 
-`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs a key that is not limited to collections. `/readyz` answers 503 while an instance loads its data again.
+`/healthz`, `/livez`, `/readyz` and `/` need no key. `/metrics` needs a key that is not limited to collections. `/readyz` answers 503 while an instance loads its data again. `/livez` of a single instance answers 503 once its writes have been stopped for 60 seconds by a failure of the storage, see [Storage](technical.md#storage).
 
 ## Collections
 
