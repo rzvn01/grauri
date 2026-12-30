@@ -1,6 +1,7 @@
 """Asks a reference server and grauri the same and compares the answers."""
-import os, random, sys, uuid, warnings
+import grpc, os, random, sys, uuid, warnings
 from qdrant_client import QdrantClient, models as m
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 warnings.filterwarnings("ignore")
 # With GRPC=1 both are asked over gRPC, on the port after the REST port.
@@ -18,7 +19,7 @@ if os.environ.get("ON_DISK"):
     B.create_collection = lambda *a, **k: make(*a, **{"on_disk_payload": True, **k})
 R = random.Random(7)
 DIM = 24
-passed, failed = 0, []
+passed, failed, refused = 0, [], []
 
 
 def vec(n=DIM):
@@ -54,7 +55,7 @@ def ties(rows):
     """Points with equal scores may come in any order."""
     if isinstance(rows, dict) and "points" in rows:
         return dict(rows, points=ties(rows["points"]))
-    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and "score" in rows[0]:
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and {"id", "score"} <= rows[0].keys():
         return sorted(rows, key=lambda r: (-round(r["score"], 3), str(r["id"])))
     return rows
 
@@ -62,9 +63,9 @@ def ties(rows):
 def run(c, f):
     try:
         return ties(plain(f(c)))
-    except Exception as e:
+    except (UnexpectedResponse, grpc.RpcError) as e:  # Any other error is one of the test, and no answer of a server.
         code = e.code().name if hasattr(e, "code") else None
-        return {"error": CODES.get(code, code) or getattr(e, "status_code", type(e).__name__)}
+        return {"error": CODES.get(code, code) or e.status_code}
 
 
 def same(name, f):
@@ -72,6 +73,9 @@ def same(name, f):
     a, b = run(A, f), run(B, f)
     if equal(a, b):
         passed += 1
+        # Both refused it, so no answer was compared.
+        if isinstance(a, dict) and a.keys() == {"error"}:
+            refused.append(f"{name} ({a['error']})")
     else:
         failed.append(name)
         print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   grauri  {str(b)[:420]}")
@@ -87,6 +91,11 @@ def fc(key, **k):
 D = m.Distance
 
 
-def finish():
-    print(f"{passed} identical, {len(failed)} different")
-    sys.exit(bool(failed))
+def finish(mistakes):
+    """`mistakes` is the number of requests that both must refuse. If they refuse more, too few
+    real answers were compared."""
+    print(f"{passed} identical, {len(failed)} different, {len(refused)} refused by both")
+    more = len(refused) > mistakes
+    if more:
+        print(f"TOO FEW ANSWERS: only {mistakes} requests are wrong on purpose, and these were refused: {', '.join(refused)}")
+    sys.exit(bool(failed) or more)

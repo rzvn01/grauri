@@ -40,7 +40,7 @@ for total in (1, 2, 3, 7, 64):
 fcount("slice not", F(must_not=[m.SliceCondition(slice=m.Slice(total=4, index=1))], must=[fc("part", match=m.MatchValue(value=1))]))
 
 part = F(must=[fc("part", match=m.MatchValue(value=1))])
-Corpus = lambda f: m.SearchParams(idf=m.IdfParams(corpus=f)) if hasattr(m, "IdfParams") else m.SearchParams(idf={"corpus": f})
+Corpus = lambda f: m.SearchParams(idf=m.IdfCorpusParams(corpus=f))
 for k in range(8):
     q = sparse()
     f = F(must=[fc("n", range=m.Range(lt=40 * k + 5))])
@@ -59,7 +59,7 @@ queries = {"id": 3, "uuid": UID[2], "average": reco(positive=[1, 3], negative=[5
 for name, q in queries.items():
     for where, v in ((SIDE, "d"), (SIDE, ""), (SIDE, None), (DOCS, "d"), (DOCS, "e"), (DOCS, None), (SIDE, "zz"), ("nope", None)):
         same(f"lookup_from {name} {where} {v}", lambda c: c.query_points(DOCS, query=q, using="d", limit=12, lookup_from=look(where, v)))
-same("lookup_from in prefetch", lambda c: c.query_points(DOCS, prefetch=m.Prefetch(query=3, using="d", limit=30, lookup=look(SIDE, "d")), query=5, using="e", limit=10))
+same("lookup_from in prefetch", lambda c: c.query_points(DOCS, prefetch=m.Prefetch(query=3, using="d", limit=30, lookup_from=look(SIDE, "d")), query=5, using="e", limit=10))
 same("lookup_from sparse", lambda c: c.query_points(DOCS, query=3, using="raw", limit=10, lookup_from=look(SIDE, "s")))
 P = m.Prefetch
 for k in range(6):
@@ -97,7 +97,7 @@ def batch(c, bad):
     try:
         answer = json.loads(urllib.request.urlopen(r).read())["result"]
     except urllib.error.HTTPError as e:
-        return e.code
+        return {"error": e.code}
     return [([p["id"] for p in x["points"]], *((x["error"]["code"], x["error"].get("point_id")) if "error" in x else ())) for x in answer]
 
 
@@ -218,4 +218,4 @@ same("change unknown vector", lambda c: c.update_collection(TYPES, vectors_confi
 for c in (A, B):
     for n in (DOCS, SIDE, ONE, CODE, MULTI, TYPES):
         c.delete_collection(n)
-finish()
+finish(mistakes=44)
