@@ -118,9 +118,13 @@ fn a_request_that_takes_too_long_gets_408() {
 #[test]
 fn the_check_of_a_token_that_takes_too_long_gets_408() {
     let server = Server::start();
-    let points: Vec<Value> =
-        (0..20_000).map(|i| json!({"id": i, "vector": {}, "payload": {"a": 1}})).collect();
-    assert_eq!(server.ask("PUT", "/collections/c/points", &json!({"points": points})).0, 200);
+    // The head of a request holds 64 KB, so the token is short and each point takes long.
+    let values: Vec<u8> = [vec![0; 60], vec![1]].concat();
+    for from in (0..60_000).step_by(20_000) {
+        let one = |i: usize| json!({"id": i, "vector": {}, "payload": {"a": values}});
+        let points: Vec<Value> = (from..from + 20_000).map(one).collect();
+        assert_eq!(server.ask("PUT", "/collections/c/points", &json!({"points": points})).0, 200);
+    }
     let token = |matches: Vec<Value>| {
         let exists = json!({"collection": "c", "matches": matches});
         let claims = json!({"access": "r", "value_exists": exists});
@@ -133,9 +137,9 @@ fn the_check_of_a_token_that_takes_too_long_gets_408() {
     let count = "/collections/c/points/count?timeout=1";
     let has = json!({"key": "a", "value": 1});
     let (status, _, body) = server.ask_as(&token(vec![has.clone()]), "POST", count, &json!({}));
-    assert!(status == 200 && body.contains("\"count\":20000"), "{status} {body}");
+    assert!(status == 200 && body.contains("\"count\":60000"), "{status} {body}");
     // Every point has all these values but the last one.
-    let mut many = vec![has; 8000];
+    let mut many = vec![has; 1500];
     many.push(json!({"key": "a", "value": 2}));
     let begin = Instant::now();
     let (status, head, body) = server.ask_as(&token(many), "POST", count, &json!({}));
