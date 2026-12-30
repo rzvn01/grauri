@@ -2181,7 +2181,9 @@ impl Db {
         }
         let one = |m: Moving| json!({"shard_id": m.part, "from": m.from, "to": m.to, "sync": false, "method": "stream_records", "comment": m.step});
         let moves: Vec<Value> = c.placed.iter().filter_map(|p| p.moving()).map(one).collect();
-        Ok(json!({"peer_id": 0, "shard_count": c.divided(), "local_shards": here, "remote_shards": there, "shard_transfers": moves}))
+        Ok(
+            json!({"peer_id": 0, "shard_count": c.divided(), "local_shards": here, "remote_shards": there, "shard_transfers": moves}),
+        )
     }
 
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
