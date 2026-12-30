@@ -4,6 +4,7 @@ use crate::db::Db;
 use crate::token::{self, Token};
 use crate::types::{ApiError, ApiResult};
 use std::future::Future;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -72,7 +73,8 @@ impl Access {
     /// Writes one line to the log if the request deletes or restores something.
     pub fn note(&self, db: &Db, method: &str, path: &[&str], body: &serde_json::Value) {
         if let Some(what) = notable(db, method, path, body) {
-            println!("{}: asked to {what}", self.account());
+            // The request goes on when the log cannot be written.
+            let _ = writeln!(std::io::stdout(), "{}: asked to {what}", self.account());
         }
     }
 
