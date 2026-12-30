@@ -75,6 +75,18 @@ impl Drop for Place {
 
 type Fail = Box<dyn std::error::Error + Send + Sync>;
 
+/// The request has no time left.
+#[derive(Debug)]
+struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("computing with the model takes too long. Send fewer or shorter texts or pictures")
+    }
+}
+
+impl std::error::Error for Late {}
+
 fn read(path: &Path) -> Result<Value, Fail> {
     let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -302,9 +314,17 @@ impl Model {
 /// Ends the work once the request has no time left. Asked before every part of it.
 fn time(until: Option<Instant>) -> Result<(), Fail> {
     if until.is_some_and(|t| Instant::now() > t) {
-        return Err("computing with the model takes too long. Send fewer or shorter texts or pictures".into());
+        return Err(Late.into());
     }
     Ok(())
+}
+
+fn failed(model: &str, e: Fail) -> ApiError {
+    let why = format!("model `{model}`: {e}");
+    match e.is::<Late>() {
+        true => ApiError::Late(why),
+        false => ApiError::BadRequest(why),
+    }
 }
 
 /// Memory for one more part of the work, or a refusal before the system ends the process.
@@ -501,7 +521,7 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
         let _place = Place::take()?;
         let lanes = &models.lanes[query as usize];
         let vectors = if picture { model.see(&all, lanes) } else { model.embed(&all, query, lanes) };
-        let vectors = vectors.map_err(|e| ApiError::BadRequest(format!("model `{name}`: {e}")))?;
+        let vectors = vectors.map_err(|e| failed(&name, e))?;
         for (v, vector) in list.into_iter().zip(vectors) {
             *v = json!(vector);
         }
@@ -512,6 +532,15 @@ pub fn fill(body: &mut Value, query: bool) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_request_without_time_is_no_mistake() {
+        assert!(time(None).is_ok() && time(Some(Instant::now() + Duration::from_secs(60))).is_ok());
+        let e = failed("a/b", time(Some(Instant::now() - Duration::from_millis(1))).unwrap_err());
+        assert!(matches!(&e, ApiError::Late(m) if m.contains("`a/b`") && m.contains("too long")), "{e:?}");
+        assert!(matches!(failed("a/b", "damaged".into()), ApiError::BadRequest(_)));
+    }
 
     #[test]
     fn only_vectors_are_looked_at() {

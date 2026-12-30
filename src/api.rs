@@ -10,9 +10,16 @@ use crate::rights;
 use crate::snapshot;
 use crate::types::{ApiError, ApiResult, Point, PointId, Vector};
 use serde_json::{json, Map, Value};
+use std::sync::LazyLock;
 
 /// REST version this server follows. Clients compare it with their own.
 pub const API_LEVEL: &str = "1.20.0";
+
+/// A name for this process and when it began. The program looks at it first of all.
+pub static BEGAN: LazyLock<(String, String)> = LazyLock::new(|| {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    (uuid::Uuid::new_v4().to_string(), now)
+});
 
 fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
@@ -246,6 +253,10 @@ pub fn handle(
         if let Some(all) = answer.get_mut("collections").and_then(Value::as_array_mut) {
             all.retain(|c| known(&c["name"]));
         }
+        // A key for some collections is not told how many others there are.
+        if let Some(n) = answer.pointer_mut("/collections/number_of_collections") {
+            *n = json!(db.names().iter().filter(|c| names.contains(&c.as_str())).count());
+        }
         if let (["collections", c, "snapshots"], Some(all)) = (path, answer.as_array_mut()) {
             let hidden = snapshot::earlier(db, c)?;
             all.retain(|s| !hidden.iter().any(|n| s["name"] == **n));
@@ -406,9 +417,13 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         }
         // A single node: no cluster, and nothing to report.
         ("GET", ["cluster"]) => json!({"status": "disabled"}),
-        ("GET", ["telemetry"]) => json!({
-            "app": {"name": "grauri", "version": API_LEVEL, "build": env!("CARGO_PKG_VERSION")},
-            "cluster": {"enabled": false}}),
+        ("GET", ["telemetry"]) => {
+            let (id, began) = &*BEGAN;
+            let build = env!("CARGO_PKG_VERSION");
+            json!({
+                "id": id, "app": {"name": "grauri", "version": API_LEVEL, "build": build, "startup": began},
+                "collections": {"number_of_collections": db.names().len()}, "cluster": {"enabled": false}})
+        }
         ("GET", ["issues"]) => json!({"issues": []}),
         ("GET", ["backups"]) => backup(db)?.list()?,
         ("POST", ["backups"]) => backup(db)?.run(db)?,
@@ -446,10 +461,10 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
 
 /// Nothing enforces strict mode, so no collection may look as if it had it.
 fn no_strict_mode(body: &Value) -> ApiResult<()> {
-    if body["strict_mode_config"]["enabled"] == json!(true) {
-        return Err(bad("strict mode is not supported: `strict_mode_config` must not have `enabled` set"));
+    match &body["strict_mode_config"]["enabled"] {
+        Value::Null | Value::Bool(false) => Ok(()),
+        _ => Err(bad("strict mode is not supported: `enabled` in `strict_mode_config` must be false")),
     }
-    Ok(())
 }
 
 /// The older requests are objects, and so is each one in a batch.

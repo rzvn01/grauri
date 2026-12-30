@@ -491,10 +491,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let too_large = |m: String| reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": m}}));
     let headers = req.headers().clone();
     let reads = only_reads(&method, &parts);
-    // Only requests that read have a time that `timeout` can make shorter.
-    let time = match limits::asked(&args) {
-        Err(why) if reads => return reply(StatusCode::BAD_REQUEST, &json!({"status": {"error": why}})),
-        time => time.ok().flatten().filter(|_| reads),
+    // Changes always run to the end, whatever `timeout` says.
+    let time = if reads { limits::asked(&args) } else { Ok(None) };
+    let time = match time {
+        Ok(time) => time,
+        Err(why) => return reply(StatusCode::BAD_REQUEST, &json!({"status": {"error": why}})),
     };
     let (bytes, _held) = match limits::collect(req.into_body(), limit, reads).await {
         Ok(b) => b,
@@ -535,7 +536,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let mut body = Some(body);
         let mut ask = || if reads { body.clone() } else { body.take() }.unwrap_or_default();
         let (v, held) =
-            limits::run_patiently_for(reads, time, || api::handle(&work.db, &who, &method, &parts, &args, ask()));
+            limits::run_patiently(reads, time, || api::handle(&work.db, &who, &method, &parts, &args, ask()));
         memory::done(need);
         Ok((v?, held))
     });
@@ -895,6 +896,7 @@ fn main() {
 }
 
 async fn run() {
+    std::sync::LazyLock::force(&api::BEGAN);
     let memory = match env("GRAURI_MEMORY_MB").map(|v| v.parse::<usize>()) {
         None => None,
         Some(Ok(n)) if n == 0 || (64..=1 << 30).contains(&n) => Some(n << 20),

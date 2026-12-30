@@ -746,6 +746,27 @@ fn a_sample_is_random_and_fair() {
     }
 }
 
+/// The time of a request is for all that it asks. A cell knows only what was left of it.
+#[test]
+fn a_request_that_took_too_long_is_told_all_its_time() {
+    divide();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), true);
+    let config = json!({"vectors": {}, "shard_number": 3});
+    assert_eq!(ask(&db, &Access::Full, "PUT", "collections/c", &config), "true");
+    assert_eq!(db.get("c").unwrap().divided(), 3);
+    let points: Vec<Value> = (0..6000).map(|i| json!({"id": i, "vector": {}})).collect();
+    ask(&db, &Access::Full, "PUT", "collections/c/points", &json!({"points": points}));
+    let condition = json!({"is_empty": {"key": "a.b.c.d.e.f"}});
+    let slow = json!({"filter": {"must": vec![condition; 150_000]}});
+    let (answer, _held) = limits::run_for(Duration::from_millis(2900), || {
+        std::thread::sleep(Duration::from_millis(1500));
+        api::handle(&db, &Access::Full, "POST", &["collections", "c", "points", "count"], &[], slow)
+    });
+    let e = format!("{:?}", answer.unwrap_err());
+    assert!(e.starts_with("Late(") && e.contains("more than 3 seconds;"), "{e}");
+}
+
 /// Readers see all changes of a batch or none, and nobody waits for ever.
 #[test]
 fn a_batch_becomes_visible_at_once() {

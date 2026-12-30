@@ -40,6 +40,13 @@ fn elsewhere(tried: &'static str) -> Status {
     s
 }
 
+/// Too much goes on at this moment. Clients know the name of the header from HTTP.
+fn busy(why: String) -> Status {
+    let mut s = Status::resource_exhausted(why);
+    s.metadata_mut().insert("retry-after", tonic::metadata::MetadataValue::from_static(answer::RETRY));
+    s
+}
+
 /// Whether a request may be carried out a second time if nobody knows about the first time: it
 /// has to name its points. See `Update::repeats`.
 pub fn repeats(path: &str, body: &[u8]) -> bool {
@@ -119,10 +126,27 @@ impl Service {
         wait: Option<bool>,
         body: Json,
     ) -> Result<(Json, f64), Status> {
+        let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
+        self.send(method, path, args, body).await
+    }
+
+    /// A search or another request that reads points. It can have a `timeout`, in seconds.
+    async fn read(&self, path: &[&str], timeout: Option<u64>, body: Json) -> Result<(Json, f64), Status> {
+        let args = timeout.map(|t| ("timeout".to_string(), t.to_string()));
+        self.send("POST", path, args.into_iter().collect(), body).await
+    }
+
+    async fn send(
+        &self,
+        method: &'static str,
+        path: &[&str],
+        args: Vec<(String, String)>,
+        body: Json,
+    ) -> Result<(Json, f64), Status> {
         let start = Instant::now();
         let (db, reads) = (self.db.clone(), only_reads(method, path));
+        let time = if reads { limits::asked(&args).map_err(|why| bad(&why))? } else { None };
         let path: Vec<String> = path.iter().map(|p| p.to_string()).collect();
-        let args = vec![("wait".to_string(), wait.unwrap_or(false).to_string())];
         let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
         let need = NEED.try_with(|n| *n).unwrap_or(0);
         let strict = STRICT.try_with(|s| *s).unwrap_or(false);
@@ -134,7 +158,8 @@ impl Service {
             // Large requests may have to begin again, so what they ask for is kept.
             let mut body = Some(body);
             let mut ask = || if reads { body.clone() } else { body.take() }.unwrap_or_default();
-            let done = limits::run_patiently(reads, || api::handle(&db, &who, method, &path, &args, ask()));
+            let done =
+                limits::run_patiently(reads, time, || api::handle(&db, &who, method, &path, &args, ask()));
             memory::done(need);
             done
         };
@@ -160,7 +185,7 @@ impl Service {
             ApiError::Forbidden(m) => Status::permission_denied(m),
             ApiError::Outside(m) => Status::unavailable(m),
             // Limits of the server, no mistakes of the request: clients try again after the first.
-            ApiError::Busy(m) => Status::resource_exhausted(m),
+            ApiError::Busy(m) => busy(m),
             ApiError::Late(m) => Status::deadline_exceeded(m),
             ApiError::Standby => elsewhere("no"),
             ApiError::Storage(Error::Fenced | Error::Stopped(_)) if self.db.ha.is_some() => {
@@ -193,32 +218,36 @@ impl Service {
         Ok(Response::new(PointsOperationResponse { result: Some(update_result(&v)), time, usage: None }))
     }
 
-    async fn query(&self, collection: &str, body: Json) -> Result<(Vec<ScoredPoint>, f64), Status> {
-        let (v, time) =
-            self.call("POST", &["collections", collection, "points", "query"], None, body).await?;
+    async fn query(
+        &self,
+        collection: &str,
+        timeout: Option<u64>,
+        body: Json,
+    ) -> Result<(Vec<ScoredPoint>, f64), Status> {
+        let (v, time) = self.read(&["collections", collection, "points", "query"], timeout, body).await?;
         Ok((list(&v["points"]).iter().map(scored).collect(), time))
     }
 
-    async fn batch(&self, collection: &str, bodies: Vec<Json>) -> Result<(Vec<BatchResult>, f64), Status> {
-        self.batch_with(collection, bodies, false).await
+    async fn batch(
+        &self,
+        collection: &str,
+        timeout: Option<u64>,
+        bodies: Vec<Json>,
+    ) -> Result<(Vec<BatchResult>, f64), Status> {
+        self.batch_with(collection, timeout, bodies, false).await
     }
 
     /// `alone` lets a query fail without the others.
     async fn batch_with(
         &self,
         collection: &str,
+        timeout: Option<u64>,
         bodies: Vec<Json>,
         alone: bool,
     ) -> Result<(Vec<BatchResult>, f64), Status> {
         let path = ["collections", collection, "points", "query", "batch"];
-        let (v, time) = self
-            .call(
-                "POST",
-                &path,
-                None,
-                json!({"searches": bodies, "on_error": if alone { "fail_query" } else { "fail_batch" }}),
-            )
-            .await?;
+        let body = json!({"searches": bodies, "on_error": if alone { "fail_query" } else { "fail_batch" }});
+        let (v, time) = self.read(&path, timeout, body).await?;
         let error = |e: &Json| {
             let code = match e["code"].as_str() {
                 Some("point_not_found") => QueryBatchErrorCode::PointNotFound,
@@ -254,12 +283,17 @@ impl Service {
         let path = ["collections", &r.collection_name, "points", "search", "matrix", kind];
         let body =
             json!({"filter": filter(r.filter)?, "sample": r.sample, "limit": r.limit, "using": r.using});
-        self.call("POST", &path, None, body).await
+        self.read(&path, r.timeout, body).await
     }
 
-    async fn groups(&self, collection: &str, body: Json) -> Result<(GroupsResult, f64), Status> {
+    async fn groups(
+        &self,
+        collection: &str,
+        timeout: Option<u64>,
+        body: Json,
+    ) -> Result<(GroupsResult, f64), Status> {
         let path = ["collections", collection, "points", "query", "groups"];
-        let (v, time) = self.call("POST", &path, None, body).await?;
+        let (v, time) = self.read(&path, timeout, body).await?;
         let group = |g: &Json| {
             let kind = match &g["id"] {
                 Json::String(s) => group_id::Kind::StringValue(s.clone()),
@@ -1325,7 +1359,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"ids": ids(r.ids)?, "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
-        let (v, time) = self.call("POST", &["collections", &r.collection_name, "points"], None, body).await?;
+        let (v, time) = self.read(&["collections", &r.collection_name, "points"], r.timeout, body).await?;
         Ok(Response::new(GetResponse { result: list(&v).iter().map(retrieved).collect(), time, usage: None }))
     }
 
@@ -1398,8 +1432,8 @@ impl points_server::Points for Service {
     async fn search(&self, r: Request<SearchPoints>) -> Reply<SearchResponse> {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        let name = r.collection_name.clone();
-        let (result, time) = self.query(&name, search_body(r)?).await?;
+        let (name, timeout) = (r.collection_name.clone(), r.timeout);
+        let (result, time) = self.query(&name, timeout, search_body(r)?).await?;
         Ok(Response::new(SearchResponse { result, time, usage: None }))
     }
 
@@ -1407,7 +1441,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.search_points.into_iter().map(search_body).collect::<Result<_, _>>()?;
-        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        let (result, time) = self.batch(&r.collection_name, r.timeout, bodies).await?;
         Ok(Response::new(SearchBatchResponse { result, time, usage: None }))
     }
 
@@ -1419,7 +1453,7 @@ impl points_server::Points for Service {
             "filter": filter(r.filter)?, "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
             "params": params(r.params)?, "score_threshold": r.score_threshold,
             "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
-        let (result, time) = self.groups(&r.collection_name, body).await?;
+        let (result, time) = self.groups(&r.collection_name, r.timeout, body).await?;
         Ok(Response::new(SearchGroupsResponse { result: Some(result), time, usage: None }))
     }
 
@@ -1431,8 +1465,8 @@ impl points_server::Points for Service {
         let body = json!({"filter": filter(r.filter)?, "offset": offset, "limit": r.limit,
             "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors),
             "order_by": r.order_by.map(order)});
-        let (v, time) =
-            self.call("POST", &["collections", &r.collection_name, "points", "scroll"], None, body).await?;
+        let path = ["collections", &r.collection_name, "points", "scroll"];
+        let (v, time) = self.read(&path, r.timeout, body).await?;
         let result = list(&v["points"]).iter().map(retrieved).collect();
         Ok(Response::new(ScrollResponse {
             next_page_offset: to_id(&v["next_page_offset"]),
@@ -1445,8 +1479,8 @@ impl points_server::Points for Service {
     async fn recommend(&self, r: Request<RecommendPoints>) -> Reply<RecommendResponse> {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        let name = r.collection_name.clone();
-        let (result, time) = self.query(&name, recommend_body(r)?).await?;
+        let (name, timeout) = (r.collection_name.clone(), r.timeout);
+        let (result, time) = self.query(&name, timeout, recommend_body(r)?).await?;
         Ok(Response::new(RecommendResponse { result, time, usage: None }))
     }
 
@@ -1454,7 +1488,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.recommend_points.into_iter().map(recommend_body).collect::<Result<_, _>>()?;
-        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        let (result, time) = self.batch(&r.collection_name, r.timeout, bodies).await?;
         Ok(Response::new(RecommendBatchResponse { result, time, usage: None }))
     }
 
@@ -1468,15 +1502,15 @@ impl points_server::Points for Service {
             "group_size": r.group_size, "group_by": r.group_by, "params": params(r.params)?,
             "score_threshold": r.score_threshold, "with_payload": with_payload(r.with_payload),
             "with_vector": with_vector(r.with_vectors)});
-        let (result, time) = self.groups(&r.collection_name, body).await?;
+        let (result, time) = self.groups(&r.collection_name, r.timeout, body).await?;
         Ok(Response::new(RecommendGroupsResponse { result: Some(result), time, usage: None }))
     }
 
     async fn discover(&self, r: Request<DiscoverPoints>) -> Reply<DiscoverResponse> {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        let name = r.collection_name.clone();
-        let (result, time) = self.query(&name, discover_body(r)?).await?;
+        let (name, timeout) = (r.collection_name.clone(), r.timeout);
+        let (result, time) = self.query(&name, timeout, discover_body(r)?).await?;
         Ok(Response::new(DiscoverResponse { result, time, usage: None }))
     }
 
@@ -1484,7 +1518,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let bodies = r.discover_points.into_iter().map(discover_body).collect::<Result<_, _>>()?;
-        let (result, time) = self.batch(&r.collection_name, bodies).await?;
+        let (result, time) = self.batch(&r.collection_name, r.timeout, bodies).await?;
         Ok(Response::new(DiscoverBatchResponse { result, time, usage: None }))
     }
 
@@ -1493,7 +1527,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let path = ["collections", &r.collection_name, "points", "count"];
-        let (v, time) = self.call("POST", &path, None, json!({"filter": filter(r.filter)?})).await?;
+        let (v, time) = self.read(&path, r.timeout, json!({"filter": filter(r.filter)?})).await?;
         let result = Some(CountResult { count: v["count"].as_u64().unwrap_or_default() });
         Ok(Response::new(CountResponse { result, time, usage: None }))
     }
@@ -1513,8 +1547,8 @@ impl points_server::Points for Service {
     async fn query(&self, r: Request<QueryPoints>) -> Reply<QueryResponse> {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
-        let name = r.collection_name.clone();
-        let (result, time) = Service::query(self, &name, query_body(r)?).await?;
+        let (name, timeout) = (r.collection_name.clone(), r.timeout);
+        let (result, time) = Service::query(self, &name, timeout, query_body(r)?).await?;
         Ok(Response::new(QueryResponse { result, time, usage: None }))
     }
 
@@ -1523,7 +1557,7 @@ impl points_server::Points for Service {
         let r = r.into_inner();
         let alone = r.on_error == Some(BatchErrorMode::FailQuery as i32);
         let bodies = r.query_points.into_iter().map(query_body).collect::<Result<_, _>>()?;
-        let (result, time) = self.batch_with(&r.collection_name, bodies, alone).await?;
+        let (result, time) = self.batch_with(&r.collection_name, r.timeout, bodies, alone).await?;
         Ok(Response::new(QueryBatchResponse { result, time, usage: None }))
     }
 
@@ -1535,7 +1569,7 @@ impl points_server::Points for Service {
             "filter": filter(r.filter)?, "params": params(r.params)?, "score_threshold": r.score_threshold,
             "limit": r.limit, "group_size": r.group_size, "group_by": r.group_by,
             "with_payload": with_payload(r.with_payload), "with_vector": with_vector(r.with_vectors)});
-        let (result, time) = self.groups(&r.collection_name, body).await?;
+        let (result, time) = self.groups(&r.collection_name, r.timeout, body).await?;
         Ok(Response::new(QueryGroupsResponse { result: Some(result), time, usage: None }))
     }
 
@@ -1544,7 +1578,7 @@ impl points_server::Points for Service {
         self.newest(r.metadata(), r.get_ref().read_consistency.is_some())?;
         let r = r.into_inner();
         let body = json!({"key": r.key, "filter": filter(r.filter)?, "limit": r.limit});
-        let (v, time) = self.call("POST", &["collections", &r.collection_name, "facet"], None, body).await?;
+        let (v, time) = self.read(&["collections", &r.collection_name, "facet"], r.timeout, body).await?;
         let hit = |h: &Json| {
             let variant = match &h["value"] {
                 Json::String(s) => facet_value::Variant::StringValue(s.clone()),
@@ -1749,7 +1783,7 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
                     };
                     match NEED.scope(need, MADE.scope(Default::default(), WHO.scope(who, run))).await {
                         Ok(answer) => answer,
-                        Err(why) => return Status::resource_exhausted(why).into_http(),
+                        Err(why) => return busy(why).into_http(),
                     }
                 }
             };
@@ -1913,7 +1947,8 @@ mod tests {
             limit: 5,
             ..Default::default()
         };
-        let (a, b) = (json!({"positive": [1, 2], "negative": [3], "limit": 5}), json!({"positive": [7], "limit": 5}));
+        let a = json!({"positive": [1, 2], "negative": [3], "limit": 5});
+        let b = json!({"positive": [7], "limit": 5});
         let query = |r: &Json| {
             let recommend = json!({"positive": r["positive"], "negative": r["negative"]});
             ask("query", &json!({"query": {"recommend": recommend}, "limit": 5}))["points"].clone()
@@ -2020,9 +2055,23 @@ mod tests {
         let get = |who: &Access, path: &str| rest_as(&s, who, "GET", path, Json::Null);
         assert_eq!(get(&Access::Full, "cluster").unwrap(), json!({"status": "disabled"}));
         assert_eq!(get(&Access::Full, "issues").unwrap(), json!({"issues": []}));
-        let app = json!({"name": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
-        let telemetry = json!({"app": app, "cluster": {"enabled": false}});
-        assert_eq!(get(&Access::Full, "telemetry").unwrap(), telemetry);
+        // The parts that every client expects, and nothing else.
+        let telemetry = |who: &Access, collections: usize| {
+            let mut found = get(who, "telemetry").unwrap();
+            let id = found["id"].take();
+            assert!(uuid::Uuid::parse_str(id.as_str().unwrap()).is_ok(), "{id}");
+            let began = found["app"]["startup"].take();
+            let began = chrono::DateTime::parse_from_rfc3339(began.as_str().unwrap()).unwrap();
+            assert!(began <= chrono::Utc::now(), "{began}");
+            let build = env!("CARGO_PKG_VERSION");
+            let app = json!({"name": "grauri", "version": api::API_LEVEL, "build": build, "startup": null});
+            let count = json!({"number_of_collections": collections});
+            let all = json!({"id": null, "app": app, "collections": count, "cluster": {"enabled": false}});
+            assert_eq!(found, all);
+            assert_eq!(get(who, "telemetry").unwrap()["id"], id, "the name of the process stays");
+        };
+        rest(&s, "PUT", "collections/d", json!({"vectors": {}})).unwrap();
+        telemetry(&Access::Full, 2);
         let reader = |names: Option<&[String]>| {
             Access::Token(Arc::new(crate::token::Token::of(crate::accounts::Role::Reader, names)))
         };
@@ -2043,8 +2092,10 @@ mod tests {
             }
         }
         assert!(matches!(get(&Access::Denied, "cluster"), Err(ApiError::Unauthorized(_))));
-        // A key for some collections sees the same as the full key.
-        assert_eq!(get(&reader(Some(&other[..])), "telemetry").unwrap(), telemetry);
+        // Only the collections of a key are counted for it.
+        for (who, collections) in [(&all[1], 2), (&all[2], 2), (&all[3], 1), (&all[4], 0)] {
+            telemetry(&who.0, collections);
+        }
     }
 
     /// Nothing enforces strict mode, so nobody can switch it on, in any of the four ways.
@@ -2052,7 +2103,8 @@ mod tests {
     fn strict_mode_is_refused_by_name() {
         let (_dir, s) = service();
         let named = |m: &str| m.contains("strict mode") && m.contains("`strict_mode_config`");
-        let config = |enabled| Some(StrictModeConfig { enabled, max_query_limit: Some(10), ..Default::default() });
+        let config =
+            |enabled| Some(StrictModeConfig { enabled, max_query_limit: Some(10), ..Default::default() });
         let create = |name: &str, enabled: Option<bool>| {
             let params = VectorParams { size: 4, distance: Distance::Dot as i32, ..Default::default() };
             let vectors = VectorsConfig { config: Some(vectors_config::Config::Params(params)) };
@@ -2079,9 +2131,13 @@ mod tests {
         }
         let vectors = json!({"size": 4, "distance": "Dot"});
         let on = json!({"enabled": true, "max_query_limit": 10});
+        // Whatever is not false could be meant as true.
+        let odd = json!({"enabled": "true"});
         for (method, path, body) in [
             ("PUT", "collections/no", json!({"vectors": vectors, "strict_mode_config": on})),
             ("PATCH", "collections/c", json!({"strict_mode_config": on})),
+            ("PUT", "collections/no", json!({"vectors": vectors, "strict_mode_config": odd})),
+            ("PATCH", "collections/c", json!({"strict_mode_config": odd})),
         ] {
             match rest(&s, method, path, body) {
                 Err(ApiError::BadRequest(m)) => assert!(named(&m), "{m}"),
@@ -2122,7 +2178,8 @@ mod tests {
             let field = FieldCondition { key: "note".into(), is_empty, is_null, ..Default::default() };
             let one = Condition { condition_one_of: Some(condition::ConditionOneOf::Field(field)) };
             let filter = Some(Filter { must: vec![one], ..Default::default() });
-            let r = ScrollPoints { collection_name: "c".into(), filter, limit: Some(100), ..Default::default() };
+            let r =
+                ScrollPoints { collection_name: "c".into(), filter, limit: Some(100), ..Default::default() };
             let found = grpc(Points::scroll(&s, Request::new(r))).unwrap().result;
             found.iter().map(|p| number(&p.id)).collect()
         };
@@ -2161,6 +2218,79 @@ mod tests {
             let e = scroll(wrong.clone());
             assert!(matches!(e, Err(ApiError::BadRequest(_))), "{wrong}: {e:?}");
         }
+    }
+
+    /// `timeout` is read in every call that has one and only reads, and makes the time shorter.
+    #[test]
+    fn a_request_over_grpc_can_ask_for_less_time() {
+        let (_dir, s) = service();
+        macro_rules! zero {
+            ($($call:ident $message:ident),*) => {$(
+                let r = $message { collection_name: "c".into(), timeout: Some(0), ..Default::default() };
+                let e = grpc(Points::$call(&s, Request::new(r))).unwrap_err();
+                assert_eq!(e.code(), tonic::Code::InvalidArgument, "{}", stringify!($call));
+                assert!(e.message().contains("`timeout`"), "{}: {}", stringify!($call), e.message());
+            )*};
+        }
+        zero!(get GetPoints, scroll ScrollPoints, count CountPoints, facet FacetCounts);
+        zero!(search SearchPoints, search_batch SearchBatchPoints, search_groups SearchPointGroups);
+        zero!(recommend RecommendPoints, recommend_batch RecommendBatchPoints);
+        zero!(recommend_groups RecommendPointGroups, discover DiscoverPoints);
+        zero!(discover_batch DiscoverBatchPoints, query QueryPoints, query_batch QueryBatchPoints);
+        zero!(query_groups QueryPointGroups, search_matrix_pairs SearchMatrixPoints);
+        zero!(search_matrix_offsets SearchMatrixPoints);
+
+        // All these conditions for all these points take far longer than a second.
+        let points: Vec<Json> = (100..4000).map(|i| json!({"id": i, "vector": [i, 1, 2, 3]})).collect();
+        rest(&s, "PUT", "collections/c/points", json!({"points": points})).unwrap();
+        let condition = |key: &str| Condition {
+            condition_one_of: Some(condition::ConditionOneOf::IsEmpty(IsEmptyCondition { key: key.into() })),
+        };
+        let count = |conditions: usize, timeout: Option<u64>| {
+            let filter = Filter { must: vec![condition("a.b.c.d.e.f"); conditions], ..Default::default() };
+            let r = CountPoints {
+                collection_name: "c".into(),
+                filter: Some(filter),
+                timeout,
+                ..Default::default()
+            };
+            grpc(Points::count(&s, Request::new(r)))
+        };
+        let begin = Instant::now();
+        let e = count(150_000, Some(1)).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::DeadlineExceeded, "{e:?}");
+        assert!(e.message().contains("more than 1 second;"), "{}", e.message());
+        assert!(begin.elapsed().as_secs() < 20, "{:?}", begin.elapsed());
+        // What is done in time does not notice.
+        for timeout in [Some(1), Some(1_000_000), None] {
+            assert_eq!(count(1, timeout).unwrap().result.unwrap().count, 3940);
+        }
+    }
+
+    /// A busy server says so, and when to come back.
+    #[test]
+    fn a_busy_server_says_so_over_grpc() {
+        let _alone = limits::ALONE.lock();
+        let (_dir, s) = service();
+        let large = |timeout| {
+            let r = GetPoints {
+                collection_name: "c".into(),
+                ids: vec![id(1); 40_000],
+                timeout: Some(timeout),
+                ..Default::default()
+            };
+            grpc(Points::get(&s, Request::new(r)))
+        };
+        // Two others hold nearly all the memory for answers.
+        let (busy, _held) = limits::run(true, || {
+            let _kept = (limits::borrow(200 << 20), limits::borrow(100 << 20));
+            Ok(large(1))
+        });
+        let e = busy.unwrap().unwrap_err();
+        assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
+        assert!(e.message().contains("too many large answers"), "{}", e.message());
+        assert_eq!(e.metadata().get("retry-after").unwrap(), "1");
+        assert_eq!(large(30).unwrap().result.len(), 40_000);
     }
 
     /// A busy server and a request that needed too long have codes of their own, also when the

@@ -208,7 +208,7 @@ pub fn message(
 }
 
 /// Seconds after which a busy server is worth another try.
-const RETRY: &str = "1";
+pub const RETRY: &str = "1";
 
 /// The answer over HTTP to a request that made no mistake but came up against a limit of the
 /// server: 429 and when to try again if too much goes on, 408 if it needed too long. Clients

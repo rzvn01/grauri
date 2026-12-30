@@ -283,7 +283,7 @@ impl Cells {
         let head = <(usize, usize, bool)>::read(b);
         let done = match head {
             Some((_, _, true)) => T::read(b).map(Ok),
-            Some((_, _, false)) => ApiError::read(b).map(Err),
+            Some((_, _, false)) => ApiError::read(b).map(|e| Err(limits::own(e))),
             None => None,
         };
         let done = done.unwrap_or_else(|| {

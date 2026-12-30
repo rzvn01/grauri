@@ -108,14 +108,9 @@ pub fn at_most(limit: usize, bytes: usize) -> usize {
 
 /// The same, but if only the memory of others is in the way, this waits until they are done and
 /// begins again. Nothing is held meanwhile: whoever waited with the lock of a collection would
-/// hold up its changes, and with them everybody else.
-pub fn run_patiently<T>(reads: bool, f: impl FnMut() -> ApiResult<T>) -> (ApiResult<T>, Held) {
-    run_patiently_for(reads, None, f)
-}
-
-/// The same for a request that asked for less time than the server gives. Its time is for all of
-/// it, waiting included.
-pub fn run_patiently_for<T>(
+/// hold up its changes, and with them everybody else. A `time` that the request asked for is for
+/// all of it, waiting included.
+pub fn run_patiently<T>(
     reads: bool,
     time: Option<Duration>,
     mut f: impl FnMut() -> ApiResult<T>,
@@ -140,8 +135,8 @@ pub fn run_patiently_for<T>(
     }
 }
 
-/// The time that a request asks for with `timeout`, in whole seconds as in Qdrant. It can make
-/// the time of the server shorter, never longer.
+/// The time that a request asks for with `timeout`, in whole seconds. It can make the time that
+/// the server gives shorter, never longer.
 pub fn asked(args: &[(String, String)]) -> Result<Option<Duration>, String> {
     let Some((_, given)) = args.iter().find(|(k, _)| k == "timeout") else { return Ok(None) };
     match given.parse::<u64>() {
@@ -177,6 +172,22 @@ fn within<T>(until: Instant, time: Duration, f: impl FnOnce() -> ApiResult<T>) -
             Ok(s) => (Err(s.0), held),
             Err(e) => resume_unwind(e),
         },
+    }
+}
+
+/// What a request is told that needs more than all its time.
+fn late(time: Duration) -> ApiError {
+    let n = time.as_secs_f64().ceil();
+    let s = if n == 1.0 { "" } else { "s" };
+    ApiError::Late(format!("the request needs more than {n} second{s}; make it smaller"))
+}
+
+/// An error of another cell, for the request of this thread. The cell knows only how much time
+/// was left when it was asked.
+pub fn own(e: ApiError) -> ApiError {
+    match (e, WORK.get()) {
+        (ApiError::Late(_), Some(w)) => late(w.time),
+        (e, _) => e,
     }
 }
 
@@ -338,9 +349,7 @@ pub fn tick(steps: usize) {
         if w.ticks > 20_000 {
             w.ticks = 0;
             if Instant::now() > w.until {
-                let seconds = w.time.as_secs_f64().ceil();
-                let why = format!("the request needs more than {seconds} seconds; make it smaller");
-                fail(ApiError::Late(why));
+                fail(late(w.time));
             }
         }
         cell.set(Some(w));
@@ -353,7 +362,8 @@ pub fn spend(bytes: usize) {
         let Some(mut w) = cell.get() else { return };
         w.bytes = w.bytes.saturating_add(bytes);
         if w.bytes > ONE {
-            fail(ApiError::BadRequest("the answer would be too large; ask for fewer points at a time".into()));
+            let why = "the answer would be too large; ask for fewer points at a time";
+            fail(ApiError::BadRequest(why.into()));
         }
         if w.bytes > SMALL && w.bytes - w.held > (1 << 20) {
             let more = w.bytes - w.held;
@@ -617,7 +627,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..24 {
                 s.spawn(|| {
-                    let (r, _held) = run_patiently(true, || {
+                    let (r, _held) = run_patiently(true, None, || {
                         let _kept = borrow(100 << 20);
                         most.fetch_max(all.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(20));
@@ -632,7 +642,7 @@ mod tests {
         assert!(most.load(Ordering::SeqCst) <= 3);
         // What is too large by itself is refused at once.
         let begin = Instant::now();
-        let (r, _held) = run_patiently(true, || {
+        let (r, _held) = run_patiently(true, None, || {
             spend(ONE + 1);
             Ok(())
         });
@@ -688,15 +698,15 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        let (r, _held) = run_patiently_for(true, asked(&args("1")).unwrap(), work);
-        assert!(matches!(&r, Err(ApiError::Late(m)) if m.contains("more than 1 seconds")), "{r:?}");
+        let (r, _held) = run_patiently(true, asked(&args("1")).unwrap(), work);
+        assert!(matches!(&r, Err(ApiError::Late(m)) if m.contains("more than 1 second;")), "{r:?}");
         let took = begin.elapsed();
         assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
         // More than the server gives is cut to that.
         let (r, _held) = run_for(Duration::from_secs(3600), || Ok(until().unwrap() - Instant::now()));
         assert!(r.unwrap() <= USUAL);
         // Changes have no limit, whatever they ask for.
-        let (r, _held) = run_patiently_for(false, Some(Duration::ZERO), || {
+        let (r, _held) = run_patiently(false, Some(Duration::ZERO), || {
             tick(1_000_000);
             Ok(())
         });
