@@ -76,7 +76,7 @@ What is different:
 - Snapshots are made at the front, of one collection or of everything. The file has the points of all parts and looks like that of any other collection, so a server without cells reads it as well. With cells, the collection is divided again if its `shard_number` is above 1. The other cells refuse a snapshot of everything, because they have only parts.
 - A snapshot reads the parts one after the other while others go on writing, so it is not from a single moment. It has every point that was there all the time, each one as it was at some moment of the call, and none that was deleted before. Of a write in between, it can have some points and lack others. Changes of the settings of this collection wait until the file is complete.
 - If a cell does not answer for 20 seconds, the snapshot fails, names the cell and leaves no file. Cells of version 0.16.0 cannot give or take points for snapshots, so update the other cells before the front.
-- Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.
+- Every cell keeps its backups in a folder of its own. A backup that the front makes is one of all cells and shows the same moment everywhere, see [below](#a-backup-of-all-cells).
 - New cells only get collections that are created after them.
 
 ### A volume for each pod
@@ -319,6 +319,7 @@ Segments never change, so only those that the bucket does not have are uploaded.
 | `GET /backups/running` | Tells whether a backup, a check or a restore is running now |
 | `POST /backups/check` | Checks the newest backup now, or another one with `{"backup": "<name>"}` |
 | `POST /backups/restore` with `{"backup": "latest"}` | Restores everything, for example into a new, empty installation |
+| `{"set": "<name>"}` instead of `backup` | Restores a backup of all cells, see [below](#a-backup-of-all-cells) |
 | the same with `"collection": "docs"` | Restores one collection |
 | `{"time": "2026-01-31T10:00:00Z"}` instead of `backup` | Restores that time, see [below](#restoring-a-chosen-time) |
 | `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
@@ -337,6 +338,33 @@ To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings
 An installation without collections makes no backup on time while the bucket has a backup with collections, so a new one puts nothing in front of the real backups before the restore. `POST /backups` still makes one. Backups without collections do not count among the three that are kept regardless of their age.
 
 Watch `grauri_backup_last_success_timestamp_seconds` on the leader. [Alerts](#alerts) has the rules for it.
+
+### A backup of all cells
+
+With `GRAURI_CELLS`, `POST /backups` on the front and its schedule make a **set**: one backup of each cell, all of the same moment. Every cell needs `GRAURI_BACKUP_*` settings with a folder of its own, and the same `GRAURI_BACKUP_KEEP_DAYS`.
+
+1. The front holds back changes of divided collections and waits for those that are on their way.
+2. Every cell keeps its present state and begins to store it. Then the changes go on. A write is in all of its cells or in none of them, and everything that was acknowledged before the request is there. Only a write that has failed in some of its cells is there in part, as in the data itself.
+3. When all cells have stored their part, the front writes down in `sets/` which backups belong together. Only then the set exists.
+
+The answer has the name of the set in `set`, and in `backups` the backup of each cell, the front first. `GET /backups` of the front shows `set` for each backup that belongs to one. The `moment` of the parts differs by the time between the first and the last cell, but no change of a divided collection happens in between.
+
+To restore a set, start new servers with the same settings and send `POST /backups/restore` with `{"set": "<name>"}` to every one of them: the front first, then the other cells. Each one takes its own part. `replace` works as usual.
+
+- The front refuses a set that was not completed, and a cell refuses a set for which it has no complete backup. Restore the front first: a cell that has stored its part cannot know that another one has not.
+- A set is restored whole and has only one moment. `backup`, `time`, `collection` and `as` are refused together with `set`.
+
+What can happen:
+
+- **The changes do not end within 5 seconds**, for example because a write waits for a cell that is away, or because an index is being built for a divided collection. Then there is no set, and the changes go on. So a write waits for about 5 seconds at most.
+- **A cell is away, fails, has no backup settings or changes its leader meanwhile.** Then there is no set. The answer names the cell.
+- **The leader of the front ends or changes.** Then there is no set, and nothing is held back any more.
+
+Without a set, `POST /backups` gives an error, but the front still makes a backup of its own data, and the answer names it. On the schedule, the set is tried again every 5 minutes, and the front makes a backup of its own data when the last one is older than `GRAURI_BACKUP_HOURS`. Parts that cells have stored for a set that was not completed stay as ordinary backups of these cells. They can be restored by their name and are removed by age.
+
+`grauri_backup_last_success_timestamp_seconds` of the front is the time of the last set, so the alert above also tells when a cell cannot take part. The other cells keep their own schedule. A part of a set counts as a backup of its cell, so they make one of their own only when no set was made for `GRAURI_BACKUP_HOURS`. Two backups that cells have made by themselves are from different moments.
+
+All cells must have a version that knows sets. An older one makes the front say so, and nothing changes in that cell.
 
 ### Checks
 
@@ -369,7 +397,7 @@ With `GRAURI_BACKUP_LOG_SECONDS` set, the leader also copies the log to the buck
 
 Logs are kept as long as a backup needs them, so any time since the oldest backup can be restored. Watch `time() - max(grauri_backup_log_last_success_timestamp_seconds)`.
 
-In the bucket, `files/` has the segments, `backups/` what belongs to each backup, `checks/` the results and `logs/` the logs. Nothing outside of the configured folder is touched.
+In the bucket, `files/` has the segments, `backups/` what belongs to each backup, `sets/` which backups of all cells belong together, `checks/` the results and `logs/` the logs. Nothing outside of the configured folder is touched.
 
 ### Snapshots of single collections
 
@@ -407,7 +435,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/memory.py` | Servers in containers with little memory, alone and as a pair: loads until new data is refused, deletes, loads again, restarts and changes the leader. Nothing may be lost, and the system must never end the process (needs root) |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/cells/faults.py` | Collections in several cells: leaders are killed or frozen, a cell is away, changes arrive late, collections are made and deleted meanwhile. No acknowledged write may be missing, and nothing that was deleted may come back |
-| `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, snapshots of divided collections, also while clients write or a cell is away, and a backup of all cells restored into new servers |
+| `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, snapshots of divided collections, also while clients write or a cell is away, and backups of all cells restored into new servers: every write must be there as a whole or not at all, and without one of the cells there is no such backup |
 | `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
 | `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
 | `tests/compat/company.py` | Sign-in through a provider that also cheats |

@@ -161,9 +161,17 @@ impl Restore {
     }
 
     fn finish(mut self, db: &Db) -> ApiResult<()> {
+        // A backup of all cells has either everything of a new divided collection or no entry of it.
+        let _on = self.made().is_some().then(|| db.hold.read());
         if let Err(e) = self.send(db) {
             self.abort(db);
             return Err(e);
+        }
+        let ops = std::mem::take(&mut self.ops);
+        let written = if ops.is_empty() { Ok(()) } else { db.write(ops).map(drop) };
+        if written.is_err() {
+            self.abort(db);
+            return written;
         }
         let (name, own, made) = (self.name.clone(), self.own, self.made().cloned());
         if made.is_some() {
@@ -193,10 +201,7 @@ impl Restore {
     /// After an error, the entry is not visible. No other cell is asked here: parts in this process
     /// need `admin` as well.
     fn show(self, db: &Db) -> ApiResult<Option<Arc<Collection>>> {
-        let Restore { name, collection: c, ops, .. } = self;
-        if !ops.is_empty() {
-            drop(db.write(ops)?);
-        }
+        let Restore { name, collection: c, .. } = self;
         let _admin = db.admin.lock();
         let old = db.collections.read().get(&name).cloned();
         {
@@ -245,6 +250,10 @@ pub struct Db {
     /// See `accept`.
     front: RwLock<Front>,
     naming: Mutex<()>,
+    /// Shared by the changes of collections in several cells, from the first message until the last
+    /// answer. A backup of all cells takes it alone for a moment, so that none is on its way. It comes
+    /// before all other locks.
+    pub(crate) hold: RwLock<()>,
     /// How often everything was loaded. Meanwhile, collections seem to be missing.
     loads: AtomicUsize,
     /// Parts that seem to belong to nothing, and since when.
@@ -1231,6 +1240,7 @@ impl Db {
             cells: OnceLock::new(),
             front: RwLock::default(),
             naming: Mutex::default(),
+            hold: RwLock::default(),
             loads: AtomicUsize::new(0),
             orphans: Mutex::default(),
             restores: AtomicUsize::new(0),
@@ -1358,8 +1368,13 @@ impl Db {
 
     /// Everything up to this moment, for a backup.
     pub fn freeze(&self) -> ApiResult<Moment> {
+        self.freeze_within(None)
+    }
+
+    /// With a time, it gives up after that.
+    pub(crate) fn freeze_within(&self, time: Option<Duration>) -> ApiResult<Moment> {
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
-        let frozen = engine.freeze()?;
+        let frozen = time.map_or_else(|| engine.freeze(), |t| engine.freeze_within(t))?;
         let (segments, log, time) = (frozen.segments.clone(), frozen.log.clone(), frozen.time);
         Ok(Moment { segments, log, time, _frozen: frozen })
     }
@@ -2238,6 +2253,7 @@ impl Db {
         parse_config(&config, true)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let placed = Placed::new(id, cells.choose(parts as usize));
+        let _on = self.hold.read();
         cells.making.lock().insert(placed.id.clone());
         let parts_made = self.tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q));
         let entry = || self.make(name, json!({"config": config, "placed": placed.json()}));
@@ -2291,6 +2307,7 @@ impl Db {
     pub fn change_settings(&self, name: &str, new: &Value) -> ApiResult<()> {
         check_payload_settings(new)?;
         let c = self.get(name)?;
+        let _on = c.placed.as_ref().map(|_| self.hold.read());
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
         if let Some(placed) = &c.placed {
             self.tell(placed, far::SETTINGS, |_, q| new.put(q))?;
@@ -2374,6 +2391,7 @@ impl Db {
     /// Existing points have no vector under the new name.
     pub fn add_vector(&self, name: &str, vector: &str, spec: &Value) -> ApiResult<u64> {
         let c = self.get(name)?;
+        let _on = c.placed.as_ref().map(|_| self.hold.read());
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
         let new = !c.held().settings().has_vector_name(vector);
         if let Some(placed) = c.placed.as_ref().filter(|_| new) {
@@ -2431,6 +2449,7 @@ impl Db {
 
     pub fn remove_vector(&self, name: &str, vector: &str) -> ApiResult<u64> {
         let c = self.get(name)?;
+        let _on = c.placed.as_ref().map(|_| self.hold.read());
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
         // Here first: whoever finds only a part of it removed goes on, see `align`.
         let done = self.remove_vector_from(&c, name, vector, &|| Ok(()))?;
@@ -2490,6 +2509,7 @@ impl Db {
             return Ok(false);
         }
         let placed = self.find(name).ok().and_then(|c| c.placed.clone());
+        let _on = placed.as_ref().map(|_| self.hold.read());
         let done = self.remove(name)?;
         if let Some(placed) = placed.filter(|_| done) {
             self.delete_parts(name, &placed);
@@ -2887,6 +2907,7 @@ impl Db {
         check_depth(&spec.into_iter().collect::<Vec<_>>())?;
         spec.map(Field::new).transpose()?;
         let c = self.get(name)?;
+        let _on = c.placed.as_ref().map(|_| self.hold.read());
         let _one = c.placed.as_ref().map(|p| p.settings.lock());
         if let Some(placed) = &c.placed {
             self.tell(placed, far::SCHEMA, |_, q| {
@@ -2997,6 +3018,7 @@ impl Db {
         let asked: Vec<usize> =
             (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
         let cells = placed.link(self.cells.get())?;
+        let on = self.hold.read();
         let one = |n: usize| {
             let i = asked[n];
             cells.change(placed.cells[i], &placed.name(i), far::CHANGE, again, &|q| {
@@ -3005,6 +3027,7 @@ impl Db {
             })
         };
         let done = crate::limits::beside(asked.len(), one);
+        drop(on);
         let some = done.iter().any(Result::is_ok);
         // If a part says that nothing was tried, others can still have done something.
         let nothing = done.iter().all(|d| matches!(d, Err(ApiError::Standby)));

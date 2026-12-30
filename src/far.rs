@@ -132,11 +132,13 @@ enum Way {
     Change,
     /// A change of settings, for which all points can have to be read.
     Slow,
+    /// For the leader of the cell, which has no more time than this.
+    Soon(Duration),
 }
 
 impl Way {
     fn changes(self) -> bool {
-        matches!(self, Way::Change | Way::Slow)
+        matches!(self, Way::Change | Way::Slow | Way::Soon(_))
     }
 }
 
@@ -247,6 +249,7 @@ impl Cells {
                 let net = self.net.as_ref().expect("other cells come with a way to them");
                 let time = match way {
                     Way::Slow => LONG,
+                    Way::Soon(time) => time,
                     _ => limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1),
                 };
                 let ask = net.ask(address, question, way, time);
@@ -402,6 +405,68 @@ impl Cells {
         })
     }
 
+    /// The cells that are other servers.
+    pub fn others(&self) -> Vec<usize> {
+        (0..self.places.len()).filter(|i| matches!(self.places[*i], Place::There(_))).collect()
+    }
+
+    /// The other cells refuse every change that was sent before this, once they have seen a later one.
+    pub fn outdate(&self) {
+        self.lost.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Lets a cell keep this moment for the backup `set` of all cells, and store it afterwards. It is
+    /// asked only once, because the second time would be another moment.
+    pub fn mark(&self, cell: usize, set: &str, until: Instant) -> Result<(), String> {
+        let db = self.db.upgrade().ok_or("this server ends")?;
+        let (front, epoch) = db.front_term().map_err(|e| e.text())?;
+        let term: Term = (epoch.0, epoch.1, self.lost.load(Ordering::SeqCst));
+        let way = Way::Soon(until.saturating_duration_since(Instant::now()));
+        let sent = self.put_and_send::<()>(cell, "", (MARK, way), &[], &|q| {
+            front.put(q);
+            term.put(q);
+            cell.put(q);
+            put_text(set, q);
+        });
+        match sent {
+            Ok((done, _)) => done.map_err(|e| self.refusal(cell, e)),
+            Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => Err(m),
+            Err(Lost::Standby) => Err("the leader changed".into()),
+        }
+    }
+
+    /// Waits until a cell has stored its part of the backup `set`, and returns the name of that.
+    pub fn stored(&self, cell: usize, set: &str) -> Result<String, String> {
+        let (mut heard, mut pause) = (Instant::now(), Duration::from_millis(50));
+        loop {
+            let way = Way::Soon(Duration::from_secs(10));
+            match self.put_and_send(cell, "", (MARKED, way), &[], &|q| put_text(set, q)) {
+                Ok((Ok(Some(name)), _)) => return Ok(name),
+                Ok((Ok(None), _)) => heard = Instant::now(),
+                Ok((Err(e), _)) => return Err(self.refusal(cell, e)),
+                Err(Lost::Never(_) | Lost::Maybe(_)) if heard.elapsed() < PATIENCE => {}
+                Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => return Err(m),
+                Err(Lost::Standby) => return Err("the leader changed".into()),
+            }
+            if !self.db.upgrade().is_some_and(|db| db.still_leads()) {
+                return Err("another instance leads now".into());
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    /// What a cell says about a backup of all cells if it cannot take part.
+    fn refusal(&self, cell: usize, e: ApiError) -> String {
+        match e {
+            // It looks for a part of a collection.
+            ApiError::NotFound(_) => {
+                format!("{} has an older version, which knows no backup of all cells", self.name(cell))
+            }
+            e => format!("{}: {}", self.name(cell), e.text()),
+        }
+    }
+
     /// All parts in a cell: their names, settings and payload indexes.
     pub fn list(&self, cell: usize) -> ApiResult<Vec<(String, Value, Value)>> {
         match self.put_and_send(cell, "", (LIST, Way::Strict), &[], &|_| {}) {
@@ -463,6 +528,9 @@ const POINTS: u8 = 13;
 const FACET: u8 = 14;
 const FAILED: u8 = 15;
 const LIST: u8 = 16;
+/// Of a backup of all cells: keep this moment, and whether it is stored.
+const MARK: u8 = 30;
+const MARKED: u8 = 31;
 /// The next points of a part as they are stored, for a snapshot.
 const ROWS: u8 = 40;
 /// Once an answer to that has so many bytes, the rest comes with the next one. Smaller answers are
@@ -742,9 +810,16 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
         reply(0, 0, Err(ApiError::Outside("this cell has another version than the front".into())));
         return out;
     };
-    let changes = what >= CHANGE || what == STORED;
-    if reads && changes {
+    let (changes, set) = (what >= CHANGE || what == STORED, matches!(what, MARK | MARKED));
+    if reads && (changes || set) {
         reply(0, 0, Err(unread()));
+        return out;
+    }
+    if set {
+        let done = backed_up(db, what, b);
+        // The relay looks for the leader.
+        told.0 = matches!(done, Err(ApiError::Standby)).then_some(ApiError::Standby);
+        reply(0, 0, done);
         return out;
     }
     if changes {
@@ -787,6 +862,25 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
     let (done, held) = limits::run_for(left, work);
     reply(held.size(), slots, done);
     out
+}
+
+/// The part of this cell in a backup of all cells.
+fn backed_up(db: &Db, what: u8, b: &mut &[u8]) -> ApiResult<Vec<u8>> {
+    if !db.still_leads() {
+        return Err(ApiError::Standby);
+    }
+    let backup = db.backup.get();
+    let backup = backup.ok_or_else(|| ApiError::BadRequest("backups are not set up there".into()))?;
+    let mut raw = Vec::new();
+    if what == MARK {
+        let (front, term, cell, set) = <(String, Term, usize, String)>::read(b).ok_or_else(unread)?;
+        // Changes that were begun before are stored by now, and those that arrive later are refused.
+        let _front = db.accept(&front, term, cell)?;
+        backup.mark(db, &set, cell)?;
+    } else {
+        backup.marked(&String::read(b).ok_or_else(unread)?)?.put(&mut raw);
+    }
+    Ok(raw)
 }
 
 fn gone(name: &str) -> ApiError {

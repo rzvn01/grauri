@@ -5,10 +5,13 @@
 //!
 //! * `files/<sha256>` segments, shared by all backups
 //! * `backups/<time>.json` what one backup consists of, written last
+//! * `sets/<time>.json` in the folder of the front: which backups of all cells belong together
 //! * `checks/<time>.json` what the last check of that backup found
 //! * `logs/` see `trail.rs`
-use crate::db::{damaged, number_of, Db, Scratch, ALIASES, META};
+use crate::db::{damaged, number_of, Db, Moment, Scratch, ALIASES, META};
 use crate::engine::{self, merged, remember, write_segment, Delta, Op};
+use crate::far::Cells;
+use crate::limits::beside;
 use crate::s3::{hex, S3};
 use crate::trail::{self, time_text, Place};
 use crate::types::{ApiError, ApiResult};
@@ -18,13 +21,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// This many of the newest backups that hold a collection are kept regardless of their age.
 const KEEP_LEAST: usize = 3;
+
+/// While all cells keep their moment, changes of divided collections wait for so long at most.
+const HOLD: Duration = Duration::from_secs(5);
+
+/// A cell remembers so many backups of all cells that it was asked for.
+const REMEMBERED: usize = 100;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -55,6 +65,32 @@ pub(crate) struct Index {
     /// The backup before this one, if the copied logs lead from there to here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<String>,
+    /// The set that it was made for, and the place of this installation in the list of cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cell: Option<usize>,
+}
+
+/// One backup of each cell, all of the same moment. The set exists once this is stored.
+#[derive(Serialize, Deserialize)]
+struct Set {
+    format: u32,
+    /// Unix time in ms, by the clock of the front.
+    moment: u64,
+    front: String,
+    grauri: String,
+    /// By the place in the list of cells.
+    backups: Vec<String>,
+}
+
+/// A moment that is still to be stored.
+struct Begun {
+    frozen: Moment,
+    linked: bool,
+    breaks: u64,
+    /// The backup was needed before its time.
+    wanted: bool,
 }
 
 impl Index {
@@ -161,8 +197,16 @@ pub struct Backup {
     pub(crate) wanted: AtomicBool,
     pub(crate) progress: Mutex<trail::Progress>,
     pub(crate) runtime: tokio::runtime::Handle,
-    /// Unix time of the newest good backup, 0 if unknown, 1 if the bucket has none.
+    /// Unix time of the newest good backup, 0 if unknown, 1 if the bucket has none. In the front, only
+    /// sets count.
     pub last: AtomicI64,
+    /// The same for the backups of this installation alone.
+    own: AtomicI64,
+    /// The time in the name of the last set that was tried.
+    tried: AtomicI64,
+    /// In a cell: the sets that the front has asked for, and the name of the backup once it is stored.
+    asked: Mutex<Vec<(String, Option<Result<String>>)>>,
+    db: OnceLock<Weak<Db>>,
     pub failures: AtomicU64,
     /// Bytes of the newest backup, and what it had to upload.
     pub size: AtomicU64,
@@ -337,6 +381,15 @@ fn hash_file(path: &Path) -> Result<File> {
     }
 }
 
+fn name_of(time: i64) -> String {
+    chrono::DateTime::from_timestamp(time, 0).unwrap_or_default().format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// All cells, if this server is the front of others.
+fn cells_of(db: &Db) -> Option<&Arc<Cells>> {
+    db.cells.get().filter(|c| !c.others().is_empty())
+}
+
 fn time_of(name: &str) -> Option<i64> {
     let t = chrono::NaiveDateTime::parse_from_str(name, "%Y%m%dT%H%M%SZ").ok()?;
     Some(t.and_utc().timestamp())
@@ -357,6 +410,10 @@ impl Backup {
             progress: Mutex::default(),
             runtime,
             last: AtomicI64::new(0),
+            own: AtomicI64::new(0),
+            tried: AtomicI64::new(0),
+            asked: Mutex::default(),
+            db: OnceLock::new(),
             failures: AtomicU64::new(0),
             size: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
@@ -446,18 +503,208 @@ impl Backup {
         InUse(self, name.into())
     }
 
-    /// Makes a backup now.
+    /// Makes a backup now. The front makes one of all cells.
     pub fn run(&self, db: &Db) -> ApiResult<Value> {
-        let mut known =
-            self.running.try_lock().ok_or_else(|| ApiError::Conflict("a backup is running".into()))?;
+        self.make(db, true)
+    }
+
+    /// `alone`: if there can be no set, the front makes a backup of its own data.
+    fn make(&self, db: &Db, alone: bool) -> ApiResult<Value> {
+        let busy = || ApiError::Conflict("a backup is running".into());
+        let mut known = self.running.try_lock().ok_or_else(busy)?;
+        if let Some(cells) = cells_of(db) {
+            return self.make_set(db, cells, &mut known, alone);
+        }
+        let begun = {
+            // The moment that the front has asked for is older, so it is stored first.
+            let asked = self.asked.lock();
+            if asked.iter().any(|a| a.1.is_none()) {
+                return Err(busy());
+            }
+            self.begin(db, None)?
+        };
+        let done = self.store(db, &mut known, begun, None);
+        done.map_err(|e| self.failed(format!("backup failed: {e}")))
+    }
+
+    fn failed(&self, why: String) -> ApiError {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        eprintln!("{why}");
+        ApiError::Outside(why)
+    }
+
+    /// Keeps this moment for a backup. With a time, it gives up after that.
+    fn begin(&self, db: &Db, time: Option<Duration>) -> ApiResult<Begun> {
         // Asked for later, it has to come after this moment.
         let wanted = self.wanted.swap(false, Ordering::SeqCst);
-        let again = || {
-            self.wanted.fetch_or(wanted, Ordering::SeqCst);
-        };
         let (linked, breaks) = self.progress.lock().start();
-        let frozen = db.freeze().inspect_err(|_| again())?;
-        let start = Instant::now();
+        let frozen = db.freeze_within(time).inspect_err(|_| {
+            self.wanted.fetch_or(wanted, Ordering::SeqCst);
+        })?;
+        Ok(Begun { frozen, linked, breaks, wanted })
+    }
+
+    /// Makes a backup of every cell, all of the same moment. Each one goes into the folder of its
+    /// cell. What belongs together is written last, so an attempt that ends before that leaves
+    /// ordinary backups, but no set.
+    fn make_set(
+        &self,
+        db: &Db,
+        cells: &Cells,
+        known: &mut HashMap<String, File>,
+        alone: bool,
+    ) -> ApiResult<Value> {
+        if matches!(db.front_term(), Err(ApiError::Standby)) {
+            return Err(ApiError::Standby);
+        }
+        // Every attempt has a name of its own, so that no cell takes one for another.
+        let now = || chrono::Utc::now().timestamp();
+        let last = self.tried.load(Ordering::Relaxed);
+        if now() <= last {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let time = now().max(last + 1);
+        self.tried.store(time, Ordering::Relaxed);
+        let set = name_of(time);
+        let none = |why: String| format!("no backup of all cells was made: {why}");
+        let (mut why, begun) = match self.keep_all(db, cells, &set) {
+            (Ok(()), Some(begun)) => {
+                let done = self.store_all(db, cells, known, begun, &set);
+                return done.map_err(|why| self.failed(none(why)));
+            }
+            (kept, begun) => (none(kept.err().unwrap_or_default()), begun),
+        };
+        let wanted = self.wanted.load(Ordering::SeqCst) || begun.as_ref().is_some_and(|b| b.wanted);
+        if alone || wanted {
+            let begun = begun.map_or_else(|| self.begin(db, None).map_err(|e| e.text()), Ok);
+            why += &match begun.and_then(|b| self.store(db, known, b, None)) {
+                Ok(own) => only_here(&own),
+                Err(e) => format!(". This server could not store its own data either: {e}"),
+            };
+        }
+        Err(self.failed(why))
+    }
+
+    /// Lets all cells keep the same moment. Meanwhile no change of a divided collection is on its
+    /// way. If a cell fails, the moment of this server may be there all the same.
+    fn keep_all(&self, db: &Db, cells: &Cells, set: &str) -> (Result<()>, Option<Begun>) {
+        let until = Instant::now() + HOLD;
+        let Some(hold) = db.hold.try_write_until(until) else {
+            let why = format!("changes of divided collections did not end within {HOLD:?}; try again later");
+            return (Err(why), None);
+        };
+        cells.outdate();
+        let (others, own) = (cells.others(), Mutex::new(None));
+        let keep = |i: usize| match i.checked_sub(1) {
+            None => {
+                let left = until.saturating_duration_since(Instant::now());
+                *own.lock() = Some(self.begin(db, Some(left)).map_err(|e| e.text())?);
+                Ok(())
+            }
+            Some(i) => cells.mark(others[i], set, until),
+        };
+        let done = beside(others.len() + 1, keep).into_iter().collect();
+        drop(hold);
+        (done, own.into_inner())
+    }
+
+    /// Stores the part of the front, waits until the others have stored theirs, and writes down what
+    /// belongs together.
+    fn store_all(
+        &self,
+        db: &Db,
+        cells: &Cells,
+        known: &mut HashMap<String, File>,
+        begun: Begun,
+        set: &str,
+    ) -> Result<Value> {
+        let (start, moment) = (Instant::now(), begun.frozen.time);
+        let mut own = self.store(db, known, begun, Some((set, 0)))?;
+        let others = cells.others();
+        let stored = beside(others.len(), |i| cells.stored(others[i], set));
+        let write = |stored: Vec<Result<String>>| {
+            let first = own["name"].as_str().unwrap_or_default().to_string();
+            let backups: Vec<String> = [Ok(first)].into_iter().chain(stored).collect::<Result<_>>()?;
+            // A leader that was replaced meanwhile must not name a set.
+            if !db.still_leads() {
+                return Err("another instance leads now".to_string());
+            }
+            let (front, _) = db.front_term().map_err(|e| e.text())?;
+            let grauri = env!("CARGO_PKG_VERSION").into();
+            let whole = Set { format: 1, moment, front, grauri, backups };
+            let body = serde_json::to_vec_pretty(&whole).map_err(|e| e.to_string())?;
+            self.runtime.block_on(self.s3.put(&format!("sets/{set}.json"), body))?;
+            Ok(whole.backups)
+        };
+        let backups = write(stored).map_err(|e| e + &only_here(&own))?;
+        self.last.store(time_of(set).unwrap_or(0), Ordering::Relaxed);
+        println!("backup of all cells {set} done in {:.1?}", start.elapsed());
+        own["set"] = json!(set);
+        own["backups"] = json!(backups);
+        Ok(own)
+    }
+
+    /// The front makes a set: keeps this moment for it, and stores it in the background.
+    pub(crate) fn mark(self: &Arc<Backup>, db: &Db, set: &str, cell: usize) -> ApiResult<()> {
+        let refused = |m: &str| Err(ApiError::Conflict(m.into()));
+        let mut asked = self.asked.lock();
+        if asked.iter().any(|a| a.0 == set) {
+            return refused("it has kept another moment under this name; try again");
+        }
+        if asked.iter().any(|a| a.1.is_none()) {
+            return refused("it still stores its part of an earlier backup; try again later");
+        }
+        let shared = self.db.get().and_then(Weak::upgrade).ok_or(ApiError::Standby)?;
+        let begun = self.begin(db, Some(HOLD))?;
+        if asked.len() >= REMEMBERED {
+            asked.remove(0);
+        }
+        asked.push((set.into(), None));
+        drop(asked);
+        let (me, name) = (self.clone(), set.to_string());
+        let work = move || {
+            let store = || {
+                let mut known = me.running.lock();
+                me.store(&shared, &mut known, begun, Some((&name, cell)))
+            };
+            let done = catch_unwind(AssertUnwindSafe(store));
+            let done = done.unwrap_or_else(|_| Err("it failed, see the log of the server".into()));
+            // Only now: whoever hears of it can make the next backup at once.
+            me.settle(&name, done.map(|v| v["name"].as_str().unwrap_or_default().into()));
+        };
+        let started = std::thread::Builder::new().name("backup-set".into()).spawn(work);
+        started.map(|_| ()).map_err(|e| {
+            self.settle(set, Err(e.to_string()));
+            ApiError::Outside(e.to_string())
+        })
+    }
+
+    /// Notes what became of the part of this cell in a set.
+    fn settle(&self, set: &str, done: Result<String>) {
+        if let Err(e) = &done {
+            self.failed(format!("backup for the set {set} failed: {e}"));
+        }
+        if let Some(a) = self.asked.lock().iter_mut().find(|a| a.0 == set) {
+            a.1 = Some(done);
+        }
+    }
+
+    /// The name of the backup of this cell for a set, or None while it is being stored.
+    pub(crate) fn marked(&self, set: &str) -> ApiResult<Option<String>> {
+        let found = self.asked.lock().iter().find(|a| a.0 == set).map(|a| a.1.clone());
+        let found = found.ok_or_else(|| ApiError::Outside("its leader changed meanwhile".into()))?;
+        found.transpose().map_err(ApiError::Outside)
+    }
+
+    /// Stores a moment and names it. `part`: the set, and the place of this server in the list of cells.
+    fn store(
+        &self,
+        db: &Db,
+        known: &mut HashMap<String, File>,
+        begun: Begun,
+        part: Option<(&str, usize)>,
+    ) -> Result<Value> {
+        let (start, frozen) = (Instant::now(), &begun.frozen);
         let work = async {
             let mut files = Vec::new();
             for name in &frozen.segments {
@@ -503,11 +750,21 @@ impl Backup {
                     self.doubt.lock().remove(&f.sha256);
                 }
             }
+            // Every backup has a name of its own, so it does not take the place of another one. A
+            // clock that was set back does not hold this up for long.
+            let (names, asked) = (self.names().await?, Instant::now());
+            let created = loop {
+                let now = name_of(chrono::Utc::now().timestamp());
+                let late = asked.elapsed() > Duration::from_secs(3) && !names.contains(&now);
+                if late || names.last().is_none_or(|n| *n < now) {
+                    break now;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
             // A leader that was replaced meanwhile must not name a backup.
             if !db.still_leads() {
                 return Err("another instance leads now".to_string());
             }
-            let created = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             let index = Index {
                 format: 1,
                 created: created.clone(),
@@ -517,35 +774,35 @@ impl Backup {
                 moment: Some(frozen.time),
                 log: log.map(|n| (format!("{n:016x}"), frozen.log.1)),
                 contents: Some(contents),
-                follows: if linked { self.names().await?.pop() } else { None },
+                follows: names.last().filter(|_| begun.linked).cloned(),
+                set: part.map(|p| p.0.to_string()),
+                cell: part.map(|p| p.1),
             };
             let body = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
             self.s3.put(&format!("backups/{created}.json"), body).await?;
-            self.progress.lock().made(frozen.log.clone(), breaks);
+            self.progress.lock().made(frozen.log.clone(), begun.breaks);
             let size: u64 = index.files.iter().map(|f| f.size).sum();
-            self.last.store(time_of(&created).unwrap_or(0), Ordering::Relaxed);
+            let time = time_of(&created).unwrap_or(0);
+            self.own.store(time, Ordering::Relaxed);
+            if cells_of(db).is_none() {
+                self.last.store(time, Ordering::Relaxed);
+            }
             self.size.store(size, Ordering::Relaxed);
             self.uploaded.store(uploaded, Ordering::Relaxed);
             Ok(json!({"name": created, "size": size, "uploaded": uploaded, "collections": index.collections}))
         };
         let result = self.runtime.block_on(work);
-        drop(frozen);
-        match result {
-            Ok(v) => {
-                let (size, new) = (&v["size"], &v["uploaded"]);
-                println!("backup {} done in {:.1?}: {size} bytes, {new} new", v["name"], start.elapsed());
-                if let Err(e) = self.runtime.block_on(self.clean(db)) {
-                    eprintln!("backup: old backups were not removed: {e}");
-                }
-                Ok(v)
-            }
-            Err(e) => {
-                again();
-                self.failures.fetch_add(1, Ordering::Relaxed);
-                eprintln!("backup failed: {e}");
-                Err(ApiError::Outside(format!("backup failed: {e}")))
-            }
+        if result.is_err() {
+            self.wanted.fetch_or(begun.wanted, Ordering::SeqCst);
         }
+        drop(begun);
+        let v = result?;
+        let (size, new) = (&v["size"], &v["uploaded"]);
+        println!("backup {} done in {:.1?}: {size} bytes, {new} new", v["name"], start.elapsed());
+        if let Err(e) = self.runtime.block_on(self.clean(db)) {
+            eprintln!("backup: old backups were not removed: {e}");
+        }
+        Ok(v)
     }
 
     /// Removes backups that are too old, and what no backup uses.
@@ -615,6 +872,7 @@ impl Backup {
         let work = async {
             let (mut out, mut ends) = (Vec::new(), HashMap::new());
             let checks = self.names_in("checks/").await?;
+            let sets = self.names_in("sets/").await?;
             let parts = self.parts().await?;
             for n in self.names().await? {
                 let i = self.index(&n).await?;
@@ -633,6 +891,9 @@ impl Backup {
                     one["moment"] = json!(time_text(moment));
                     // Every time between the two can be restored.
                     one["until"] = json!(time_text(until.max(moment)));
+                }
+                if let Some(set) = i.set.filter(|s| sets.contains(s)) {
+                    one["set"] = json!(set);
                 }
                 out.push(one);
             }
@@ -780,6 +1041,45 @@ impl Backup {
         Ok(Some((hold, name, index)))
     }
 
+    /// The backup of this installation that belongs to a set. In the front, the set has to be complete.
+    async fn choose_from(
+        &self,
+        set: &str,
+        front: bool,
+    ) -> std::result::Result<(InUse<'_>, String, Index), Bad> {
+        let mut found = Vec::new();
+        for name in self.names().await? {
+            let index = self.index(&name).await?;
+            if index.set.as_deref() == Some(set) {
+                found.push((self.hold(&name), name, index));
+            }
+        }
+        let refused = |why: &str| Err(Bad::Refused(format!("{why}. Nothing was restored")));
+        if found.len() > 1 {
+            return refused(&format!("this installation has several backups for the set {set}"));
+        }
+        let Some(one) = found.pop() else {
+            return refused(&format!("this installation has no complete backup for the set {set}"));
+        };
+        // Only the front knows whether every cell has stored its part.
+        if front || one.2.cell == Some(0) {
+            let raw = match self.read(&format!("sets/{set}.json")).await {
+                Err(e) if gone(&e) => {
+                    return refused(&format!("there is no set {set}: a cell did not store its part"));
+                }
+                raw => raw?,
+            };
+            let whole: Set = serde_json::from_slice(&raw).map_err(|e| format!("the set {set}: {e}"))?;
+            if whole.format != 1 {
+                return refused(&format!("the set {set} was made by a newer version"));
+            }
+            if whole.backups.first() != Some(&one.1) {
+                return refused(&format!("the backup {} does not belong to the set {set}", one.1));
+            }
+        }
+        Ok(one)
+    }
+
     /// What is going on now, also when somebody else has started it.
     pub fn activity(&self) -> Value {
         json!({"backup": self.running.is_locked(), "check": self.checking.is_locked(), "restore": self.restoring.is_locked()})
@@ -813,7 +1113,8 @@ impl Backup {
     /// Restores one collection or everything into the running database.
     pub fn restore(&self, db: &Db, ask: &Value) -> ApiResult<Value> {
         let bad = |m: &str| ApiError::BadRequest(m.into());
-        let (name, time) = wanted(ask)?;
+        let set = wanted_set(ask)?;
+        let (name, time) = if set.is_some() { (None, None) } else { wanted(ask)? };
         let only = ask["collection"].as_str();
         let to = ask["as"].as_str();
         if to.is_some() && only.is_none() {
@@ -839,7 +1140,11 @@ impl Backup {
         let mut hold = None;
         let mut care = Care { what: "restore", db, dir: dir.path(), bytes: 0, asked: Instant::now() };
         let work = async {
-            let Some((held, name, index)) = self.choose(name, time).await? else { return Ok(None) };
+            let chosen = match set {
+                Some(set) => Some(self.choose_from(set, cells_of(db).is_some()).await?),
+                None => self.choose(name, time).await?,
+            };
+            let Some((held, name, index)) = chosen else { return Ok(None) };
             hold = Some(held);
             if time.is_none() && only.is_some_and(|c| !index.collections.contains_key(c)) {
                 return Ok(None);
@@ -879,6 +1184,10 @@ impl Backup {
             done["time"] = json!(time_text(t));
             at = format!(" and the logs up to {}", time_text(t));
         }
+        if let Some(set) = set {
+            done["set"] = json!(set);
+            at = format!(" of the set {set}");
+        }
         let people = if accounts { ", with its users and API keys" } else { "" };
         println!("restored {restored:?} from backup {name}{at}{people}");
         Ok(done)
@@ -886,6 +1195,7 @@ impl Backup {
 
     /// Makes backups on time while this instance leads.
     pub fn schedule(self: &Arc<Backup>, db: Weak<Db>) {
+        let _ = self.db.set(db.clone());
         if self.copies_logs() {
             self.follow(db.clone());
         }
@@ -903,13 +1213,15 @@ impl Backup {
                 wait = Duration::from_secs(20);
                 if !db.still_leads() {
                     me.last.store(0, Ordering::Relaxed);
+                    me.own.store(0, Ordering::Relaxed);
                     continue;
                 }
                 if me.last.load(Ordering::Relaxed) == 0 {
                     // A new leader asks the bucket what the last one did.
-                    match me.runtime.block_on(me.names()) {
-                        Ok(n) => {
-                            me.last.store(n.last().and_then(|n| time_of(n)).unwrap_or(1), Ordering::Relaxed)
+                    match me.runtime.block_on(me.newest(cells_of(&db).is_some())) {
+                        Ok((own, last)) => {
+                            me.own.store(own, Ordering::Relaxed);
+                            me.last.store(last, Ordering::Relaxed);
                         }
                         Err(e) => {
                             me.failures.fetch_add(1, Ordering::Relaxed);
@@ -919,8 +1231,9 @@ impl Backup {
                         }
                     }
                 }
-                let age = chrono::Utc::now().timestamp() - me.last.load(Ordering::Relaxed);
-                let due = age >= me.plan.every.as_secs() as i64 || me.wanted.load(Ordering::SeqCst);
+                let (now, every) = (chrono::Utc::now().timestamp(), me.plan.every.as_secs() as i64);
+                let old = |t: &AtomicI64| now - t.load(Ordering::Relaxed) >= every;
+                let due = old(&me.last) || me.wanted.load(Ordering::SeqCst);
                 if due && me.restoring.is_locked() {
                     // Collections come back one by one, so a backup would hold only some of them.
                     continue;
@@ -944,12 +1257,21 @@ impl Backup {
                 if due && spared && db.is_empty() {
                     continue;
                 }
-                if due && me.run(&db).is_err() {
+                // While a cell is away, this is tried again and again, but one backup of the own
+                // data is enough for that time.
+                if due && me.make(&db, old(&me.own)).is_err() {
                     wait = Duration::from_secs(300);
                 }
             }
         };
         std::thread::Builder::new().name("backup".into()).spawn(work).expect("thread starts");
+    }
+
+    /// When the newest backup of this installation was made, and the newest one that counts.
+    async fn newest(&self, front: bool) -> Result<(i64, i64)> {
+        let time = |names: Vec<String>| names.last().and_then(|n| time_of(n)).unwrap_or(1);
+        let own = time(self.names().await?);
+        Ok((own, if front { time(self.names_in("sets/").await?) } else { own }))
     }
 
     /// Checks the newest backup right after it was made, if the last check is old enough,
@@ -970,7 +1292,7 @@ impl Backup {
                     me.checked.store(0, Ordering::Relaxed);
                     continue;
                 }
-                let made = me.last.load(Ordering::Relaxed);
+                let made = me.own.load(Ordering::Relaxed);
                 let now = chrono::Utc::now().timestamp();
                 // A new backup is made first, so that it is the one that is checked.
                 let soon = made <= 1 || now - made >= me.plan.every.as_secs() as i64;
@@ -1006,6 +1328,26 @@ impl Backup {
         self.checked.fetch_max(checked, Ordering::Relaxed);
         self.proven.fetch_max(proven, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// What is there if a set could not be made.
+fn only_here(own: &Value) -> String {
+    format!(". The backup {} has only the data of this server", own["name"].as_str().unwrap_or_default())
+}
+
+/// The set that a restore asks for. It is restored whole and has only one moment.
+fn wanted_set(ask: &Value) -> ApiResult<Option<&str>> {
+    let bad = |m: &str| Err(ApiError::BadRequest(m.into()));
+    if ask["set"].is_null() {
+        return Ok(None);
+    }
+    if ["backup", "time", "collection", "as"].iter().any(|k| !ask[*k].is_null()) {
+        return bad("a set is restored whole: leave out `backup`, `time`, `collection` and `as`");
+    }
+    match ask["set"].as_str().filter(|s| time_of(s).is_some()) {
+        Some(set) => Ok(Some(set)),
+        None => bad("`set` must be the name of a set, like 20260131T100000Z"),
     }
 }
 
