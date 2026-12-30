@@ -14,12 +14,14 @@ Kubernetes does. The first cell is the front.
   make      make and delete collections while leaders die: no part may stay that belongs to none
 
 Every acknowledged write must be there afterwards, a point that was deleted must be gone, and
-values never go backwards. Every request also brings a point with an id that is never used again:
-such a point must stay once its request was acknowledged, and be gone for good once its deleting
-was acknowledged.
+values never go backwards. Every request that writes points also brings one with an id that is
+never used again: such a point must stay once its request was acknowledged, and be gone for good
+once its deleting was acknowledged.
 
-SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point behind the back of
-the writers in the middle of the run, which must end with a failure that names the point."""
+SEED is the seed of the choices: the faults, their order and their lengths. What a server does in
+the meantime depends on the time, so the same seed does not repeat a run exactly. SABOTAGE=lose
+deletes one acknowledged point behind the back of the writers in the middle of the run, which must
+end with a failure that names the point."""
 import atexit, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 # A run without a seed chooses one, so that the end can name it.
@@ -103,13 +105,13 @@ class Service:
             self.open = []
 
 
-R2 = random.Random(1)
+R2 = random.Random(R.random())
 
 
-def raw(p, method, path, body=None, timeout=60):
+def raw(p, method, path, body=None, timeout=60, **head):
     c = http.client.HTTPConnection("127.0.0.1", p, timeout=timeout)
     try:
-        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY})
+        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY, **head})
         r = c.getresponse()
         return r.status, r.read()
     except http.client.HTTPException as e:
@@ -118,8 +120,8 @@ def raw(p, method, path, body=None, timeout=60):
         c.close()
 
 
-def call(method, path, body=None, timeout=60, at=None):
-    status, text = raw(service(0) if at is None else at, method, path, body, timeout)
+def call(method, path, body=None, timeout=60, at=None, **head):
+    status, text = raw(service(0) if at is None else at, method, path, body, timeout, **head)
     if status != 200:
         raise OSError(f"{status} {text[:300]}")
     return json.loads(text)["result"] if path.startswith("/coll") else text.decode()
@@ -145,10 +147,10 @@ ids = lambda t: [t * 100 + i for i in range(12)]
 there, gone, FIRST, sabotage = set(), set(), 10**6, {os.environ.get("SABOTAGE")}
 
 
-def write(t):
+def write(t, seed):
     """Twelve points get a new value again and again. Every request also brings a point of its
     own, and every eighth of those is deleted later."""
-    r, n, k, short = random.Random(R.random()), 0, 0, []
+    r, n, k, short = random.Random(seed), 0, 0, []
     while not finished.is_set():
         n += 1
         points = [{"id": i, "vector": [n, i], "payload": {"n": n}} for i in ids(t)]
@@ -185,14 +187,16 @@ def write(t):
         time.sleep(r.uniform(0, 0.02))
 
 
-def churn(t):
-    """Writes a few points and deletes them at once, or changes them by a filter."""
-    r, own = random.Random(R.random()), [5000 + t * 50 + i for i in range(9)]
+def churn(t, seed):
+    """Writes a few points and deletes them at once, or changes them by a filter. The one with an id
+    of its own stays."""
+    r, own, new = random.Random(seed), [5000 + t * 50 + i for i in range(9)], FIRST * (WRITERS + t + 1)
     while not finished.is_set():
-        mine = r.sample(own, 4)
+        mine, new = r.sample(own, 4), new + 1
         try:
             mark = r.randrange(1 << 40)
-            call("PUT", C + "/points?wait=true", {"points": [{"id": i, "vector": [0, 0], "payload": {"n": -1, "mark": mark}} for i in mine]})
+            call("PUT", C + "/points?wait=true", {"points": [{"id": i, "vector": [0, 0], "payload": {"n": -1, "mark": mark}} for i in [*mine, new]]})
+            there.add(new)
             if r.random() < 0.5:
                 call("POST", C + "/points/delete?wait=true", {"points": mine})
                 want = []
@@ -216,8 +220,8 @@ def churn(t):
         time.sleep(r.uniform(0, 0.02))
 
 
-def read():
-    r, seen = random.Random(R.random()), {}
+def read(seed):
+    r, seen = random.Random(seed), {}
     while not finished.is_set():
         t = r.randrange(WRITERS)
         floor = acked[t]
@@ -257,10 +261,20 @@ def lose(among):
 
 
 def everything(i):
-    """The ids of all points that a server of the front shows, page by page."""
-    found, offset = set(), None
+    """The ids of all points that a server of the front shows, page by page. With this header, a
+    standby that is behind what was written through it refuses the request. Without it, the leader
+    would answer in its place."""
+    found, offset, end = set(), None, time.time() + 20
     while True:
-        page = call("POST", C + "/points/scroll", {"limit": 20000, "offset": offset, "with_payload": False}, at=port(0, i))
+        try:
+            page = call("POST", C + "/points/scroll", {"limit": 20000, "offset": offset, "with_payload": False}, at=port(0, i), **{"x-grauri-forwarded": "1"})
+        except OSError as e:
+            if "does not lead" not in str(e):
+                raise
+            if time.time() > end:
+                raise OSError(f"server {i} of the front stays behind what was written through it")
+            time.sleep(0.002)
+            continue
         found, offset = found | {p["id"] for p in page["points"]}, page["next_page_offset"]
         if offset is None:
             return found
@@ -383,7 +397,7 @@ try:
     call("PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
 except Exception as e:
     error = f"start: {type(e).__name__}: {e}"
-threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(2)] + [threading.Thread(target=churn, args=(t,)) for t in range(3)]
+threads = [threading.Thread(target=write, args=(t, R.random())) for t in range(WRITERS)] + [threading.Thread(target=read, args=(R.random(),)) for _ in range(2)] + [threading.Thread(target=churn, args=(t, R.random())) for t in range(3)]
 [t.start() for t in threads if not error]
 rounds, until, fault = {f: 0 for f in FAULTS}, time.time() + SECONDS, "start"
 try:
@@ -404,6 +418,10 @@ finished.set()
 checked = None
 try:
     if not error and not wrong:
+        compare()
+        # In the other cells only leaders answer the front. Now their standbys must have everything.
+        [kill(c) for c in (1, 2)]
+        [leader(c) for c in (1, 2)]
         checked = compare()
 except Exception as e:
     error = f"end: {type(e).__name__}: {e}"
@@ -412,7 +430,7 @@ wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "da
 print("  rounds:", rounds)
 [print(f"  {n} times {m}") for m, n in sorted(why.items(), key=lambda x: -x[1])[:5]]
 if checked:
-    print(f"  at the end both servers of the front showed all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
+    print(f"  at the end both servers of the front showed all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones, with the former standbys of the other cells as leaders")
 print(f"cells: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {os.environ['SEED']}", flush=True)
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
