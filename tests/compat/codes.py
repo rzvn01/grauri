@@ -5,6 +5,7 @@ usage: codes.py <grauri binary> [points] [dimensions]"""
 import os, signal, subprocess, sys, tempfile, time, warnings
 import numpy as np
 from qdrant_client import QdrantClient, models as m
+from ready import ready
 
 warnings.filterwarnings("ignore")
 N, DIM = int(sys.argv[2]) if len(sys.argv) > 2 else 40000, int(sys.argv[3]) if len(sys.argv) > 3 else 384
@@ -31,7 +32,7 @@ for metric in os.environ.get("METRICS", "Cosine Euclid Dot").split():
         directory = tempfile.mkdtemp()
         p = subprocess.Popen([sys.argv[1]], env={**os.environ, "GRAURI_DATA": directory, "GRAURI_ADDRESS": "127.0.0.1:7810", "GRAURI_GRPC_ADDRESS": "127.0.0.1:7811", "MIMALLOC_PURGE_DELAY": "0"}, stdout=subprocess.DEVNULL)
         c = QdrantClient(url="http://127.0.0.1:7810", grpc_port=7811, prefer_grpc=True, timeout=120, check_compatibility=False)
-        time.sleep(0.7)
+        ready(7810, p)
         rss = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 / 1e6
         before = rss()
         disk, q = q == "disk", None if q == "disk" else q

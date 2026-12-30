@@ -6,6 +6,7 @@ normalising."""
 import json, os, subprocess, sys, tempfile, time, warnings
 import numpy as np
 from qdrant_client import QdrantClient, models as m
+from ready import ready
 
 warnings.filterwarnings("ignore")
 binary, directory, name, reference = sys.argv[1:5]
@@ -25,7 +26,7 @@ def refused(f):
 
 
 try:
-    time.sleep(1)
+    ready(7820, p)
     for grpc in (False, True):
         c = QdrantClient(url="http://127.0.0.1:7820", grpc_port=7821, prefer_grpc=grpc, timeout=120, check_compatibility=False, cloud_inference=True)
         c.delete_collection("t")
