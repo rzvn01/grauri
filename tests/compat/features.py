@@ -218,4 +218,4 @@ same("change unknown vector", lambda c: c.update_collection(TYPES, vectors_confi
 for c in (A, B):
     for n in (DOCS, SIDE, ONE, CODE, MULTI, TYPES):
         c.delete_collection(n)
-finish(mistakes=44)
+finish(mistakes=44, hollow=145)
