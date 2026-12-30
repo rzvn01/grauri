@@ -7,6 +7,7 @@ usage: crash.py <grauri binary> <directory> <seconds>
                 (KUBECTL is the command, GRAURI_API_KEY the key)"""
 import atexit, os, random, signal, subprocess, sys, threading, time
 from qdrant_client import QdrantClient, models as m
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 BIN, DIR, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 PORT, T = 7444, 4
@@ -14,7 +15,7 @@ env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}", GRAU
 acked, sent, rounds, end = [0] * T, [0] * T, 0, time.time() + SECONDS
 # Deletes that were sent, and those that were also acknowledged.
 tried, gone = [set() for _ in range(T)], [set() for _ in range(T)]
-# Rounds that were acknowledged, answers with an error, and acknowledged changes that were not found again.
+# Acknowledged rounds of each writer, writes that the server refused, and acknowledged changes that are gone.
 done, refused, lost = [0] * T, [], 0
 
 
@@ -71,10 +72,10 @@ def write(c, t):
             gone[t] |= old
             acked[t] = n
             done[t] += 1
+    except ResponseHandlingException:
+        pass  # The server was killed.
     except Exception as e:
-        # A killed server answers nothing. An answer with an error is a refusal.
-        if getattr(e, "status_code", None):
-            refused.append(str(e)[:200])
+        refused.append(f"{type(e).__name__}: {e}"[:300])
 
 
 p, c = start()
@@ -90,7 +91,7 @@ while time.time() < end:
     for t in range(T):
         rows = c.retrieve("crash", [t * 1000 + i for i in range(20)], with_vectors=True)
         values = {r.payload["n"] for r in rows} or {0}
-        assert len(values) == 1, f"batch is not atomic: {values}"
+        assert len(values) == 1 and len(rows) in (0, 20), f"batch is not atomic: {len(rows)} points with {values}"
         n = values.pop()
         assert n <= sent[t], f"acknowledged {acked[t]}, sent {sent[t]}, found {n}"
         assert all(r.vector == [float(n), r.id, 1, 0] for r in rows), "vector and payload differ"
@@ -108,10 +109,9 @@ while time.time() < end:
 if not lost:
     c.delete_collection("crash")
 p.kill()
-# Every writer has to get at least one round acknowledged for each kill, on average.
-least = T * max(rounds, 1)
 print(f"api crash: {rounds} rounds, {sum(done)} acknowledged rounds of changes, {len(refused)} refused, {lost} lost", flush=True)
 if lost:
     raise SystemExit(f"{lost} acknowledged changes were lost")
-if sum(done) < least:
-    raise SystemExit(f"only {sum(done)} acknowledged rounds of changes, {least} are the least that prove something; refused: {refused[:2]}")
+# On average, each writer has to get a round acknowledged before every kill. With fewer, there was little to lose.
+if min(done) < max(rounds, 1):
+    raise SystemExit(f"too few to test anything: the writers got {done} rounds acknowledged, refused: {refused[:2]}")
