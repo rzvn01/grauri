@@ -325,6 +325,14 @@ pub(crate) fn damaged(k: &[u8]) -> Error {
     Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)))
 }
 
+fn without_accounts(a: &Accounts) -> ApiResult<()> {
+    if a.users.is_empty() && a.keys.is_empty() {
+        return Ok(());
+    }
+    let why = "this installation has users or API keys of its own, so those of the backup are not restored";
+    Err(ApiError::Conflict(why.into()))
+}
+
 pub(crate) fn number_of(k: &[u8]) -> Result<u64, Error> {
     let raw = k.get(2..10).ok_or_else(|| damaged(k))?;
     Ok(u64::from_be_bytes(raw.try_into().unwrap()))
@@ -1221,7 +1229,7 @@ impl Db {
     }
 
     /// Reads collections from the segments of a backup. With `to`, the one
-    /// collection gets a new name.
+    /// collection gets a new name. With `people`, users and API keys come back as well.
     pub fn restore(
         &self,
         dir: &Path,
@@ -1229,8 +1237,15 @@ impl Db {
         only: Option<&str>,
         to: Option<&str>,
         replace: bool,
+        people: bool,
     ) -> ApiResult<Vec<String>> {
-        self.once(|| self.restore_all(dir, files, only, to, replace))
+        self.once(|| self.restore_all(dir, files, only, to, replace, people))
+    }
+
+    /// Users and keys of a backup come only into an installation that has none of its own.
+    /// Beside others, they would bring back passwords and keys that were changed or deleted.
+    pub fn takes_accounts(&self) -> ApiResult<()> {
+        without_accounts(&self.accounts.read())
     }
 
     fn restore_all(
@@ -1240,9 +1255,14 @@ impl Db {
         only: Option<&str>,
         to: Option<&str>,
         replace: bool,
+        people: bool,
     ) -> ApiResult<Vec<String>> {
-        // First pass: names, settings and aliases.
+        if people {
+            self.takes_accounts()?;
+        }
+        // First pass: names, settings, aliases and accounts.
         let (mut found, mut aliases) = (BTreeMap::new(), BTreeMap::new());
+        let mut known: Save = Vec::new();
         merged(dir, files, &Default::default(), &mut |k, v| {
             let Some(v) = v else { return Ok(()) };
             if k == ALIASES {
@@ -1253,6 +1273,15 @@ impl Db {
                     let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
                     let number = meta["number"].as_u64().ok_or_else(|| damaged(&k))?;
                     found.insert(number, (to.map_or(name, String::from), meta));
+                }
+            } else if let Some(name) = k.strip_prefix(accounts::PREFIX.as_bytes()).filter(|_| people) {
+                // The secret stays behind, so that no session of the old installation is valid.
+                let name = String::from_utf8_lossy(name).into_owned();
+                if name.starts_with("user/") || name.starts_with("key/") {
+                    if !Accounts::default().apply(&name, Some(&v)) {
+                        return Err(damaged(&k));
+                    }
+                    known.push((name, Some(v)));
                 }
             }
             Ok(())
@@ -1315,6 +1344,10 @@ impl Db {
                 .map(|(a, c)| json!({"create_alias": {"alias_name": a, "collection_name": c}}))
                 .collect();
             self.change_aliases(&Value::Array(actions))?;
+        }
+        if people {
+            // Asked again with the lock: somebody may have created an account meanwhile.
+            self.change_accounts(|a| without_accounts(a).map(|_| ((), known)))?;
         }
         Ok(found.into_values().map(|f| f.0).collect())
     }
@@ -1738,6 +1771,11 @@ impl Db {
 
     pub fn names(&self) -> Vec<String> {
         self.collections.read().keys().filter(|n| !n.starts_with(HIDDEN)).cloned().collect()
+    }
+
+    /// Whether there is no collection here, and no part of one of another cell either.
+    pub fn is_empty(&self) -> bool {
+        self.collections.read().is_empty()
     }
 
     pub fn aliases(&self) -> BTreeMap<String, String> {

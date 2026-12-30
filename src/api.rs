@@ -211,6 +211,11 @@ pub fn handle(
     mut body: Value,
 ) -> ApiResult<Value> {
     let visible = who.allow(db, method, path, &body)?;
+    // Users and keys of a backup give rights, so only the main API key brings them back.
+    let people = path == ["backups", "restore"] && ![Value::Null, json!(false)].contains(&body["accounts"]);
+    if people && !matches!(who, Access::Full) {
+        return Err(ApiError::Forbidden("accounts are restored only with the main API key".into()));
+    }
     // Keys with rules only change collections without one.
     let rules = who.rules().filter(|_| only_reads(method, path));
     let _view = rules.clone().map(rights::enter);

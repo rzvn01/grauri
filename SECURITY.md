@@ -19,7 +19,8 @@ Readers and editors can be limited to some collections. They then see nothing of
 - Passwords have at least 12 characters and are stored as PBKDF2-SHA256 with 600,000 rounds. Of keys only a hash is stored, so they are shown once.
 - After 10 wrong passwords from one address, an account is locked for that address for 15 minutes, after 200 for every address. Administrators can unlock it.
 - A session ends after 12 hours, and at once when the person signs out, the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
-- Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
+- Users and keys are stored with the data. Backups in S3 contain their hashes. A restore brings back only collections, unless a restore of everything asks for them with `"accounts": true`.
+- A restore with `"accounts": true` makes every user and key valid as it was in the backup: also those that were disabled or deleted later, and passwords and keys that were replaced later. So it is accepted only from `GRAURI_API_KEY`, not from an administrator or a token, and only by an installation that has no users and no keys of its own. Sessions of the old installation stay invalid. The backup is trusted here: whoever can write to the bucket can put accounts into it, so protect the bucket like the API key.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
 
 ## Accounts of a company

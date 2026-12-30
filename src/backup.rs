@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-/// This many of the newest backups are kept regardless of their age.
+/// This many of the newest backups that hold a collection are kept regardless of their age.
 const KEEP_LEAST: usize = 3;
 
 type Result<T> = std::result::Result<T, String>;
@@ -551,10 +551,21 @@ impl Backup {
         let now = chrono::Utc::now();
         let mut names = self.names().await?;
         let limit = now.timestamp() - self.plan.keep_days * 86_400;
-        let old = names.len().saturating_sub(KEEP_LEAST);
+        // Empty ones do not count, or an installation without data would push the real ones out.
+        let mut kept = Vec::new();
+        for n in names.iter().rev() {
+            if kept.len() == KEEP_LEAST {
+                break;
+            }
+            if !self.index(n).await?.collections.is_empty() {
+                kept.push(n.clone());
+            }
+        }
         let in_use = self.in_use.lock().clone();
-        let too_old = |n: &&String| time_of(n).is_some_and(|t| t < limit) && !in_use.contains(n);
-        let gone: Vec<String> = names[..old].iter().filter(too_old).cloned().collect();
+        let too_old = |n: &&String| {
+            time_of(n).is_some_and(|t| t < limit) && !in_use.contains(n) && !kept.contains(n)
+        };
+        let gone: Vec<String> = names.iter().filter(too_old).cloned().collect();
         for n in &gone {
             self.s3.delete(&format!("backups/{n}.json")).await?;
         }
@@ -735,6 +746,16 @@ impl Backup {
         Err(Bad::Refused(format!("there is no backup from before {}", time_text(time))))
     }
 
+    /// The newest backup that holds a collection, if there is one.
+    async fn real(&self, names: &[String]) -> Result<Option<String>> {
+        for n in names.iter().rev() {
+            if !self.index(n).await?.collections.is_empty() {
+                return Ok(Some(n.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// The backup for a restore, if there is one.
     async fn choose(
         &self,
@@ -743,7 +764,8 @@ impl Backup {
     ) -> std::result::Result<Option<(InUse<'_>, String, Index)>, Bad> {
         let names = self.names().await?;
         let name = match name {
-            Some("latest") => names.last().cloned(),
+            // An installation without data may have made newer ones, which hold nothing.
+            Some("latest") => self.real(&names).await?.or_else(|| names.last().cloned()),
             Some(name) => names.iter().find(|n| *n == name).cloned(),
             None => Some(self.before(&names, time.unwrap_or(0)).await?),
         };
@@ -796,6 +818,18 @@ impl Backup {
             return Err(bad("`as` needs `collection`"));
         }
         let replace = ask["replace"].as_bool().unwrap_or(false);
+        // Users and API keys come back only on request, see `Db::takes_accounts`.
+        let accounts = match &ask["accounts"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err(bad("`accounts` must be true or false")),
+        };
+        if accounts && only.is_some() {
+            return Err(bad("`accounts` is for a restore of everything, without `collection`"));
+        }
+        if accounts {
+            db.takes_accounts()?;
+        }
         // Two at a time could replace each other's collections.
         let _one =
             self.restoring.try_lock().ok_or_else(|| ApiError::Conflict("a restore is running".into()))?;
@@ -818,16 +852,24 @@ impl Backup {
             }
             let mut files = self.download(&index, &dir, &mut |_| Ok(())).await?;
             files.append(&mut later.files);
-            Ok::<_, Bad>(Some((name, files)))
+            Ok::<_, Bad>(Some((name, files, index.collections.is_empty())))
         };
         let found = self.runtime.block_on(work)?;
-        let (name, files) =
+        let (name, files, empty) =
             found.ok_or_else(|| ApiError::NotFound("no such backup, or it has no such collection".into()))?;
-        let restored = db.restore(dir.path(), &files, only, to, replace)?;
+        let restored = db.restore(dir.path(), &files, only, to, replace, accounts)?;
         if let (Some(c), true) = (only, restored.is_empty()) {
             return Err(ApiError::NotFound(format!("there was no collection {c} at that time")));
         }
         let mut done = json!({"backup": name, "collections": restored});
+        if empty && restored.is_empty() {
+            done["note"] = json!("this backup is empty: it holds no collections");
+        }
+        if accounts {
+            // There were none before, so these are the ones of the backup.
+            let all = db.accounts.read();
+            done["accounts"] = json!({"users": all.users.len(), "keys": all.keys.len()});
+        }
         let mut at = String::new();
         if let Some(t) = time {
             done["time"] = json!(time_text(t));
@@ -848,6 +890,8 @@ impl Backup {
         let me = self.clone();
         let work = move || {
             let mut wait = Duration::from_secs(10);
+            // The bucket holds a backup with collections, and this installation has none.
+            let mut spared = false;
             loop {
                 std::thread::sleep(wait);
                 let Some(db) = db.upgrade() else { return };
@@ -872,6 +916,25 @@ impl Backup {
                 }
                 let age = chrono::Utc::now().timestamp() - me.last.load(Ordering::Relaxed);
                 let due = age >= me.plan.every.as_secs() as i64 || me.wanted.load(Ordering::SeqCst);
+                if due && !spared && db.is_empty() {
+                    // A new installation would put an empty backup in front of the real ones.
+                    match me.runtime.block_on(async { me.real(&me.names().await?).await }) {
+                        Ok(real) => spared = real.is_some(),
+                        Err(e) => {
+                            me.failures.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("backup: {e}");
+                            wait = Duration::from_secs(300);
+                            continue;
+                        }
+                    }
+                    if spared {
+                        let why = "the storage has backups with collections";
+                        println!("backup: none is made on time while there is no collection here: {why}");
+                    }
+                }
+                if due && spared && db.is_empty() {
+                    continue;
+                }
                 if due && me.run(&db).is_err() {
                     wait = Duration::from_secs(300);
                 }
