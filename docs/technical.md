@@ -349,7 +349,7 @@ What can happen:
 
 Without a set, `POST /backups` gives an error, but the front still makes a backup of its own data, and the answer names it. On the schedule, the set is tried again every 5 minutes, and the front makes a backup of its own data when the last one is older than `GRAURI_BACKUP_HOURS`. If a cell cannot keep its state, the other cells store nothing. If a cell fails later, the parts that others have stored stay as ordinary backups of these cells. They can be restored by their name and are removed by age.
 
-The parts of a set are removed by age too, and the newest three backups of a cell, which always stay, need not belong to a set. So if no set is completed for `GRAURI_BACKUP_KEEP_DAYS`, the last complete one is removed as well.
+The parts of a set are removed by age too, and the newest three backups of a cell, which always stay, need not belong to a set. So if no set is completed for longer than `GRAURI_BACKUP_KEEP_DAYS`, the last complete one can be removed as well.
 
 `grauri_backup_last_success_timestamp_seconds` of the front is the time of the last set, so the alert above also tells when a cell cannot take part. The other cells keep their own schedule. A part of a set counts as a backup of its cell, so while sets are made on time, they rarely make one of their own: only if theirs is due a moment before the set. Two backups that cells have made by themselves are from different moments.
 
