@@ -244,15 +244,31 @@ impl Filter {
 impl Filter {
     /// Slots that may match, from the payload indexes.
     pub fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
-        let any = |list: &[Cond]| {
+        let any = |list: &[Cond], limit: usize| {
             list.iter()
                 .map(|c| c.find(indexes, limit))
                 .reduce(|a, b| a.either(b, limit))
                 .unwrap_or(Found::Unknown)
         };
-        let must = self.must.iter().map(|c| c.find(indexes, limit)).fold(Found::Unknown, Found::both);
-        let some = self.min_should.as_ref().filter(|m| m.1 > 0).map_or(Found::Unknown, |m| any(&m.0));
-        must.both(any(&self.should)).both(some)
+        // Only the shortest lists are of use. A value or word has a single one, so these come
+        // first, and collecting the others ends as soon as they are longer.
+        let (short, long): (Vec<_>, Vec<_>) = self.must.iter().partition(|c| c.has_few_lists());
+        let must = short.into_iter().chain(long).fold(Found::Unknown, |found, c| {
+            let most = match (c, &found) {
+                // A range may have a list for every slot. Asking the index about each slot of
+                // the known lists takes less time than collecting so many.
+                (Cond::Field(_, Test::Range(_) | Test::Dates(_)), Found::Lists(size, _)) => {
+                    limit.min(size / 8)
+                }
+                _ => found.limit(limit),
+            };
+            found.both(c.find(indexes, most))
+        });
+        let most = must.limit(limit);
+        let found = must.both(any(&self.should, most));
+        let most = found.limit(limit);
+        let some = self.min_should.as_ref().filter(|m| m.1 > 0);
+        found.both(some.map_or(Found::Unknown, |m| any(&m.0, most)))
     }
 
     /// What the indexes say about single slots, of which there are `slots`. Conditions that match
@@ -385,6 +401,10 @@ impl Cond {
             Cond::HasId(_) | Cond::HasVector(_) | Cond::Slice { .. } => false,
             _ => true,
         }
+    }
+
+    fn has_few_lists(&self) -> bool {
+        matches!(self, Cond::Field(_, Test::Any(_) | Test::Text { .. }))
     }
 
     fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
@@ -651,6 +671,7 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::index::COLLECTED;
     use crate::packed::pack;
     use serde_json::json;
 
@@ -766,5 +787,34 @@ pub mod tests {
             }
         }
         assert!(sure > 50_000 && asked > 50_000 && more > 20_000, "{sure} {asked} {more}");
+    }
+
+    /// Beside a match with few slots, the lists of a long range are not collected.
+    #[test]
+    fn long_lists_are_given_up_early() {
+        let mut indexes = Indexes(HashMap::new(), HashMap::new());
+        for (path, kind) in [("n", "integer"), ("x", "float")] {
+            let field = Field::new(&json!(kind)).unwrap();
+            let mut index = FieldIndex::new(&field);
+            for slot in 0..20_000 {
+                let raw = pack(json!({"n": slot % 10, "x": slot}).as_object().unwrap());
+                index.add(slot, View::new(&raw), path, &field);
+            }
+            indexes.0.insert(path.to_string(), index);
+        }
+        let range = |below: usize| json!({"key": "x", "range": {"lt": below}});
+        let value = json!({"key": "n", "match": {"value": 3}});
+        for (sent, size, collected) in [
+            (json!({"must": [range(15_000), value]}), 2000, 252),
+            (json!({"must": [range(100), value]}), 100, 101),
+            (json!({"must": [value], "should": [range(15_000)]}), 2000, 2002),
+            (json!({"must": [value], "min_should": {"conditions": range(15_000), "min_count": 1}}), 2000, 2002),
+            (json!({"must": [range(15_000)]}), 15_000, 15_000),
+        ] {
+            let before = COLLECTED.get();
+            let f = Filter::parse(Some(&sent)).unwrap().unwrap();
+            let Found::Lists(found, _) = f.find(&indexes, 20_000) else { panic!("{sent}") };
+            assert_eq!((found, COLLECTED.get() - before), (size, collected), "{sent}");
+        }
     }
 }

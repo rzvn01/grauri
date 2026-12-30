@@ -829,8 +829,12 @@ impl Inner {
 
     /// Lists that contain every slot that passes the filters, and maybe others.
     fn lists(&self, f: &[&Filter], limit: usize) -> Option<Vec<&[u32]>> {
-        let find =
-            |f: &[&Filter]| f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
+        let find = |f: &[&Filter]| {
+            f.iter().fold(Found::Unknown, |found, f| {
+                let most = found.limit(limit);
+                found.both(f.find(&self.indexes, most))
+            })
+        };
         match rights::also(self, f, find) {
             Found::Lists(_, lists) => Some(lists),
             _ => None,
@@ -1031,7 +1035,8 @@ impl Inner {
         if test.only || self.exact(&one).is_some() {
             return false;
         }
-        let may = self.lists(&one, total / 2).map_or(total, |l| l.iter().map(|l| l.len()).sum());
+        let lists = self.lists(&one, FEW).or_else(|| self.lists(&one, total / 2));
+        let may = lists.map_or(total, |l| l.iter().map(|l| l.len()).sum());
         may > TOGETHER && (complete || may <= FEW || self.share(&test) < 0.02)
     }
 

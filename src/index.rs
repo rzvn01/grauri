@@ -136,10 +136,18 @@ pub enum Found<'a> {
     Lists(usize, Vec<&'a [u32]>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many lists `Found::of` has looked at.
+    pub static COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Found<'a> {
     pub fn of(lists: impl Iterator<Item = &'a [u32]>, limit: usize) -> Found<'a> {
         let (mut size, mut all) = (0, Vec::new());
         for l in lists {
+            #[cfg(test)]
+            COLLECTED.set(COLLECTED.get() + 1);
             size += l.len();
             all.push(l);
             if size > limit {
@@ -147,6 +155,14 @@ impl<'a> Found<'a> {
             }
         }
         Found::Lists(size, all)
+    }
+
+    /// The limit for another condition that must hold too: longer lists are of no use.
+    pub fn limit(&self, limit: usize) -> usize {
+        match self {
+            Found::Lists(size, _) => limit.min(*size),
+            _ => limit,
+        }
     }
 
     /// For conditions that must all hold: the shorter one is enough.
