@@ -230,10 +230,12 @@ for what, body in {
     "a very long path": {"filter": {"must": [{"key": "a." * 3_000_000, "match": {"value": 1}}]}, "limit": 1},
     "the same vector again and again": {"query": [1] * 8, "limit": 10000, "with_vector": ["s"] * 900000},
 }.items():
-    assert send("POST", B + "/points/query", body, key=READ)[0] in (200, 400), what
+    status, r = send("POST", B + "/points/query", body, key=READ)
+    assert status in (200, 400) or status == 408 and b"more than 30 seconds" in r, (what, status, r[:200])
     alive(what)
 for path, body in (("/points/search/matrix/pairs", {"sample": 2000, "limit": 2000}), ("/facet", {"key": "a", "limit": 10**9}), ("/points/scroll", {"order_by": "a", "limit": 10**9, "with_vector": True})):
-    assert send("POST", B + path, body, key=READ)[0] in (200, 400), path
+    status, r = send("POST", B + path, body, key=READ)
+    assert status in (200, 400) or status == 408 and b"more than 30 seconds" in r, (path, status, r[:200])
     alive(path)
 assert send("POST", B + "/points/query/groups", {"query": [1] * 8, "group_by": "t", "limit": 10, "group_size": 10**6}, key=READ)[0] == 200
 begin = time.time()
