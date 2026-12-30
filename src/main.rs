@@ -735,10 +735,10 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
             Ok(Err(ApiError::Storage(Error::Fenced))) if app.db.ha.is_some() => elsewhere("maybe"),
             Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
             Ok(Err(ApiError::Conflict(m))) => error(StatusCode::CONFLICT, m),
+            Ok(Err(ApiError::Outside(m))) => error(StatusCode::BAD_GATEWAY, m),
             Ok(Err(
                 ApiError::BadRequest(m)
                 | ApiError::NotFound(m)
-                | ApiError::Outside(m)
                 | ApiError::Unauthorized(m)
                 | ApiError::Forbidden(m)
                 | ApiError::Query(Fault { message: m, .. }),

@@ -94,19 +94,33 @@ struct Restore {
     name: String,
     collection: Collection,
     ops: Vec<Op>,
+    /// The same if they go to parts in other cells.
+    points: Vec<Point>,
     size: usize,
+    /// It comes from a backup, so the parts in other cells come from backups as well.
+    own: bool,
 }
 
 impl Restore {
     /// `raw` is the point in encoded form.
-    fn add(&mut self, db: &Db, p: Point, raw: Vec<u8>) -> ApiResult<()> {
+    fn add(&mut self, db: &Db, mut p: Point, raw: Vec<u8>) -> ApiResult<()> {
         self.collection.part(p.id).read().check_point(&p)?;
         check_depth(&p.payload.values().collect::<Vec<_>>())?;
         self.size += raw.len();
-        self.ops.push(Op::Put(point_key(self.collection.number, p.id), raw));
-        self.collection.part(p.id).write().apply(Change::Put(p));
-        if self.ops.len() >= 1000 || self.size > 4 << 20 {
+        if self.made().is_some() {
+            // Here, vectors of unknown names are ignored. A part would refuse them.
+            let inner = self.collection.parts[0].read();
+            p.vectors.retain(|(name, _)| inner.has_vector_name(name));
+            self.points.push(p);
+        } else {
+            self.ops.push(Op::Put(point_key(self.collection.number, p.id), raw));
+            self.collection.part(p.id).write().apply(Change::Put(p));
+        }
+        if self.ops.len() + self.points.len() >= 1000 || self.size > 4 << 20 {
             self.size = 0;
+            if self.made().is_some() {
+                return self.send(db);
+            }
             // Nobody else knows about the index that this collection will need.
             let more = self.collection.expected();
             drop(db.write_with(std::mem::take(&mut self.ops), Some(more))?);
@@ -114,8 +128,29 @@ impl Restore {
         Ok(())
     }
 
+    /// The parts in other cells that were made for this.
+    fn made(&self) -> Option<&Arc<Placed>> {
+        self.collection.placed.as_ref().filter(|_| !self.own)
+    }
+
+    /// Gives the points that came together to the parts in other cells.
+    fn send(&mut self, db: &Db) -> ApiResult<()> {
+        let points = std::mem::take(&mut self.points);
+        let Some(placed) = self.made().filter(|_| !points.is_empty()) else { return Ok(()) };
+        let mut update = Update::Upsert { points, mode: Mode::Upsert, only: None };
+        let own = update.split(placed.cells.len());
+        db.tell(placed, far::STORED, |i, q| {
+            update.put_for(&own[i], q);
+            // Nobody else knows these points, so they can be stored twice.
+            true.put(q);
+        })
+    }
+
     /// Removes what was already written.
     fn abort(self, db: &Db) {
+        if let Some(placed) = self.made() {
+            return db.delete_parts(&self.name, placed);
+        }
         let gone = self.collection.deletions();
         for part in gone.chunks(10_000) {
             if db.write(part.to_vec()).is_err() {
@@ -124,22 +159,58 @@ impl Restore {
         }
     }
 
-    fn finish(self, db: &Db) -> ApiResult<()> {
+    fn finish(mut self, db: &Db) -> ApiResult<()> {
+        if let Err(e) = self.send(db) {
+            self.abort(db);
+            return Err(e);
+        }
+        let (name, own, made) = (self.name.clone(), self.own, self.made().cloned());
+        if made.is_some() {
+            // The parts know their vectors only by the present names.
+            self.collection.versions.write().clear();
+        }
+        let old = match self.show(db) {
+            Ok(old) => old,
+            Err(e) => {
+                // If nobody knows whether the entry is stored, the parts may be needed.
+                if let Some(made) = made.filter(|_| !is_unsure(&e)) {
+                    db.delete_parts(&name, &made);
+                }
+                return Err(e);
+            }
+        };
+        let Some(old) = old else { return Ok(()) };
+        drop(db.write(old.deletions())?);
+        // From a backup, both can have the same parts.
+        if let Some(parts) = old.placed.as_ref().filter(|_| !own) {
+            db.delete_parts(&name, parts);
+        }
+        Ok(())
+    }
+
+    /// Stores the entry, with which everybody finds the collection, and returns the one before it.
+    /// After an error, the entry is not visible. No other cell is asked here: parts in this process
+    /// need `admin` as well.
+    fn show(self, db: &Db) -> ApiResult<Option<Arc<Collection>>> {
         let Restore { name, collection: c, ops, .. } = self;
         if !ops.is_empty() {
             drop(db.write(ops)?);
         }
         let _admin = db.admin.lock();
         let old = db.collections.read().get(&name).cloned();
-        let quiet = old.as_ref().map(|o| o.gate.quiet());
-        let _kept = db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
-        db.collections.write().insert(name, Arc::new(c));
-        if let (Some(old), Some(quiet)) = (&old, &quiet) {
-            quiet.close();
-            drop(db.write(old.deletions())?);
+        {
+            let quiet = old.as_ref().map(|o| o.gate.quiet());
+            let _kept = db.write(vec![Op::Put(format!("{META}{name}").into(), c.meta())])?;
+            db.collections.write().insert(name, Arc::new(c));
+            quiet.iter().for_each(|q| q.close());
         }
-        Ok(())
+        Ok(old)
     }
+}
+
+/// Whether nobody knows after this error if a new entry is stored.
+fn is_unsure(e: &ApiError) -> bool {
+    matches!(e, ApiError::Storage(Error::Io(_) | Error::Stopped(_) | Error::Fenced))
 }
 
 pub struct Db {
@@ -321,6 +392,13 @@ fn check_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// The answer to a snapshot if its collection was gone before all parts were read.
+fn replaced(name: &str) -> ApiError {
+    ApiError::NotFound(format!(
+        "Not found: Collection `{name}` was deleted or replaced while it was read. Make the snapshot again"
+    ))
+}
+
 pub(crate) fn damaged(k: &[u8]) -> Error {
     Error::Corrupt(format!("entry {}", String::from_utf8_lossy(k)))
 }
@@ -407,6 +485,11 @@ pub fn payloads_on_disk(config: &Value) -> bool {
         Some(place) => place == "cold",
         None => config["on_disk_payload"] == json!(true),
     }
+}
+
+/// Into how many parts a collection with these settings is divided if there are several cells.
+fn parts_wanted(config: &Value) -> Option<u64> {
+    Some(config["shard_number"].as_u64().unwrap_or(parts::usual() as u64)).filter(|n| *n > 1)
 }
 
 fn payload_cache(config: &Value, cache: &Path) -> Option<PathBuf> {
@@ -2000,9 +2083,7 @@ impl Db {
         check_name(name)?;
         check_depth(&[&config])?;
         check_payload_settings(&config)?;
-        let parts = config["shard_number"].as_u64().unwrap_or(parts::usual() as u64);
-        let parts = Some(parts).filter(|n| *n > 1);
-        let (Some(parts), Some(cells)) = (parts, self.cells.get()) else {
+        let (Some(parts), Some(cells)) = (parts_wanted(&config), self.cells.get()) else {
             return self.make(name, json!({"config": config}));
         };
         let taken = || self.collections.read().contains_key(name) || self.aliases.read().contains_key(name);
@@ -2024,10 +2105,10 @@ impl Db {
         let (made, needless) = match parts_made {
             Err(e) => (Err(e), true),
             Ok(()) => match entry() {
-                Err(e @ ApiError::Storage(Error::Io(_) | Error::Stopped(_) | Error::Fenced)) => {
-                    (Err(e), false)
+                Err(e) => {
+                    let unsure = is_unsure(&e);
+                    (Err(e), !unsure)
                 }
-                Err(e) => (Err(e), true),
                 Ok(()) => (Ok(()), false),
             },
         };
@@ -2270,12 +2351,16 @@ impl Db {
         let placed = self.find(name).ok().and_then(|c| c.placed.clone());
         let done = self.remove(name)?;
         if let Some(placed) = placed.filter(|_| done) {
-            // Nobody finds them any more. What cannot be removed now is removed later.
-            if let Err(e) = self.tell(&placed, far::DELETE, |_, _| {}) {
-                eprintln!("parts of the deleted collection `{name}` are still there: {e:?}");
-            }
+            self.delete_parts(name, &placed);
         }
         Ok(done)
+    }
+
+    /// For parts that nobody finds any more. What cannot be removed now is removed later.
+    fn delete_parts(&self, name: &str, placed: &Placed) {
+        if let Err(e) = self.tell(placed, far::DELETE, |_, _| {}) {
+            eprintln!("parts of `{name}` that nobody needs are still there: {e:?}");
+        }
     }
 
     pub(crate) fn remove(&self, name: &str) -> ApiResult<bool> {
@@ -2310,32 +2395,37 @@ impl Db {
     }
 
     /// Writes one collection, or all of them with the aliases. The contents are those
-    /// of a single moment; nobody has to wait.
+    /// of a single moment; nobody has to wait. Only collections with parts in several cells are
+    /// read later, one part after the other, see `export_placed`.
     ///
     /// For each collection: checksummed frames, the settings first, then the points,
     /// then their number.
     pub fn export(&self, only: Option<&str>, out: &mut impl std::io::Write) -> ApiResult<()> {
-        let all = self.collections.read().iter().map(|(n, c)| (n.clone(), c.clone())).collect::<Vec<_>>();
-        let wanted = only.map(|n| self.find(n)).transpose()?;
-        let meant = |c: &Arc<Collection>| wanted.as_ref().is_none_or(|w| Arc::ptr_eq(w, c));
-        if let Some((name, _)) = all.iter().find(|(_, c)| (c.placed.is_some() || c.share > 0) && meant(c)) {
-            return Err(bad(format!(
-                "`{name}` has parts in several cells, and a snapshot is of one server. Use `grauri copy` or backups"
-            )));
-        }
-        let only = match only {
-            Some(name) => {
-                self.get(name)?;
-                Some(self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string()))
-            }
-            None => None,
-        };
-        let moment = self.freeze()?;
         let mut put = |kind: u64, payload: &[u8]| -> Result<(), Error> {
             let mut raw = Vec::with_capacity(payload.len() + frame::HEADER);
             frame::encode(&mut raw, kind, payload)?;
             Ok(out.write_all(&raw)?)
         };
+        // The front holds parts as well, but it knows where the others are.
+        let lacks = || self.cells.get().is_none() || self.front.read().cell > 0;
+        let only = match only {
+            Some(name) => {
+                let c = self.get(name)?;
+                let real = self.aliases().get(name).cloned().unwrap_or_else(|| name.to_string());
+                if c.placed.is_some() {
+                    // The parts are asked for their points, so nobody has to look into all files.
+                    return self.export_placed(&real, &c, false, &mut put);
+                }
+                Some(real)
+            }
+            None if self.parts_held() > 0 && lacks() => {
+                return Err(bad(
+                    "this server is a cell and holds only parts of some collections. Make a snapshot of everything at the first of the cells",
+                ));
+            }
+            None => None,
+        };
+        let moment = self.freeze()?;
         let (mut metas, mut aliases) = (BTreeMap::new(), None);
         let mut listed = only.is_some();
         let contents = |metas: &BTreeMap<u64, (String, Vec<u8>)>, aliases: &Option<Vec<u8>>| {
@@ -2358,7 +2448,8 @@ impl Db {
                 aliases = Some(v);
             } else if let Some(name) = k.strip_prefix(META.as_bytes()) {
                 let name = String::from_utf8_lossy(name).into_owned();
-                if only.as_ref().is_none_or(|o| *o == name) {
+                // A part is written with the collection that it belongs to.
+                if !name.starts_with(HIDDEN) && only.as_ref().is_none_or(|o| *o == name) {
                     let meta: Value = read_json(&v).ok_or_else(|| damaged(&k))?;
                     metas.insert(meta["number"].as_u64().ok_or_else(|| damaged(&k))?, (name, v));
                 }
@@ -2397,11 +2488,64 @@ impl Db {
         if !listed {
             put(CONTENTS, &contents(&metas, &aliases).map_err(|_| damaged(ALIASES))?)?;
         }
+        // The cells can take long, and they do not need the files of this server.
+        drop(moment);
         for (name, meta) in metas.values() {
-            start(&mut put, name, meta)?;
-            put(SNAPSHOT, &0u64.to_le_bytes())?;
+            if read_json::<Value>(meta).is_none_or(|m| m["placed"].is_null()) {
+                start(&mut put, name, meta)?;
+                put(SNAPSHOT, &0u64.to_le_bytes())?;
+                continue;
+            }
+            let c = self.collections.read().get(name).filter(|c| c.placed.is_some()).cloned();
+            self.export_placed(name, &c.ok_or_else(|| replaced(name))?, true, &mut put)?;
         }
         Ok(())
+    }
+
+    /// Writes a collection with parts in several cells like any other. A page of points is one
+    /// state of its part, but pages and parts are read one after the other. A point that is there
+    /// all the time is in one of them, whatever others change meanwhile.
+    fn export_placed(&self, name: &str, c: &Arc<Collection>, section: bool, put: PutFrame) -> ApiResult<()> {
+        let placed = c.placed.as_ref().expect("the caller has looked");
+        let cells = placed.link(self.cells.get())?;
+        // The settings stay the same until the last point is written, so that all points fit them.
+        let _one = placed.settings.lock();
+        let mut meta: Value = read_json(&c.meta()).expect("it was just written");
+        // Where the parts are says nothing to others, and the parts give all vectors by their
+        // present names.
+        meta.as_object_mut().expect("it was just written").retain(|k, _| k != "placed" && k != "versions");
+        let (dense, sparse) = self.names_in(&meta["config"], false)?;
+        let known = |n: &str| dense.contains_key(n) || sparse.contains_key(n);
+        if section {
+            put(SECTION, name.as_bytes())?;
+        }
+        put(SNAPSHOT, &serde_json::to_vec(&meta).expect("it was just read"))?;
+        let mut points = 0u64;
+        for part in 0..placed.cells.len() {
+            let mut after = None;
+            loop {
+                let rows = cells.rows(placed, part, after, 1000).map_err(|e| {
+                    let now = self.collections.read().get(name).cloned();
+                    // If the collection is gone, its parts are as well.
+                    now.filter(|now| Arc::ptr_eq(now, c)).map_or_else(|| replaced(name), |_| e)
+                })?;
+                let Some((last, _)) = rows.last() else { break };
+                after = Some(*last);
+                for (id, raw) in &rows {
+                    let mut key = Vec::new();
+                    id.key(&mut key);
+                    let v = Point::only(raw, &known).ok_or_else(|| damaged(&key))?;
+                    put(SNAPSHOT, &[&[key.len() as u8], &key[..], &v].concat())?;
+                    points += 1;
+                }
+            }
+        }
+        // The other cells make sure of that for each page. Another leader of this one could have
+        // stored points that were not found here.
+        if !self.still_leads() {
+            return Err(ApiError::Standby);
+        }
+        Ok(put(SNAPSHOT, &points.to_le_bytes())?)
     }
 
     /// Reads a snapshot. A collection becomes visible only when it is complete.
@@ -2510,14 +2654,50 @@ impl Db {
         if !own || !name.starts_with(HIDDEN) || meta["share"].is_null() {
             check_name(name)?;
         }
-        let mut number = self.admin.lock();
-        if self.aliases.read().contains_key(name) {
-            return Err(ApiError::Conflict(format!("Wrong input: Alias `{name}` already exists!")));
+        if !own {
+            let settings =
+                meta.as_object_mut().ok_or_else(|| bad("the snapshot is damaged or of another format"))?;
+            // A file does not decide which parts of other collections are read.
+            settings.retain(|k, _| k != "placed" && k != "share");
+            if let (Some(n), Some(cells)) = (parts_wanted(&meta["config"]), self.cells.get()) {
+                // Nobody can change the number in the file.
+                let parts = n.min(parts::MOST as u64) as usize;
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                meta["placed"] = Placed::new(id, cells.choose(parts)).json();
+                // As in the new parts.
+                meta["small"] = json!(true);
+            }
         }
-        *number += 1;
-        meta["number"] = json!(*number);
+        {
+            let mut number = self.admin.lock();
+            if self.aliases.read().contains_key(name) {
+                return Err(ApiError::Conflict(format!("Wrong input: Alias `{name}` already exists!")));
+            }
+            *number += 1;
+            meta["number"] = json!(*number);
+        }
         let collection = Collection::new(&meta, &self.cache)?;
-        Ok(Restore { name: name.to_string(), collection, ops: Vec::new(), size: 0 })
+        let (name, ops, points) = (name.to_string(), Vec::new(), Vec::new());
+        let new = Restore { name, collection, ops, points, size: 0, own };
+        // Not before `admin` is free: the parts in this process need it.
+        if let Err(e) = new.made().map_or(Ok(()), |placed| self.make_parts(placed, &meta)) {
+            new.abort(self);
+            return Err(e);
+        }
+        Ok(new)
+    }
+
+    /// Makes the parts for a snapshot, with their indexes. They get their points later.
+    fn make_parts(&self, placed: &Placed, meta: &Value) -> ApiResult<()> {
+        let config = &meta["config"];
+        self.tell(placed, far::CREATE, |_, q| (config.clone(), placed.cells.len()).put(q))?;
+        for (field, spec) in meta["schema"].as_object().into_iter().flatten() {
+            self.tell(placed, far::SCHEMA, |_, q| {
+                put_text(field, q);
+                Some(spec.clone()).put(q);
+            })?;
+        }
+        Ok(())
     }
 
     pub fn change_aliases(&self, actions: &Value) -> ApiResult<()> {
@@ -2918,6 +3098,34 @@ mod tests {
     use crate::ha::Settings;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering::SeqCst;
+
+    /// The file comes from a client. If it names the parts of another collection, nothing happens
+    /// to them.
+    #[test]
+    fn a_snapshot_gets_parts_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let _ = db.cells.set(Cells::here(&db, 3));
+        db.create("c", json!({"vectors": {}, "shard_number": 3})).unwrap();
+        let point = |n| Point { id: PointId::Num(n), payload: Default::default(), vectors: Vec::new() };
+        let points = (0..50).map(point).collect();
+        db.update("c", Update::Upsert { points, mode: Mode::Upsert, only: None }).unwrap();
+        let mut raw = Vec::new();
+        db.export(Some("c"), &mut raw).unwrap();
+        let mut rest = &raw[..];
+        let (kind, settings) = frame::read(&mut rest).unwrap().unwrap();
+        let mut settings: Value = serde_json::from_slice(&settings).unwrap();
+        assert!(settings["placed"].is_null());
+        settings["placed"] = db.find("c").unwrap().placed.as_ref().unwrap().json();
+        let mut forged = Vec::new();
+        frame::encode(&mut forged, kind, &serde_json::to_vec(&settings).unwrap()).unwrap();
+        forged.extend(rest);
+        let count = |name: &str| db.find(name).unwrap().read().count(None);
+        db.import(Some("x"), false, &mut &forged[..]).unwrap();
+        assert_eq!((count("x"), db.parts_held()), (50, 6));
+        assert!(db.delete("x").unwrap());
+        assert_eq!((count("c"), db.parts_held()), (50, 3));
+    }
 
     fn until(what: &str, done: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
