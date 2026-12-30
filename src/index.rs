@@ -91,6 +91,8 @@ pub struct FieldIndex {
     size: usize,
     /// How many of them came with changed payloads. As many old ones may be left.
     late: usize,
+    /// How many slots in `single` are `ASK`.
+    asks: usize,
 }
 
 /// A slot without any number.
@@ -215,6 +217,7 @@ impl FieldIndex {
             single: Vec::new(),
             size: 0,
             late: 0,
+            asks: 0,
         }
     }
 
@@ -261,8 +264,11 @@ impl FieldIndex {
             return;
         }
         if self.has_numbers() {
-            self.single.resize(self.single.len().max(slot as usize + 1), ASK);
-            self.single[slot as usize] = NONE;
+            let more = (slot as usize + 1).saturating_sub(self.single.len());
+            self.single.resize(self.single.len() + more, ASK);
+            let one = &mut self.single[slot as usize];
+            self.asks = self.asks + more - (one.to_bits() == ASK.to_bits()) as usize;
+            *one = NONE;
         }
         payload.at(path).into_iter().flat_map(View::each).for_each(|v| self.add_value(slot, v));
     }
@@ -276,7 +282,9 @@ impl FieldIndex {
         };
         if let Some(x) = number {
             if let Some(one) = self.single.get_mut(slot as usize) {
-                *one = if one.to_bits() == NONE.to_bits() { x } else { ASK };
+                let first = one.to_bits() == NONE.to_bits();
+                self.asks += (!first && one.to_bits() != ASK.to_bits()) as usize;
+                *one = if first { x } else { ASK };
             }
             let mut new = 1;
             self.order.entry(Num(x)).and_modify(|l| new = l.add(slot)).or_insert(List::One(slot));
@@ -301,6 +309,12 @@ impl FieldIndex {
             }
             _ => None,
         }
+    }
+
+    /// Whether `numbers` answers for nearly every slot. Slots with several numbers need their
+    /// payload.
+    pub fn answers(&self) -> bool {
+        self.asks <= self.single.len() / 64
     }
 
     fn key(&self, v: &Value) -> Option<Key> {

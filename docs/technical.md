@@ -246,7 +246,7 @@ Many searches with `exact` at the same time in quantized collections with long v
 
 The same 256 MB hold the lists of requests that go through very many points: groups by a field that has fewer values than `limit`, and searches with an offset over nearly all points. They need at least 12 bytes for each point, so about 21 of them fit at the same time with one million points, and 4 with five million.
 
-Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. Where all fields of a filter have an index, values and ranges are checked without reading payloads, also if several conditions are joined with `must`, `should`, `must_not` and `min_should`. For other conditions, such as words and places, the index suggests candidates, and each is checked against the stored payload. So is a point whose payload was replaced.
+Create a payload index for the fields you filter on. Without one, a filter that matches few points has to look at every payload. The index suggests candidates, and each is checked against the stored payload. If it suggests more than 10,000, a search checks values and ranges by the index first, also if several conditions are joined with `must`, `should`, `must_not` and `min_should`, and reads the payload only if that is not enough: for other conditions, such as words and places, for a point with several numbers in the field of a range, for a point whose payload was replaced, and for a value that more than half of the points have. With very many points this is also so for rarer values: from about six million points in one part of the collection on for a value that a tenth of them have.
 
 ## Why a point is missing
 

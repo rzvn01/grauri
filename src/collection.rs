@@ -226,15 +226,19 @@ pub struct Test<'a> {
     only: bool,
     /// Whether any condition looks at the payload.
     reads: bool,
+    /// The work of asking the plans about one slot, see `tick`.
+    steps: usize,
 }
 
 /// What the payload indexes say about a filter. Slots outside of the mask cannot pass.
 pub struct Listed {
-    mask: Mask,
+    mask: Arc<Mask>,
     /// The others pass, unless their payload was replaced.
     exact: bool,
     /// So few pass that a search should not compare the others on its way.
     rare: bool,
+    /// How many slots of the mask there are for each that passes, estimated.
+    wide: f64,
 }
 
 impl Inner {
@@ -986,7 +990,8 @@ impl Inner {
         let plan = |f: &&'a Filter| f.plan(&self.indexes, self.slots.len(), &mut work);
         let plans: Vec<_> = filters.iter().map(plan).collect();
         let only = plans.iter().all(Said::only);
-        Test { filters, plans, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
+        let steps = 1 + plans.iter().map(Said::leaves).sum::<usize>() / 64;
+        Test { filters, plans, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)), steps }
     }
 
     /// Whether points of this part were looked at for the filter before the request.
@@ -1021,6 +1026,7 @@ impl Inner {
 
     /// None if the payload has to be read. Says nothing about the rule for the key.
     fn known(&self, s: u32, f: &Test) -> Option<bool> {
+        tick(f.steps);
         let mut sure = true;
         for p in &f.plans {
             match p.check(s, &self.replaced) {
@@ -1149,11 +1155,11 @@ impl Inner {
             return Allowed::Few(slots);
         }
         let (total, exact) = (self.slots.len(), self.exact(f));
-        // Exact lists answer for every slot themselves.
-        let test = self.planned(f, if exact.is_some() { 0 } else { MASKS });
         // Collecting very many short lists, as with times, takes longer than it can save if
         // many points pass.
         let lists = if exact.is_some_and(|n| n < total / 16) { self.lists(f, total) } else { None };
+        // Exact lists answer for every slot themselves.
+        let test = self.planned(f, if lists.is_some() { 0 } else { MASKS });
         let share = match &lists {
             Some(l) => l.iter().map(|l| l.len()).sum::<usize>() as f64 / total as f64,
             None => self.share(&test),
@@ -1167,7 +1173,14 @@ impl Inner {
         // most of them first. If many pass, only exact lists save enough.
         let rare = share < 0.3;
         let lists = if rare && lists.is_none() { self.lists(f, total / 2) } else { lists };
-        let listed = lists.map(|l| Listed { mask: Mask::new(total, &l), exact: exact.is_some(), rare });
+        let listed = lists.map(|l| {
+            let size = l.iter().map(|l| l.len()).sum::<usize>();
+            // The test may have made the same mask.
+            let ready = test.plans.iter().find_map(|p| p.mask(size)).cloned();
+            let mask = ready.unwrap_or_else(|| Arc::new(Mask::new(total, &l)));
+            let wide = (size as f64 / total as f64 / share).max(1.0);
+            Listed { mask, exact: exact.is_some(), rare, wide }
+        });
         Allowed::Check(Some(test), without, listed)
     }
 
@@ -1374,8 +1387,7 @@ impl Inner {
         if start > 0 {
             // Several parts find more together, so each may look less far. Measured with 2 to 16
             // parts, this finds more than an undivided index, for less than twice the work.
-            let usual = d.params.ef_construct.max(SEARCH_EF) as f64 / (self.share as f64).sqrt();
-            let ef = p.ef.unwrap_or(usual.ceil() as usize).max(k);
+            let mut usual = d.params.ef_construct.max(SEARCH_EF) as f64 / (self.share as f64).sqrt();
             // The lists are those of one condition. Which of their slots fail the others, the
             // indexes of those know.
             let fails = |s: u32| match allowed {
@@ -1384,10 +1396,17 @@ impl Inner {
             };
             let among = match allowed {
                 Allowed::Check(_, _, Some(l)) if l.rare => {
-                    Some(Among { mask: &l.mask, fails: if l.exact { None } else { Some(&fails) } })
+                    // The time must not depend on what is in points that a rule hides.
+                    let skip = !l.exact && !rights::active();
+                    if skip {
+                        // Nodes that fail are no steps on the way, so the search looks further.
+                        usual *= l.wide.sqrt();
+                    }
+                    Some(Among { mask: &l.mask, fails: if skip { Some(&fails) } else { None } })
                 }
                 _ => None,
             };
+            let ef = p.ef.unwrap_or(usual.ceil() as usize).max(k);
             // Nodes that are being inserted right now are compared one by one below.
             let ok =
                 |s: u32| (s as usize) < d.indexed && d.present[s as usize] && self.is_allowed(s, allowed);
@@ -2256,7 +2275,7 @@ mod tests {
                     let allowed = match way {
                         "payload" => {
                             let plans = vec![f[0].plan(&no, 0, &mut 0)];
-                            let test = Test { filters: &f, plans, only: false, reads: true };
+                            let test = Test { filters: &f, plans, only: false, reads: true, steps: 1 };
                             Allowed::Check(Some(test), &none, None)
                         }
                         "now" => c.allowed(Some(&f), &none, None),
@@ -3006,6 +3025,28 @@ mod tests {
         assert_eq!(price(8, 16).0, Hnsw::estimate(16, 3000));
     }
 
+    /// A filter can have very many conditions, so the clock is also looked at while the indexes
+    /// answer for them.
+    #[test]
+    fn asking_the_indexes_takes_time() {
+        let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+        c.set_schema("n", Some(Field::new(&json!("integer")).unwrap()));
+        for i in 0..100 {
+            let payload = serde_json::from_value(json!({"n": i})).unwrap();
+            c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors: Vec::new() }));
+        }
+        let none = json!({"key": "n", "range": {"lt": 0}});
+        let sent = json!({"must_not": vec![&none; 3200], "must": [{"must_not": vec![&none; 3200]}]});
+        let f = Filter::parse(Some(&sent)).unwrap().unwrap();
+        let run = || {
+            let (filters, before) = ([&f], crate::limits::ticks());
+            let test = c.test(&filters);
+            assert!((0..100).all(|slot| c.known(slot, &test) == Some(true)));
+            Ok(crate::limits::ticks() - before)
+        };
+        assert!(crate::limits::run(true, run).0.unwrap() >= 100 * 100);
+    }
+
     /// A query can name very many terms, so the clock is looked at while they are counted.
     #[test]
     fn counting_terms_takes_time() {
@@ -3045,9 +3086,9 @@ mod tests {
             Filter::parse(Some(&json!({"must": [{"key": "area", "match": {"value": 0}}]}))).unwrap().unwrap();
         let (f, none) = ([&f], HashSet::new());
         for q in 6050..6450 {
-            let mask = Mask::new(6000, &c.lists(&f, 6000).unwrap());
-            let allowed =
-                Allowed::Check(Some(c.test(&f)), &none, Some(Listed { mask, exact: true, rare: true }));
+            let mask = Arc::new(Mask::new(6000, &c.lists(&f, 6000).unwrap()));
+            let listed = Listed { mask, exact: true, rare: true, wide: 1.0 };
+            let allowed = Allowed::Check(Some(c.test(&f)), &none, Some(listed));
             let hits =
                 c.search("", &Vector::Dense(far(q, 32)), 10, &allowed, SearchParams::default()).unwrap();
             assert_eq!(hits.len(), 10, "query {q}");
