@@ -15,19 +15,22 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
             time of leading, with changes that nobody got an answer for
   two       kill two at once: nobody may acknowledge anything until one is back
   all       kill all at once and start them with another API key
-  crash     let one end by itself in the middle of writing a file, each time at the next step; a step
-            that was tried and never came up is a failure at the end
+  crash     let one end by itself in the middle of writing a file, each time at the next of 16 steps;
+            a step that was tried and never came up is a failure at the end, which also names the
+            steps that were not tried: all of them need 16 rounds of this fault
   stranger  kill the leader, and somebody else has its address at once and says yes to everything;
             sometimes a standby starts just then and finds nobody else
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
-that acknowledged it, and values never go backwards. A write is all or nothing. Every request
-also brings a point with an id that is never used again: such a point must stay on all servers once
-its request was acknowledged, and be gone for good once its deleting was acknowledged.
+that acknowledged it, and values never go backwards. A write is all or nothing. Every request that
+writes points also brings one with an id that is never used again: such a point must stay on all
+servers once its request was acknowledged, and be gone for good once its deleting was acknowledged.
 
-SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point behind the back of
-the writers in the middle of the run, which must end with a failure that names the point."""
+SEED is the seed of the choices: the faults, their order and their lengths. What a server does in
+the meantime depends on the time, so the same seed does not repeat a run exactly. SABOTAGE=lose
+deletes one acknowledged point behind the back of the writers in the middle of the run, which must
+end with a failure that names the point."""
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
@@ -78,9 +81,11 @@ POINTS = ("group-file-written", "group-file-removed", "group-log-made", "group-l
           "log-half-written", "log-before-sync", "log-after-sync", "files-before-commit", "committed-before-cleanup", "segment-half-written", "written-before-visible", "visible-before-answer")
 # The crashes are tried in turn, and the seed says where the turn begins. Only a leader comes to the
 # steps of LEADS. A step of every write comes up all the time, so any of its first thirty times can
-# be the one. The others are rare.
+# be the one. The steps of LATER come when a server opens its folder and then with every log that
+# becomes a segment, so the first time is left out. The others are rare.
 LEADS = ("written-before-visible", "visible-before-answer")
 OFTEN = ("group-log-half-written", "group-log-before-sync", "group-log-after-sync", "log-half-written", "log-before-sync", "log-after-sync", *LEADS)
+LATER = ("files-before-commit", "committed-before-cleanup", "segment-half-written")
 reached, tried, TURN = {}, {}, R.randrange(len(POINTS))
 
 
@@ -91,7 +96,7 @@ def start(n, **more):
     procs[n] = subprocess.Popen(["ip", "netns", "exec", SPACE[n], BIN], env={**env, "PATH": os.environ["PATH"]}, stdout=log, stderr=log)
 
 
-def call(n, method, path, body=None, timeout=30):
+def call(n, method, path, body=None, timeout=30, **head):
     """Connections are kept, as real clients do."""
     if not hasattr(kept, "all"):
         kept.all = {}
@@ -99,7 +104,7 @@ def call(n, method, path, body=None, timeout=30):
     if c.sock:
         c.sock.settimeout(timeout)
     try:
-        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY})
+        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", "api-key": KEY, **head})
         r = c.getresponse()
         raw = r.read()
     except (OSError, http.client.HTTPException) as e:
@@ -146,10 +151,10 @@ def ready(n, patience=90):
 C = "/collections/f"
 
 
-def write(t):
+def write(t, seed):
     """Ten points get a new value again and again. Every request also brings a point of its own,
     and every eighth of those is deleted later."""
-    r, n, k, short = random.Random(R.random()), 0, 0, []
+    r, n, k, short = random.Random(seed), 0, 0, []
     while not finished.is_set():
         n += 1
         sent[t] = n
@@ -194,8 +199,8 @@ def write(t):
         time.sleep(0.005)
 
 
-def read():
-    r = random.Random(R.random())
+def read(seed):
+    r = random.Random(seed)
     while not finished.is_set():
         on, t = r.choice(NODES), r.randrange(WRITERS)
         try:
@@ -226,11 +231,26 @@ def end(n, how):
     assert how == signal.SIGKILL or code == 0, f"server {n} did not stop cleanly: {code}"
 
 
+def own(n, body, patience=20):
+    """A page of what a server has itself. With this header, a standby that is behind what was
+    written through it refuses the request. Without it, the leader would answer in its place."""
+    until = time.time() + patience
+    while True:
+        try:
+            return call(n, "POST", C + "/points/scroll", body, **{"x-grauri-forwarded": "1"})
+        except OSError as e:
+            if "does not lead" not in str(e):
+                raise
+            if time.time() > until:
+                raise OSError(f"server {n} stays behind what was written through it")
+            time.sleep(0.002)
+
+
 def scroll(n, **more):
-    """All points of a server, page by page."""
+    """All points that a server has itself, page by page."""
     found, at = [], None
     while True:
-        page = call(n, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, **more})
+        page = own(n, {"limit": 20000, "offset": at, **more})
         found, at = found + page["points"], page["next_page_offset"]
         if at is None:
             return found
@@ -242,7 +262,7 @@ def compare(patience=60):
     floor, must, never, until = list(acked), set(there), set(gone), time.time() + patience
     while True:
         try:
-            dumps = [{p["id"]: p["payload"]["n"] for p in call(n, "POST", C + "/points/scroll", {"limit": 1000})["points"] if p["id"] < 100 * WRITERS} for n in NODES]
+            dumps = [{p["id"]: p["payload"]["n"] for p in own(n, {"limit": 1000})["points"] if p["id"] < 100 * WRITERS} for n in NODES]
             have = [{p["id"] for p in scroll(n, with_payload=False)} for n in NODES]
             # What a writer asked to delete meanwhile may be gone.
             must &= there
@@ -417,8 +437,8 @@ def carry_out(fault):
         if empty:
             shutil.rmtree(f"{ROOT}/{victim}")
         for n in armed:
-            start(n, GRAURI_CRASH_AT=f"{point}:{R.randint(1, 30) if point in OFTEN else 1}", **small)
-        until = time.time() + 30
+            start(n, GRAURI_CRASH_AT=f"{point}:{R.randint(1, 30) if point in OFTEN else R.randint(2, 4) if point in LATER else 1}", **small)
+        until = time.time() + 60
         while all(procs[n].poll() is None for n in armed) and time.time() < until:
             time.sleep(0.05)
         codes = {n: procs[n].poll() for n in armed}
@@ -482,8 +502,9 @@ def carry_out(fault):
         end(victim, signal.SIGKILL)
         big = "x" * 200_000
         for i in range(300):
-            on = R.choice([n for n in NODES if n != victim])
-            call(on, "PUT", C + "/points?wait=true", {"points": [{"id": 10_000 + i * 10 + j % 3, "vector": [1, 1], "payload": {"n": 0, "big": big}} for j in range(8)]}, timeout=60)
+            on, new = R.choice([n for n in NODES if n != victim]), FIRST * (WRITERS + 1) + rounds["behind"] * 1000 + i
+            call(on, "PUT", C + "/points?wait=true", {"points": [{"id": 10_000 + i * 10 + j % 3, "vector": [1, 1], "payload": {"n": 0, "big": big}} for j in range(8)] + [{"id": new, "vector": [1, 1], "payload": {"n": 0}}]}, timeout=60)
+            there.add(new)
         start(victim)
     return kind
 
@@ -529,7 +550,7 @@ try:
     call("b", "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
 except Exception as e:
     error = f"start: {type(e).__name__}: {e}"
-threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(3)]
+threads = [threading.Thread(target=write, args=(t, R.random())) for t in range(WRITERS)] + [threading.Thread(target=read, args=(R.random(),)) for _ in range(3)]
 [t.start() for t in threads if not error]
 rounds, pauses, until, fault = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS, "start"
 sabotage, checked = os.environ.get("SABOTAGE") == "lose", None
@@ -572,9 +593,9 @@ for f in FAULTS:
 text = "".join(open(f"{ROOT}/{n}.log", errors="replace").read() for n in NODES)
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
 wrong += [f"the crash at {p} was tried {n} times and never happened" for p, n in tried.items() if not reached.get(p)]
-print(f"  everything was sent anew {text.count('received all contents')} times; crashes that happened, of those tried: { {p: f'{reached.get(p, 0)} of {n}' for p, n in tried.items()} }")
+print(f"  everything was sent anew {text.count('received all contents')} times; crashes that happened, of those tried: { {p: f'{reached.get(p, 0)} of {n}' for p, n in tried.items()} }; never tried: {[p for p in POINTS if p not in tried]}")
 if checked:
-    print(f"  at the end every server had all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
+    print(f"  at the end every server had itself all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
 print(f"group: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {SEED}")
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
