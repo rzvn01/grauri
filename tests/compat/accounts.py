@@ -11,7 +11,8 @@ PORTS = (8310, 8320)
 def start(port):
     env = {"GRAURI_DATA": data, "GRAURI_ADDRESS": f"127.0.0.1:{port}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port + 1}", "GRAURI_CACHE": f"/tmp/accounts-{port}",
            "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": MAIN}
-    p = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=open(f"/tmp/accounts-{port}.log", "w"))
+    log = open(f"/tmp/accounts-{port}.log", "w")
+    p = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
     atexit.register(p.kill)
     for _ in range(100):
         try:
@@ -103,7 +104,7 @@ assert send("GET", "/collections", cookie=people["ed"])[0] == 200, "a lock must 
 print("accounts: forged, disabled, deleted and locked", flush=True)
 
 keys = {}
-for name, role, some in (("all", "reader", None), ("one", "editor", ["a"])):
+for name, role, some in (("all", "reader", None), ("one", "editor", ["a"]), ("tool", "editor", None)):
     keys[name] = send("POST", "/keys", {"name": name, "role": role, "collections": some, "days": 1}, **full)[1]
 time.sleep(0.3)
 for port in PORTS:
@@ -134,6 +135,16 @@ else:
 assert send("GET", "/users", cookie=people["ana"], port=PORTS[1])[0] == 200 and isinstance(sign_in("ray", "long password of yar", PORTS[1]), str)
 name = send("POST", "/snapshots", cookie=people["ana"], port=PORTS[1])
 assert name[0] == 200, name
+snapshot = {"location": f"https://me:top-secret@example.com/{name[1]['name']}"}
+assert send("PUT", "/collections/a/snapshots/recover", snapshot, cookie=people["ana"], port=PORTS[1])[0] == 400
+assert send("DELETE", "/collections/after", cookie=people["ana"], port=PORTS[1])[1] is True
+assert QdrantClient(url=f"http://127.0.0.1:{PORTS[1]}", grpc_port=PORTS[1] + 1, prefer_grpc=True, api_key=keys["tool"]["key"], check_compatibility=False).delete_collection("b")
+log = "".join(open(f"/tmp/accounts-{p}.log").read() for p in PORTS)
+for line in ('API key: asked to delete the user "eda"', 'API key: asked to delete the key "all"', 'user "ana": asked to delete the collection "after"', 'key "tool": asked to delete the collection "b"', 'user "ana": asked to restore the collection "a" from a snapshot'):
+    assert log.count(line + "\n") == 1, line
+for text in (MAIN, "grk_", "top-secret", *(k[part] for k in keys.values() for part in ("id", "key"))):
+    assert text not in log, "the log shows a key or a password"
+print("accounts: the log names who deletes and restores", flush=True)
 assert send("POST", "/auth/logout", {}, cookie=people["ana"], port=PORTS[1])[2] == "grauri="
 print("accounts ok", flush=True)
 both[1].kill()

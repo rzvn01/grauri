@@ -436,7 +436,8 @@ impl Accounts {
         let id = given.strip_prefix("grk_")?.split('_').next()?;
         let k = self.keys.get(id)?;
         let valid = k.expires.is_none_or(|e| e > now()) && same(&k.hash, &digest_of(given));
-        valid.then(|| Arc::new(Token::of(k.role, k.collections.as_deref()).with(&k.documents)))
+        let rights = || Token::of(k.role, k.collections.as_deref()).with(&k.documents).named(&k.name);
+        valid.then(|| Arc::new(rights()))
     }
 
     /// Everything except secrets.

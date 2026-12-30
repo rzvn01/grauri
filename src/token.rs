@@ -39,6 +39,8 @@ pub struct Token {
     exists: Option<(String, Filter)>,
     /// Collections of which only some points are shown.
     rules: Option<Arc<Rules>>,
+    /// Name of the key that has these rights, for the log. Empty for a signed token.
+    name: String,
 }
 
 /// Base64 as in addresses and tokens, without `=` at the end.
@@ -89,7 +91,16 @@ impl Token {
             (Role::Editor, None) => Scope::Edit,
             (Role::Reader, None) => Scope::Read,
         };
-        Token { scope, exists: None, rules: None }
+        Token { scope, exists: None, rules: None, name: String::new() }
+    }
+
+    pub fn named(mut self, name: &str) -> Token {
+        self.name = name.into();
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Adds collections that are limited to some points. They can only be read. If a rule is
@@ -188,7 +199,7 @@ impl Token {
                 Some((v["collection"].as_str()?.to_string(), filter))
             }
         };
-        let token = Token { scope, exists, rules: None };
+        let token = Token { scope, exists, rules: None, name: String::new() };
         let Some(rules) = claims.get(rights::CLAIM) else { return Some(token) };
         // Others ignore this claim. They must not find the collection in `access` then.
         let Scope::Collections(_) = token.scope else { return None };

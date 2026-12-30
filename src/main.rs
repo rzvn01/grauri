@@ -478,7 +478,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let file =
         path.contains("/snapshots/") && (method == "GET" || (method == "POST" && path.ends_with("/upload")));
     if file {
-        return snapshot_file(app, req, &path, start).await;
+        return snapshot_file(app, req, &path, &who, start).await;
     }
     let args: Vec<(String, String)> = req
         .uri()
@@ -637,7 +637,13 @@ impl hyper::body::Body for FileBody {
 }
 
 /// Snapshots are sent and received as files instead of JSON.
-async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Instant) -> Response {
+async fn snapshot_file(
+    app: Arc<App>,
+    req: Request<Body>,
+    path: &str,
+    who: &Access,
+    start: Instant,
+) -> Response {
     let error = |code: StatusCode, m: String| reply(code, &json!({"status": {"error": m}}));
     let parts: Vec<String> = path.trim_matches('/').split('/').map(decode).collect();
     let (collection, file) = match &parts[..] {
@@ -720,6 +726,8 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
         if let Err(e) = out.flush().await {
             return error(StatusCode::INSUFFICIENT_STORAGE, format!("storing the upload: {e}"));
         }
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        who.note(&app.db, "POST", &parts, &Value::Null);
         let work = app.clone();
         let read = move || {
             let done = snapshot::read(&work.db, collection.as_deref(), &to, replace);

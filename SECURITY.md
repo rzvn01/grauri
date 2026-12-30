@@ -21,6 +21,7 @@ Readers and editors can be limited to some collections. They then see nothing of
 - A session ends after 12 hours, and at once when the person signs out, the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
 - Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
+- The log of the leader has a line for every request to delete a collection, a user or a key, or to restore something, with the account that sent it: `user "anna": asked to delete the collection "docs"`. Of a key it shows the name, `token` is a [token](#tokens), and `API key` is the key of the server, or anybody where there is none.
 
 ## Accounts of a company
 
