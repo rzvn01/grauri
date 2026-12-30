@@ -194,6 +194,13 @@ impl FieldIndex {
         }
     }
 
+    /// How many entries all lists have together.
+    #[cfg(test)]
+    pub fn entries(&self) -> usize {
+        let lists = self.exact.values().chain(self.order.values()).map(|l| l.slots().len());
+        lists.sum::<usize>() + self.scores.as_ref().map_or(0, Scores::entries)
+    }
+
     /// Without the payload, some words count as more common than they are.
     pub fn remove(&mut self, slot: u32, payload: Option<View>, path: &str, field: &Field) {
         if let (Some(s), Some(a)) = (&mut self.scores, &field.analyzer) {

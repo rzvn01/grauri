@@ -150,6 +150,8 @@ Sparse vectors and multi-vectors are always in memory: `on_disk` and quantizatio
 
 The room of deleted points is used again once there are more of them than others, and at least 5,000, or 1,000 and a tenth when memory is short. The points that are left get new places while searches go on. The search index is kept unless it lost too much; then it is built again, and searches compare all points until then.
 
+A changed payload leaves its old values in the payload indexes, and filters read the payloads of such points. Once so many payloads were changed that they are a quarter of the points, the payload indexes of the collection are built again. Searches go on meanwhile, changes of the collection wait, and the old indexes keep their room until the new ones are ready. Writing a payload that is the same as before changes nothing.
+
 ### Payloads in files
 
 With `on_disk_payload: true`, a collection keeps its payloads in files in the cache directory. In memory are their places, about 36 bytes per point with the id, and the payload indexes. This is worth it for long texts; four small fields take hardly more room than their place.

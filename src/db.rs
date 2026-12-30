@@ -557,7 +557,10 @@ impl Collection {
             let plan = part.read().plan(short);
             if let Some(plan) = plan {
                 let mut inner = if background { write_soon(part) } else { part.write() };
-                inner.leave_out(plan);
+                let old = inner.leave_out(plan);
+                drop(inner);
+                drop(old);
+                memory::freed();
             }
         }
     }
