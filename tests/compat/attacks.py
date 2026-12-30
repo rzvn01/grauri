@@ -103,8 +103,8 @@ while slow.is_alive():
     t = time.time()
     found.add(send("POST", "/collections/a/points/query", {"query": [1, 1, 1, 1]})[0])
     times.append(time.time() - t)
-# The last search may have ended after the expensive request. Only the others ran beside it.
-assert answer == [200] and found == {200} and len(times) > 1, f"the expensive request gave {answer}, and {len(times)} searches beside it {found}"
+# The first search may have begun before the expensive request, and the last one may have ended after it.
+assert answer == [200] and found == {200} and len(times) >= 20, f"the expensive request gave {answer}, and {len(times)} searches beside it {found}"
 assert max(times) < 1, f"a search waited {max(times):.1f} s"
 assert send("POST", "/collections/a/points/scroll", {"with_payload": ["a[]", "a[].b", "a.b.c"], "limit": 5}, READ)[0] == 200
 assert send("POST", "/collections/a/points/query", {"query": {"nearest": [1, 1, 1, 1], "mmr": {"diversity": 0.5}}, "limit": 2, "params": {"hnsw_ef": 10**9}}, READ)[0] == 200
