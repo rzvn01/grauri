@@ -223,6 +223,7 @@ pub fn handle(
         // Reads compute queries, writes compute documents.
         crate::models::fill(&mut body, only_reads(method, path))?;
     }
+    who.note(db, method, path, &body);
     let (username, name) = who.name();
     let mut answer = match (method, path) {
         ("GET", ["users"]) => db.accounts.read().list_users(),

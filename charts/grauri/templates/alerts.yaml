@@ -1,0 +1,93 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- /* Only the pods of this release, with the job that the ServiceMonitor gives them. */ -}}
+{{- $of := printf "{job=%q,namespace=%q}" .Release.Name .Release.Namespace }}
+{{- $hours := int .Values.backup.hours }}
+{{- /* Minutes that a backup may be late: a quarter of the time between two, at most six hours. */ -}}
+{{- $late := min (mul $hours 15) 360 }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "grauri.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ .Release.Name }}
+      rules:
+        # "or vector(0)": when no pod is up, there is nothing to count.
+        {{- if gt (int .Values.replicas) 1 }}
+        - alert: GrauriNoLeader
+          expr: (max(grauri_leader{{ $of }}) or vector(0)) < 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: No pod leads, so nothing can be written
+        {{- end }}
+        - alert: GrauriPodMissing
+          expr: (sum(up{{ $of }}) or vector(0)) < {{ int .Values.replicas }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: A pod is missing or does not answer
+        {{- if .Values.backup.url }}
+        - alert: GrauriBackupTooOld
+          expr: time() - max(grauri_backup_last_success_timestamp_seconds{{ $of }}) > {{ add (mul $hours 3600) (mul $late 60) }}
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: The last backup is too old
+        # The time is missing while the leader does not know it and while there is no backup.
+        - alert: GrauriBackupUnknown
+          expr: absent(grauri_backup_last_success_timestamp_seconds{{ $of }})
+          for: {{ $late }}m
+          labels:
+            severity: warning
+          annotations:
+            summary: No pod reports a backup
+        {{- if gt (int .Values.backup.checkHours) 0 }}
+        - alert: GrauriBackupNotProven
+          expr: time() - max(grauri_backup_check_last_success_timestamp_seconds{{ $of }}) > {{ mul (add (int .Values.backup.checkHours) 24) 3600 }}
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: No backup was proven lately
+        - alert: GrauriProofUnknown
+          expr: absent(grauri_backup_check_last_success_timestamp_seconds{{ $of }})
+          for: 1d
+          labels:
+            severity: warning
+          annotations:
+            summary: No pod reports a proven backup
+        {{- end }}
+        {{- end }}
+        {{- if gt (int .Values.recallSeconds) 0 }}
+        - alert: GrauriRecallLow
+          expr: sum by (collection) (increase(grauri_recall_found_total{{ $of }}[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total{{ $of }}[1d]))
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: Searches in {{ "{{ $labels.collection }}" }} find less than 95 %
+        {{- end }}
+        - alert: GrauriDiskNearlyFull
+          expr: min(grauri_disk_free_bytes{{ $of }}) < 3 * max(grauri_disk_reserve_bytes{{ $of }})
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: The volume is nearly full
+        - alert: GrauriMemoryNearlyFull
+          expr: grauri_memory_used_bytes{{ $of }} > grauri_memory_limit_bytes{{ $of }} - 1.2 * grauri_memory_reserve_bytes{{ $of }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Memory is nearly full on {{ "{{ $labels.pod }}" }}
+        {{- end }}

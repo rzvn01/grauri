@@ -161,7 +161,7 @@ pub struct Backup {
     pub(crate) wanted: AtomicBool,
     pub(crate) progress: Mutex<trail::Progress>,
     pub(crate) runtime: tokio::runtime::Handle,
-    /// Unix time of the newest good backup, 0 if unknown.
+    /// Unix time of the newest good backup, 0 if unknown, 1 if the bucket has none.
     pub last: AtomicI64,
     pub failures: AtomicU64,
     /// Bytes of the newest backup, and what it had to upload.
@@ -892,6 +892,9 @@ impl Backup {
                 let Some(db) = db.upgrade() else { return };
                 wait = Duration::from_secs(20);
                 if !db.still_leads() {
+                    // Both are read from the bucket again, with what the next leader has proven.
+                    // `checked` comes last: 0 there means that the bucket has to be asked.
+                    me.proven.store(0, Ordering::Relaxed);
                     me.checked.store(0, Ordering::Relaxed);
                     continue;
                 }

@@ -18,7 +18,7 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 - A dashboard in the browser with users, roles and API keys, at `/dashboard`
 - TLS, a second API key that can only read, tokens with rights for single collections, snapshots and Prometheus metrics
 
-Every pod serves all data; collections are not split across pods. Vectors and payloads are in memory, or [in files](docs/technical.md#vectors-on-disk) with short codes in memory.
+Every pod of an installation serves all of its data. A collection with a `shard_number` can be divided over [several installations](docs/technical.md#collections-over-several-machines). Vectors and payloads are in memory, or [in files](docs/technical.md#vectors-on-disk) with short codes in memory.
 
 ## Try it
 
@@ -41,7 +41,10 @@ This setup has no API key, so keep it on your own computer.
 
 ## Install
 
-- Kubernetes: `helm install grauri charts/grauri` starts two pods on a shared (ReadWriteMany) volume. With `--set storage.perPod=true,replicas=3,existingSecret=grauri-keys`, three pods have a volume each, on any storage; make the secret first, with an entry `api-key`. Options are in [values.yaml](charts/grauri/values.yaml)
+- Kubernetes: `helm install grauri charts/grauri --wait` starts two pods on one shared volume. Several pods need storage that several nodes can mount at the same time (ReadWriteMany, for example NFS); on other storage, add `--set replicas=1`. With `--wait`, helm says so if the pods do not get ready, for example because the volume cannot be mounted
+- With `--set storage.perPod=true,replicas=3,existingSecret=grauri-keys`, three pods have a volume each, on any storage; make the secret first, with an entry `api-key`. Options are in [values.yaml](charts/grauri/values.yaml)
+- Without `existingSecret`, the chart makes an API key. It is in the secret with the name of the release, in the entry `api-key`: `kubectl get secret grauri -o jsonpath='{.data.api-key}' | base64 -d`. `helm install` prints this command at the end
+- The documentation is at [grauri.com](https://grauri.com)
 - [All settings](docs/settings.md)
 - [What works and what differs from Qdrant](docs/compatibility.md)
 - [Technical notes](docs/technical.md): storage, memory, backups and limits

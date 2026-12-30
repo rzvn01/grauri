@@ -59,6 +59,23 @@ impl Access {
         }
     }
 
+    /// Who asks, for the log. Never a key or a part of one.
+    pub fn account(&self) -> String {
+        match self {
+            Access::Person(p) if !p.username.is_empty() => format!("user {:?}", p.username),
+            Access::Token(t) if !t.name().is_empty() => format!("key {:?}", t.name()),
+            Access::Token(_) => "token".into(),
+            _ => "API key".into(),
+        }
+    }
+
+    /// Writes one line to the log if the request deletes or restores something.
+    pub fn note(&self, db: &Db, method: &str, path: &[&str], body: &serde_json::Value) {
+        if let Some(what) = notable(db, method, path, body) {
+            println!("{}: asked to {what}", self.account());
+        }
+    }
+
     /// Checks one request, wherever it came from. See `Token::allow`.
     pub fn allow(
         &self,
@@ -151,6 +168,41 @@ pub fn cookie_of<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&
     let all = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok());
     let mut parts = all.flat_map(|v| v.split(';')).filter_map(|p| p.trim().split_once('='));
     parts.find(|(k, _)| *k == name).map(|(_, v)| v)
+}
+
+/// What a request deletes or restores. Names are written with quotes, because they can contain
+/// anything. The address of a snapshot is left out: there can be a password in it.
+fn notable(db: &Db, method: &str, path: &[&str], body: &serde_json::Value) -> Option<String> {
+    let text = |k: &str| body[k].as_str();
+    let meant = |c: Option<&str>| c.map_or("everything".into(), |c| format!("the collection {c:?}"));
+    Some(match (method, path) {
+        ("DELETE", ["collections", c]) => {
+            db.names().iter().find(|n| n == c)?;
+            format!("delete {}", meant(Some(c)))
+        }
+        // By its name, because the id is the beginning of the key.
+        ("DELETE", ["keys", id]) => format!("delete the key {:?}", db.accounts.read().keys.get(*id)?.name),
+        ("POST", ["users"]) if body["action"] == "delete" => {
+            let name = text("username")?.trim().to_lowercase();
+            db.accounts.read().users.get(&name)?;
+            format!("delete the user {name:?}")
+        }
+        ("POST", ["backups", "restore"]) => {
+            let mut what = format!("restore {}", meant(text("collection")));
+            for (k, word) in [("backup", "from the backup"), ("time", "from the time"), ("as", "as")] {
+                text(k).iter().for_each(|v| what += &format!(" {word} {v:?}"));
+            }
+            what
+        }
+        ("PUT", ["snapshots", "recover"]) | ("POST", ["snapshots", "upload"]) => {
+            format!("restore {} from a snapshot", meant(None))
+        }
+        ("PUT", ["collections", c, "snapshots", "recover"])
+        | ("POST", ["collections", c, "snapshots", "upload"]) => {
+            format!("restore {} from a snapshot", meant(Some(c)))
+        }
+        _ => return None,
+    })
 }
 
 /// Requests that only read are small. Their JSON needs many times its size in memory.
@@ -431,9 +483,76 @@ impl AsyncWrite for Either {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     fn parts(path: &str) -> Vec<&str> {
         path.trim_matches('/').split('/').collect()
+    }
+
+    #[test]
+    fn the_log_names_who_deletes_and_restores_but_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.create("docs", json!({"vectors": {"size": 1, "distance": "Dot"}})).unwrap();
+        let ask = json!({"action": "create", "username": "Anna", "role": "admin"});
+        db.change_accounts(|a| a.change_user(&ask, "")).unwrap();
+        let ask = json!({"name": "old\napp", "role": "editor"});
+        let told = db.change_accounts(|a| a.create_key(&ask, "anna")).unwrap();
+        let (id, key) = (told["id"].as_str().unwrap(), told["key"].as_str().unwrap());
+
+        let keys = Keys { full: Some("the main one".into()), read_only: None, tokens: true };
+        let given = |k: &str| {
+            let head = [("api-key".parse().unwrap(), k.parse().unwrap())];
+            keys.check(&db, &head.into_iter().collect()).account()
+        };
+        assert_eq!((given(key), given("the main one")), (r#"key "old\napp""#.into(), "API key".into()));
+        let rights = Arc::new(Token::of(accounts::Role::Admin, None));
+        assert_eq!(Access::Token(rights.clone()).account(), "token");
+        // Somebody who signed in with the API key has no user name.
+        for (name, want) in [("anna", "user \"anna\""), ("", "API key")] {
+            let person = Person {
+                username: name.into(),
+                name: "Anna".into(),
+                role: accounts::Role::Admin,
+                collections: None,
+                must_change: false,
+                company: false,
+                rights: rights.clone(),
+            };
+            assert_eq!(Access::Person(Arc::new(person)).account(), want);
+        }
+
+        let user = |action: &str, name: &str| json!({"action": action, "username": name});
+        let old = json!({"backup": "latest", "collection": "docs", "as": "docs-old"});
+        let time = json!({"time": "2026-01-31T10:00:00Z"});
+        let place = json!({"location": "https://me:secret@example.com/x"});
+        let (own, one) = (format!("keys/{id}"), r#"restore the collection "docs" from a snapshot"#);
+        for (m, p, body, want) in [
+            ("DELETE", "collections/docs", Value::Null, r#"delete the collection "docs""#),
+            ("DELETE", "collections/other", Value::Null, ""),
+            ("DELETE", "collections/docs/index/x", Value::Null, ""),
+            ("GET", "collections/docs", Value::Null, ""),
+            ("DELETE", &own[..], Value::Null, r#"delete the key "old\napp""#),
+            ("DELETE", "keys/other", Value::Null, ""),
+            ("POST", "users", user("delete", " ANNA"), r#"delete the user "anna""#),
+            ("POST", "users", user("delete", "bea"), ""),
+            ("POST", "users", user("reset", "anna"), ""),
+            ("POST", "backups/restore/preview", old.clone(), ""),
+            (
+                "POST",
+                "backups/restore",
+                old,
+                r#"restore the collection "docs" from the backup "latest" as "docs-old""#,
+            ),
+            ("POST", "backups/restore", time, r#"restore everything from the time "2026-01-31T10:00:00Z""#),
+            ("PUT", "snapshots/recover", place.clone(), "restore everything from a snapshot"),
+            ("PUT", "collections/docs/snapshots/recover", place, one),
+            ("POST", "collections/docs/snapshots/upload", Value::Null, one),
+            ("DELETE", "collections/docs/snapshots/upload", Value::Null, ""),
+        ] {
+            let found = notable(&db, m, &parts(p), &body);
+            assert_eq!(found.as_deref().unwrap_or_default(), want, "{m} {p} {body}");
+        }
     }
 
     #[test]

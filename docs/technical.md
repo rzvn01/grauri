@@ -111,9 +111,9 @@ A pod that was away for so long that the common log does not reach back gets eve
 
 - With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead. 5 means that the part that follows the leader and takes over had a fault: such an instance ends, so that it is started again, instead of answering with old data.
-- `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
+- `/readyz` answers `ok` when all data is loaded. Alone and on a shared volume, no address answers before that. With a volume for each pod, the addresses answer as soon as the own volume is read, because the pods need each other to begin: until a pod has what the others wrote meanwhile, `/readyz` answers 503 and searches go to the leader. So searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
-- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), the same for memory as `grauri_memory_used_bytes`, `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total`, with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
+- `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), the same for memory as `grauri_memory_used_bytes`, `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`, `grauri_leader` (1 on the leader), with a volume for each pod `grauri_group_voters`, `grauri_group_learners` (pods that have no vote yet) and `grauri_group_term` (rises with every vote for a leader), `grauri_parts` (parts of divided collections that are here), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total` (the two times are missing until the leader knows them, see [Alerts](#alerts)), with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
 
 ## Memory
 
@@ -323,7 +323,7 @@ The dashboard does the same under **Backups**: it lists the backups with the res
 
 To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
 
-Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example with the alert `time() - max(grauri_backup_last_success_timestamp_seconds) > 2 * 86400`.
+Watch `grauri_backup_last_success_timestamp_seconds` on the leader. [Alerts](#alerts) has the rules for it.
 
 ### Checks
 
@@ -341,7 +341,7 @@ A check that could not be finished, for example because the storage did not answ
 
 The running data is not changed or locked. The check works through the files as a stream, with a few MB of memory for each segment, in a thread with low priority. It does not start without room for the backup in addition to the reserve of the disk, and stops if others use that room up. Its files are removed at the end, or at the next start after a crash.
 
-Alert on `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400`.
+The time of the last proof is `grauri_backup_check_last_success_timestamp_seconds`. [Alerts](#alerts) has the rules for it.
 
 ### Restoring a chosen time
 
@@ -489,14 +489,24 @@ The first sign-in uses the API key of the server. Then add users: each gets a ro
 
 ## Alerts
 
-With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These are worth an alert:
+With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `prometheusRule.enabled` in addition, the chart installs these rules for the Prometheus Operator. A rule fires when its expression has been true for the whole waiting time:
 
-| Problem | Expression |
-| --- | --- |
-| No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
-| A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
-| The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
-| Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |
-| No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400` |
-| The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |
-| Memory is nearly full on a pod | `grauri_memory_used_bytes > grauri_memory_limit_bytes - 1.2 * grauri_memory_reserve_bytes` |
+| Alert | Problem | Expression | Waiting time |
+| --- | --- | --- | --- |
+| `GrauriNoLeader` | No pod leads, so nothing can be written | `(max(grauri_leader) or vector(0)) < 1` | 2 minutes |
+| `GrauriPodMissing` | A pod is missing or does not answer | `(sum(up{job="grauri"}) or vector(0)) < 2` | 10 minutes |
+| `GrauriBackupTooOld` | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` | 15 minutes |
+| `GrauriBackupUnknown` | No pod reports a backup | `absent(grauri_backup_last_success_timestamp_seconds)` | 6 hours |
+| `GrauriBackupNotProven` | No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 691200` | 15 minutes |
+| `GrauriProofUnknown` | No pod reports a proven backup | `absent(grauri_backup_check_last_success_timestamp_seconds)` | 1 day |
+| `GrauriRecallLow` | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` | 1 hour |
+| `GrauriDiskNearlyFull` | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` | 10 minutes |
+| `GrauriMemoryNearlyFull` | Memory is nearly full on a pod | `grauri_memory_used_bytes > grauri_memory_limit_bytes - 1.2 * grauri_memory_reserve_bytes` | 10 minutes |
+
+These are the rules of a release `grauri` with the default settings. The chart fits them to the installation:
+
+- Every metric gets `{job="<release>",namespace="<namespace>"}`, so that several installations in one Prometheus stay apart. The ServiceMonitor gives the metrics the name of the service as `job`. If your Prometheus reads the pods in another way, use the same name there.
+- `GrauriPodMissing` compares with `replicas`: `sum(up)` counts the pods that answer Prometheus. When no pod is up, there is nothing to count, and `or vector(0)` puts 0 there. So this rule and `GrauriNoLeader` fire then as well.
+- `GrauriNoLeader` is there with more than one pod, the four rules about backups with `backup.url`, the two about proofs only if `backup.checkHours` is not 0, and `GrauriRecallLow` if `recallSeconds` is not 0.
+- A backup may be late by a quarter of `backup.hours`, at most by six hours: 108000 seconds are 24 hours and six more. A proof may be late by a day: 691200 seconds are the 168 hours of `backup.checkHours` and 24 more.
+- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket within a minute. If a backup is due then, it makes that one before it asks for the last proof. A bucket without a backup, or without a proven one, has no time. The rules about the age say nothing while the time is missing, so `GrauriBackupUnknown` and `GrauriProofUnknown` fire if it stays missing for as long as a backup or a proof may be late.

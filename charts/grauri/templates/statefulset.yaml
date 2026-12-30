@@ -220,7 +220,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          # The ports open once all data is loaded.
+          # The ports open once all data is loaded, with storage.perPod once the own volume is read.
           startupProbe:
             httpGet:
               # Of pods with their own volumes, one alone waits for the others. A restart would not help.

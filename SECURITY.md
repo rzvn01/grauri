@@ -21,6 +21,7 @@ Readers and editors can be limited to some collections. They then see nothing of
 - A session ends after 12 hours, and at once when the person signs out, the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
 - Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.
+- The log of the leader has a line for every request to delete a collection, a user or a key, or to restore something, with the account that sent it: `user "anna": asked to delete the collection "docs"`. Of a key it shows the name, `token` is a [token](#tokens), and `API key` is the key of the server, or anybody where there is none.
 
 ## Accounts of a company
 
@@ -97,6 +98,6 @@ Other connections are only encrypted with a certificate of your own (`tlsSecret`
 
 ## Limits
 
-These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds. An answer that nobody reads for 30 seconds is dropped, and all answers that are made or sent together may take about 450 MB. Large answers are refused earlier when the server is close to its [memory limit](docs/technical.md#when-memory-is-short).
+These limits apply to every key, so that no reader can use up the server: requests that only read may have 8 MB, run for 30 seconds and get an answer of up to 192 MB in memory, one distance matrix 2,000 points, one search 64 texts for models, and 16 snapshots can be downloaded at once. Stored JSON has at most 100 levels. Clients that send nothing are disconnected after 20 seconds. An answer that nobody reads for 30 seconds is dropped. Large answers that are made or sent at the same time may take 256 MB together, and one of them up to 192 MB more, so that they cannot all refuse each other. They are refused earlier when the server is close to its [memory limit](docs/technical.md#when-memory-is-short).
 
 A key that may write can still fill the memory and the disk with data. New data is refused then before the server stops, but for everybody, so give such a key only to applications you trust. Without an API key, everyone who reaches the server has full access; requests that a browser sends for other websites are refused.

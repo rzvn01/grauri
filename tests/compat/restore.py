@@ -701,8 +701,11 @@ def schedule():
     """The leader checks by itself, and a new one remembers that."""
     data = server(0, "schedule", GRAURI_BACKUP_CHECK_HOURS="1")
     create(0, "docs")
+    # A time that the leader does not know is missing, and never 0 or 1.
+    real = lambda: all(metric(0, f"backup_{n}last_success_timestamp_seconds") not in (0, 1) for n in ("", "check_"))
     end = time.time() + 90
     while not metric(0, "backup_check_last_success_timestamp_seconds"):
+        assert real(), "a time was exported before it was known"
         assert time.time() < end, "no check was made"
         time.sleep(0.5)
     first = metric(0, "backup_check_last_success_timestamp_seconds")
@@ -710,6 +713,7 @@ def schedule():
     server(0, "schedule", data, GRAURI_BACKUP_CHECK_HOURS="1")
     end = time.time() + 60
     while not metric(0, "backup_check_last_success_timestamp_seconds"):
+        assert real(), "a time was exported before it was known"
         assert time.time() < end, "the last check was forgotten"
         time.sleep(0.5)
     assert abs(metric(0, "backup_check_last_success_timestamp_seconds") - first) <= 2, "it was checked again"

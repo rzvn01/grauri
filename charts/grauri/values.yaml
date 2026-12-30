@@ -77,6 +77,13 @@ serviceMonitor:
   insecureSkipVerify: false
   # Labels that your Prometheus looks for.
   labels: {}
+# Alert rules for the Prometheus Operator: no leader, a missing pod, old or unproven backups, low
+# accuracy, a full volume and full memory. They are listed under "Alerts" in docs/technical.md. They
+# look for the metrics that serviceMonitor.enabled brings, with the name of the release as job.
+prometheusRule:
+  enabled: false
+  # Labels that your Prometheus looks for.
+  labels: {}
 # Embedding models that turn texts into vectors in the server. The claim holds one folder per model.
 # Every pod loads the models it uses, so raise the memory limit by about twice the size of the model.
 models:
