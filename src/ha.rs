@@ -14,6 +14,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const BEAT: Duration = Duration::from_millis(400);
+/// Before the data is loaded again after an error. Every try can read all of it, also while the
+/// leader writes to the same storage, so the pause grows while they fail.
+const PAUSE: Duration = Duration::from_millis(300);
+const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
 pub struct Settings {
     /// Where other instances reach this one, REST and gRPC.
@@ -63,6 +67,12 @@ pub struct Ha {
 pub enum Term {
     Shared { dir: PathBuf, token: String, status: Arc<Status> },
     Group(Arc<Turn>),
+}
+
+/// Waits before the next try to load, and longer before the one after it.
+fn pause(time: &mut Duration) {
+    std::thread::sleep(*time);
+    *time = LONGEST_PAUSE.min(*time * 2);
 }
 
 /// The place in the common log of a group.
@@ -151,6 +161,7 @@ impl Ha {
         }
         let mut follower = None;
         let mut told = false;
+        let mut time = PAUSE;
         loop {
             let current = match follower.take() {
                 Some(f) => Ok(f),
@@ -161,6 +172,7 @@ impl Ha {
             };
             let next = match current {
                 Ok(f) => {
+                    time = PAUSE;
                     {
                         let mut s = self.state.lock();
                         s.at = f.position();
@@ -174,7 +186,7 @@ impl Ha {
                 Err(Some(e)) => {
                     // Files can vanish while they are read; the next try finds newer ones.
                     eprintln!("standby: {e}; trying again");
-                    std::thread::sleep(Duration::from_millis(300));
+                    pause(&mut time);
                     continue;
                 }
                 // Nobody has used this directory, or its first leader died early.
@@ -385,16 +397,18 @@ impl Ha {
         let _ = ready.send(());
         db.clean_files();
         let (mut seen, mut tidied) = (0, Instant::now());
+        let mut time = PAUSE;
         loop {
             let mut f = match follower.take().map_or_else(|| self.load(db), Ok) {
                 Ok(f) => f,
                 Err(e) => {
                     self.state.lock().ready = false;
                     eprintln!("loading: {}; trying again", e.map_or("no data".into(), |e| e.to_string()));
-                    std::thread::sleep(Duration::from_millis(300));
+                    pause(&mut time);
                     continue;
                 }
             };
+            time = PAUSE;
             loop {
                 if let Some(e) = group.broken() {
                     stop("the group has ended here", &e);

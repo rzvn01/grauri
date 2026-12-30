@@ -13,7 +13,8 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
             steps of that change
   again     the leader is alone for a while, but nobody else can lead: it goes on in the same
             time of leading, with changes that nobody got an answer for
-  two       kill two at once: nobody may acknowledge anything until one is back
+  two       kill two at once: nobody may acknowledge anything until one is back, and the one that
+            is left goes on answering searches, whether it led or not
   all       kill all at once and start them with another API key
   crash     let one end by itself in the middle of writing a file, each time at the next step; a step
             that was tried and never came up is a failure at the end
@@ -282,6 +283,23 @@ def silence():
     assert not late and len(gone) == deleted, f"writers {late} got an answer without a majority, and so did {len(gone) - deleted} that deleted"
 
 
+def searches(n, role, patience=10):
+    """The only one of three that is left answers from what it has."""
+    until, floor = time.time() + patience, list(acked)
+    while True:
+        try:
+            ready(n, 1)
+            found = call(n, "POST", C + "/points/search", {"vector": [1, 1], "limit": 1000, "with_payload": True}, timeout=5)
+            break
+        except (OSError, AssertionError) as e:
+            assert time.time() < until, f"server {n}, which {role} and is alone, answers no search: {e}"
+            time.sleep(0.1)
+    has = {p["id"]: p["payload"]["n"] for p in found}
+    less = [(t, has.get(t * 100, 0), floor[t]) for t in range(WRITERS) if has.get(t * 100, 0) < floor[t]]
+    # One that followed can be a little behind.
+    assert found and (role != "led" or not less), f"server {n}, which {role} and is alone, has less than it acknowledged (writer, has, acknowledged): {less}"
+
+
 STRANGER = r'''
 import socket, sys, threading
 def read(c, port):
@@ -466,10 +484,12 @@ def carry_out(fault):
             start(n)
             ready(n)
     elif kind == "two":
-        both = R.sample(NODES, 2)
+        left = first if rounds["two"] % 2 == 0 else R.choice(others)
+        both = R.sample([n for n in NODES if n != left], 2)
         [end(n, signal.SIGKILL) for n in both]
         time.sleep(2.5)
         silence()
+        searches(left, "led" if left == first else "followed")
         start(both[0])
         leader()
         time.sleep(R.uniform(0, 1))

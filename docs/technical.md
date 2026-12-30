@@ -31,7 +31,7 @@ Several instances use the same directory. One leads, the others are standbys.
 - A standby sends writes to the leader and passes the answer on. Clients can use any instance.
 - The leader writes a sign of life to the file `LEADER` twice a second. After `GRAURI_TAKEOVER_SECONDS` without one, a standby takes over. It reads the rest of the log, so every acknowledged write is there.
 - A leader that is told to stop hands over at once.
-- A standby that finds something in the log that it cannot read, for example because the leader is of a newer version, loads its data again. As long as that fails too, it is not ready and does not take over.
+- A standby that finds something in the log that it cannot read, for example because the leader is of a newer version, loads its data again. As long as that fails too, it is not ready and does not take over. It tries again after pauses that grow to 10 seconds.
 - The sign of life is only a hint. Who may write is decided by the manifest and `OWNER`, so a leader that was frozen or cut off cannot have a write acknowledged after it was replaced. It checks this before every answer to a write.
 
 Reads on a standby can be slightly behind. After a write, the instance that passed on its answer does not show older data: until its own copy has caught up, it sends reads to the leader. Add `consistency=all` to a REST request to have the leader answer.
@@ -436,7 +436,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/cells/faults.py` | Collections in several cells: leaders are killed or frozen, a cell is away, changes arrive late, collections are made and deleted meanwhile. No acknowledged write may be missing, and nothing that was deleted may come back |
 | `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, snapshots of divided collections, also while clients write or a cell is away, and backups of all cells restored into new servers: every write must be there as a whole or not at all, and without one of the cells there is no such backup |
-| `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
+| `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, no server may show an older value after a newer one, and the last of three still answers searches |
 | `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
 | `tests/compat/company.py` | Sign-in through a provider that also cheats |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
