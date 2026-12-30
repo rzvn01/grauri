@@ -370,7 +370,7 @@ fn from_vector(v: Vector) -> Result<Json, Status> {
         // Older clients.
         None => match (v.indices, v.vectors_count) {
             (Some(i), _) => json!({"indices": i.data, "values": v.data}),
-            (None, Some(n)) if n > 0 && v.data.len().is_multiple_of(n as usize) => {
+            (None, Some(n)) if n > 0 && !v.data.is_empty() && v.data.len().is_multiple_of(n as usize) => {
                 json!(v.data.chunks(v.data.len() / n as usize).collect::<Vec<_>>())
             }
             _ => json!(v.data),
@@ -1812,5 +1812,14 @@ mod tests {
         assert!(!repeats("/qdrant.Points/UpdateBatch", &batch(vec![put, set])));
         // Searches always do.
         assert!(rest("POST", "collections/c/points/query", json!({})));
+    }
+
+    /// A count without any numbers came from a client and must not end the request.
+    #[test]
+    fn an_older_vector_without_numbers_is_an_empty_vector() {
+        let v = Vector { vectors_count: Some(1), ..Vector::default() };
+        assert_eq!(from_vector(v).unwrap(), json!([]));
+        let v = Vector { data: vec![1.0, 2.0, 3.0, 4.0], vectors_count: Some(2), ..Vector::default() };
+        assert_eq!(from_vector(v).unwrap(), json!([[1.0, 2.0], [3.0, 4.0]]));
     }
 }
