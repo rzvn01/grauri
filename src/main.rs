@@ -798,6 +798,12 @@ fn metrics(app: &App) -> String {
             if name.starts_with("backup_log") && !b.copies_logs() {
                 continue;
             }
+            // A new leader knows the last backup and the last proof only after it has asked the
+            // bucket: 0 is no answer yet, and 1 a bucket without a backup.
+            let asked = !name.starts_with("backup_log") && name.ends_with("timestamp_seconds");
+            if asked && v <= 1 {
+                continue;
+            }
             out += &format!("# TYPE grauri_{name} {kind}\ngrauri_{name} {v}\n");
         }
     }

@@ -67,6 +67,11 @@
       "additionalProperties": false,
       "properties": {"enabled": {"type": "boolean"}, "keyName": {"type": "string"}, "serverName": {"type": "string"}, "insecureSkipVerify": {"type": "boolean"}, "labels": {"type": "object"}}
     },
+    "prometheusRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}, "labels": {"type": "object"}}
+    },
     "models": {
       "type": "object",
       "additionalProperties": false,

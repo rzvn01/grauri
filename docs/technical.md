@@ -323,7 +323,7 @@ The dashboard does the same under **Backups**: it lists the backups with the res
 
 To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
 
-Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example with the alert `time() - max(grauri_backup_last_success_timestamp_seconds) > 2 * 86400`.
+Watch `grauri_backup_last_success_timestamp_seconds` on the leader. [Alerts](#alerts) has the rules for it.
 
 ### Checks
 
@@ -341,7 +341,7 @@ A check that could not be finished, for example because the storage did not answ
 
 The running data is not changed or locked. The check works through the files as a stream, with a few MB of memory for each segment, in a thread with low priority. It does not start without room for the backup in addition to the reserve of the disk, and stops if others use that room up. Its files are removed at the end, or at the next start after a crash.
 
-Alert on `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400`.
+The time of the last proof is `grauri_backup_check_last_success_timestamp_seconds`. [Alerts](#alerts) has the rules for it.
 
 ### Restoring a chosen time
 
@@ -489,14 +489,24 @@ The first sign-in uses the API key of the server. Then add users: each gets a ro
 
 ## Alerts
 
-With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These are worth an alert:
+With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `prometheusRule.enabled` in addition, the chart installs these rules for the Prometheus Operator. A rule fires when its expression has been true for the whole waiting time:
 
-| Problem | Expression |
-| --- | --- |
-| No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
-| A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
-| The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
-| Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |
-| No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 8 * 86400` |
-| The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` |
-| Memory is nearly full on a pod | `grauri_memory_used_bytes > grauri_memory_limit_bytes - 1.2 * grauri_memory_reserve_bytes` |
+| Alert | Problem | Expression | Waiting time |
+| --- | --- | --- | --- |
+| `GrauriNoLeader` | No pod leads, so nothing can be written | `max(grauri_leader) < 1` | 2 minutes |
+| `GrauriPodMissing` | A pod is missing or does not answer | `(sum(up{job="grauri"}) or vector(0)) < 2` | 10 minutes |
+| `GrauriBackupTooOld` | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` | 15 minutes |
+| `GrauriBackupUnknown` | No pod reports a backup | `absent(grauri_backup_last_success_timestamp_seconds)` | 6 hours |
+| `GrauriBackupNotProven` | No backup was proven lately | `time() - max(grauri_backup_check_last_success_timestamp_seconds) > 691200` | 15 minutes |
+| `GrauriProofUnknown` | No pod reports a proven backup | `absent(grauri_backup_check_last_success_timestamp_seconds)` | 1 day |
+| `GrauriRecallLow` | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` | 1 hour |
+| `GrauriDiskNearlyFull` | The volume is nearly full | `min(grauri_disk_free_bytes) < 3 * max(grauri_disk_reserve_bytes)` | 10 minutes |
+| `GrauriMemoryNearlyFull` | Memory is nearly full on a pod | `grauri_memory_used_bytes > grauri_memory_limit_bytes - 1.2 * grauri_memory_reserve_bytes` | 10 minutes |
+
+These are the rules of a release `grauri` with the default settings. The chart fits them to the installation:
+
+- Every metric gets `{job="<release>",namespace="<namespace>"}`, so that several installations in one Prometheus stay apart. The ServiceMonitor gives the metrics the name of the service as `job`.
+- `GrauriPodMissing` compares with `replicas`. `sum(up)` counts the pods that answer Prometheus. If none is left, there is nothing to count, and `or vector(0)` puts 0 there.
+- `GrauriNoLeader` is there with more than one pod, the four rules about backups with `backup.url`, the two about proofs only if `backup.checkHours` is not 0, and `GrauriRecallLow` if `recallSeconds` is not 0.
+- A backup may be late by a quarter of `backup.hours`, at most by six hours: 108000 seconds are 24 hours and six more. A proof may be late by a day: 691200 seconds are the 168 hours of `backup.checkHours` and 24 more.
+- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket, within a minute if no backup is due and otherwise after that backup. A bucket without a backup, or without a proven one, has no time. The rules about the age say nothing while the time is missing, so `GrauriBackupUnknown` and `GrauriProofUnknown` fire if it stays missing for as long as a backup or a proof may be late.

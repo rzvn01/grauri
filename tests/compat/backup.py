@@ -42,7 +42,7 @@ def ask(port, path="", **body):
 
 def metric(port, name):
     text = requests.get(f"http://127.0.0.1:{port}/metrics").text
-    return next(int(l.split()[1]) for l in text.splitlines() if l.startswith(f"grauri_backup_{name} "))
+    return next((int(l.split()[1]) for l in text.splitlines() if l.startswith(f"grauri_backup_{name} ")), None)
 
 
 def keys(prefix=""):
@@ -124,7 +124,9 @@ stop.set()
 t.join()
 server(7810)
 n = wait(7810)
-assert metric(7810, "last_success_timestamp_seconds") == 0 or True
+# A new leader has no time of the last backup until it has asked the bucket.
+known = metric(7810, "last_success_timestamp_seconds")
+assert known is None or time.time() - known < 600, known
 for name, low, high in moments:
     for x in "ab":
         assert ask(7810, "/restore", backup=name, collection=x, replace=True)[0] == 200
