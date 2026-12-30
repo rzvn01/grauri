@@ -421,7 +421,8 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         "/healthz" | "/livez" | "/readyz" => return "ok".into_response(),
         "/" => {
-            let v = json!({"title": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
+            let (version, build) = (api::API_LEVEL, env!("CARGO_PKG_VERSION"));
+            let v = json!({"title": "grauri", "version": version, "build": build, "commit": api::COMMIT});
             return reply(StatusCode::OK, &v);
         }
         p if p == "/dashboard" || p.starts_with("/dashboard/") => return page(p),
@@ -898,6 +899,7 @@ async fn run() {
         },
         Some(_) => fail(copy::USAGE, 2),
     }
+    println!("grauri {}, commit {}", env!("CARGO_PKG_VERSION"), api::COMMIT);
     if let Err(e) = parts::setting() {
         fail(e, 2);
     }

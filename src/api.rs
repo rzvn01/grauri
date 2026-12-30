@@ -14,6 +14,9 @@ use serde_json::{json, Map, Value};
 /// REST version this server follows. Clients compare it with their own.
 pub const API_LEVEL: &str = "1.20.0";
 
+/// Commit of the sources this program was built from, or "unknown".
+pub const COMMIT: &str = env!("GRAURI_COMMIT");
+
 fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
 }

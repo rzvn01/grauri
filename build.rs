@@ -30,8 +30,33 @@ fn pages() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Names the commit of the sources: `GRAURI_COMMIT`, or what git says where a `.git` is, or "unknown".
+fn commit() -> String {
+    println!("cargo::rerun-if-env-changed=GRAURI_COMMIT");
+    let given = std::env::var("GRAURI_COMMIT").unwrap_or_default();
+    if let Some(name) = given.split_whitespace().next() {
+        return name.to_string();
+    }
+    if !Path::new(".git").exists() {
+        return "unknown".into();
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    // The head and its record change with every commit and with every change of the branch.
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]).filter(|p| Path::new(p).exists()) {
+            println!("cargo::rerun-if-changed={path}");
+        }
+    }
+    git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     pages()?;
+    println!("cargo::rustc-env=GRAURI_COMMIT={}", commit());
     println!("cargo::rerun-if-changed=proto");
     let files =
         ["collections_service.proto", "points_service.proto", "snapshots_service.proto", "health.proto"];
