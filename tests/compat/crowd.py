@@ -8,6 +8,8 @@ second way starts two servers on one directory, behind an address that leads eve
 to a server that is ready. It stops the leader after 10 seconds and then every 20 to 40 seconds,
 in turn with SIGTERM, with SIGKILL, and with SIGSTOP for longer than a takeover takes, and lets it
 run again. Each stop gets a line; "taken_over" says whether the other server led by then.
+SEED=<number> makes the changes of an earlier run again, but not at the same moments. The first
+line names the number.
 
 Every writer owns 1000 ids and knows exactly what they must show. It upserts 1, 10, 100 or 500
 points, changes payloads by id and deletes by id; a change without an answer is sent again until
@@ -40,6 +42,8 @@ A failed change that took longer than two seconds gets a line that says where it
 What this test cannot show:
   - a wrong state that its writer replaced before anybody read it
   - points that a search should have found and did not, and wrong scores
+  - that a shared point lost its newest acknowledged value, if it shows the last one of another
+    writer and all pods agree
   - faults that need a network file system, a cut network, a full disk or several cells: the
     servers of the second way share a directory of one machine
   - which stop caused what in Kubernetes: there it sees only the outages
