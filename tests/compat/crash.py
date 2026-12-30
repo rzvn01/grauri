@@ -15,8 +15,8 @@ env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}", GRAU
 acked, sent, rounds, end = [0] * T, [0] * T, 0, time.time() + SECONDS
 # Deletes that were sent, and those that were also acknowledged.
 tried, gone = [set() for _ in range(T)], [set() for _ in range(T)]
-# Acknowledged rounds of each writer, writes that the server refused, and acknowledged changes that are gone.
-done, refused, lost = [0] * T, [], 0
+# Acknowledged rounds of each writer, writes that failed before the kill, and acknowledged changes that are gone.
+done, refused, lost, killed = [0] * T, [], 0, False
 
 
 def forward():
@@ -72,19 +72,22 @@ def write(c, t):
             gone[t] |= old
             acked[t] = n
             done[t] += 1
-    except ResponseHandlingException:
-        pass  # The server was killed.
     except Exception as e:
-        refused.append(f"{type(e).__name__}: {e}"[:300])
+        # The kill ends all writes. Before it none may fail, but the tunnel to a pod may break.
+        if not killed and not (BIN == "kube" and isinstance(e, ResponseHandlingException)):
+            refused.append(f"{type(e).__name__}: {e}"[:300])
 
 
 p, c = start()
 c.delete_collection("crash")
 c.create_collection("crash", vectors_config=m.VectorParams(size=4, distance=m.Distance.DOT))
 while time.time() < end:
+    killed = False
     ts = [threading.Thread(target=write, args=(c, t)) for t in range(T)]
     [t.start() for t in ts]
     time.sleep(random.uniform(0.1, 1.5))
+    assert BIN == "kube" or p.poll() is None, f"the server ended by itself with {p.returncode}"
+    killed = True
     kill(p)
     [t.join() for t in ts]
     p, c = start()
@@ -112,6 +115,8 @@ p.kill()
 print(f"api crash: {rounds} rounds, {sum(done)} acknowledged rounds of changes, {len(refused)} refused, {lost} lost", flush=True)
 if lost:
     raise SystemExit(f"{lost} acknowledged changes were lost")
+if refused:
+    raise SystemExit(f"{len(refused)} writes failed before the server was killed: {refused[:2]}")
 # On average, each writer has to get a round acknowledged before every kill. With fewer, there was little to lose.
 if min(done) < max(rounds, 1):
-    raise SystemExit(f"too few to test anything: the writers got {done} rounds acknowledged, refused: {refused[:2]}")
+    raise SystemExit(f"too few to test anything: the writers got {done} rounds acknowledged")
