@@ -325,6 +325,12 @@ impl Scores {
         out
     }
 
+    /// How many entries all lists have together.
+    #[cfg(test)]
+    pub fn entries(&self) -> usize {
+        self.lists.values().map(Vec::len).sum()
+    }
+
     pub fn add(&mut self, slot: u32, terms: &[String]) {
         if self.slots.len() <= slot as usize {
             self.slots.resize(slot as usize + 1, (0, 0));

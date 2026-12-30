@@ -170,6 +170,11 @@ impl<'a> View<'a> {
         View(&[NULL])
     }
 
+    /// Whether both are the same bytes, and so the same value.
+    pub fn same(self, other: View) -> bool {
+        self.0 == other.0
+    }
+
     pub fn is_null(self) -> bool {
         self.0[0] == NULL
     }

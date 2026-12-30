@@ -144,6 +144,8 @@ pub struct Inner {
     indexes: Indexes,
     /// Slots whose payload was replaced. The indexes still have the old values too.
     replaced: Mask,
+    /// How many times a payload was replaced like that since the indexes were built.
+    stale: usize,
     /// When something in the cache could not be read or written, so that deleted points keep
     /// their room.
     stuck: Option<Instant>,
@@ -151,7 +153,8 @@ pub struct Inner {
 
 /// How to leave out deleted points: the new number of every slot, and what depends on them.
 pub struct Plan {
-    moved: Vec<u32>,
+    /// None if the slots keep their numbers and only the payload indexes are built again.
+    moved: Option<Vec<u32>>,
     vectors: Vec<Tidied>,
     indexes: HashMap<String, FieldIndex>,
 }
@@ -232,6 +235,7 @@ impl Inner {
                 .collect(),
             indexes: Indexes(HashMap::new(), HashMap::new()),
             replaced: Mask::default(),
+            stale: 0,
             stuck: None,
         }
     }
@@ -371,12 +375,47 @@ impl Inner {
     }
 
     fn replace_payload(&mut self, slot: u32, p: Point) {
-        self.unindex(slot);
-        self.replaced.add(slot);
         let raw = pack(&p.payload);
-        self.index(slot, View::new(&raw));
-        let new = self.payloads.put(&raw);
-        self.payloads.free(std::mem::replace(&mut self.slots[slot as usize], new));
+        if self.reindex(slot, &raw) {
+            let new = self.payloads.put(&raw);
+            self.payloads.free(std::mem::replace(&mut self.slots[slot as usize], new));
+        }
+    }
+
+    /// Brings the payload indexes from the stored payload of a slot to a new one. False if
+    /// both are the same, so that nothing has to change.
+    fn reindex(&mut self, slot: u32, raw: &[u8]) -> bool {
+        let Indexes(indexes, fields) = &mut self.indexes;
+        let (place, new) = (self.slots[slot as usize], View::new(raw));
+        // Searches wait while a payload is read from a file. So that is only done for words that
+        // are counted, and to be sure that a payload is the same if it looks like that.
+        let counted = || indexes.values().any(|i| i.scores.is_some());
+        let read = self.payloads.in_memory(place).is_some() || counted() || place.resembles(raw);
+        // The change is stored already, so it cannot fail any more.
+        let old = read.then(|| self.payloads.get(place).map_err(|e| eprintln!("{e}")).ok()).flatten();
+        let old = old.as_ref().map(Packed::view);
+        if old.is_some_and(|old| old.same(new)) {
+            return false;
+        }
+        let mut stale = false;
+        for (path, i) in indexes.iter_mut() {
+            let same = |old: View| {
+                let (old, new) = (old.at(path), new.at(path));
+                old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.same(*b))
+            };
+            // Values that stay are in the index already. Others leave their entries behind.
+            if old.is_some_and(same) {
+                continue;
+            }
+            i.remove(slot, old, path, &fields[path]);
+            i.add(slot, new, path, &fields[path]);
+            stale = true;
+        }
+        if stale {
+            self.replaced.add(slot);
+            self.stale += 1;
+        }
+        true
     }
 
     fn live(&self, slot: u32) -> bool {
@@ -592,15 +631,20 @@ impl Inner {
     }
 
     /// Begins to drop the room of deleted points once they are the majority, or already if
-    /// they are some and memory is short. Nothing changes yet, so searches go on. No point may
-    /// change until `leave_out`.
+    /// they are some and memory is short. Before that, the payload indexes alone are built
+    /// again once a quarter as many payloads as there are points left old values in them.
+    /// Nothing changes yet, so searches go on. No point may change until `leave_out`.
     pub fn plan(&self, short: bool) -> Option<Result<Plan, String>> {
         let (dead, live) = (self.slots.len() - self.ids.len(), self.ids.len());
         // The parts of a collection together keep as many as an undivided one.
         let least = if short { 1000 } else { 5000 } / self.share;
         let few = dead < least || dead < if short { live / 10 } else { live };
-        if few || self.stuck.is_some_and(|at| at.elapsed() < AGAIN) {
+        if self.stuck.is_some_and(|at| at.elapsed() < AGAIN) {
             return None;
+        }
+        if few {
+            let old = self.stale > 0 && self.stale >= live / 4;
+            return old.then(|| self.plan_for(None));
         }
         let mut next = 0;
         let number = |p: &Place| {
@@ -611,23 +655,27 @@ impl Inner {
                 next - 1
             }
         };
-        Some(self.plan_for(self.slots.iter().map(number).collect()))
+        Some(self.plan_for(Some(self.slots.iter().map(number).collect())))
     }
 
-    fn plan_for(&self, moved: Vec<u32>) -> Result<Plan, String> {
+    /// Without new numbers, the vectors stay as they are.
+    fn plan_for(&self, moved: Option<Vec<u32>>) -> Result<Plan, String> {
         let mut vectors = Vec::new();
-        for (name, d) in &self.dense {
-            let tidied = d.tidy(&moved)?;
-            for slot in &tidied.found {
-                let id = self.id(*slot).json();
-                eprintln!("the vector `{name}` of point {id} is damaged in the cache; write the point again or restart the server");
+        if let Some(moved) = &moved {
+            for (name, d) in &self.dense {
+                let tidied = d.tidy(moved)?;
+                for slot in &tidied.found {
+                    let id = self.id(*slot).json();
+                    eprintln!("the vector `{name}` of point {id} is damaged in the cache; write the point again or restart the server");
+                }
+                vectors.push(tidied);
             }
-            vectors.push(tidied);
         }
+        let number = |old: u32| moved.as_ref().map_or(old, |moved| moved[old as usize]);
         let mut indexes = HashMap::new();
         for (path, field) in &self.indexes.1 {
             let (mut index, mut failed) = (FieldIndex::new(field), None);
-            let all = self.places().map(|(old, p)| (p, moved[old as usize]));
+            let all = self.places().map(|(old, p)| (p, number(old)));
             self.payloads.each(all, &mut |slot, raw| match raw {
                 Ok(raw) => index.add(*slot, raw.view(), path, field),
                 Err(e) => failed = Some(e),
@@ -639,18 +687,21 @@ impl Inner {
     }
 
     /// Takes the deleted points out. What is left moves together, and the search index stays.
-    pub fn leave_out(&mut self, plan: Result<Plan, String>) {
+    /// The payload indexes are new, without values of payloads that were replaced. Returns the
+    /// old ones: it takes a while until they are gone, and searches need not wait for that.
+    pub fn leave_out(&mut self, plan: Result<Plan, String>) -> HashMap<String, FieldIndex> {
         let Plan { moved, vectors, indexes } = match plan {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("deleted points keep their room: {e}");
+                eprintln!("deleted points and old values in payload indexes keep their room: {e}");
                 self.stuck = Some(Instant::now());
-                return;
+                return HashMap::new();
             }
         };
         self.stuck = None;
-        self.indexes.0 = indexes;
-        self.replaced = Mask::default();
+        let old = std::mem::replace(&mut self.indexes.0, indexes);
+        (self.replaced, self.stale) = (Mask::default(), 0);
+        let Some(moved) = moved else { return old };
         for (d, v) in self.dense.values_mut().zip(vectors) {
             d.renumber(&moved, v);
         }
@@ -672,7 +723,7 @@ impl Inner {
         self.ids.renumber(&moved);
         keep(&mut self.slots, &moved);
         self.generation += 1;
-        memory::freed();
+        old
     }
 
     /// Bytes that will be needed for what is not done yet: search indexes, and payloads that
@@ -1544,14 +1595,25 @@ impl Inner {
         true
     }
 
+    /// Whether `index_step` has work for graph nodes that are reserved.
+    pub fn index_begun(&self) -> bool {
+        let begun = |d: &Column| d.params.m > 0 && (d.indexed < d.graph.len() || !d.open.is_empty());
+        self.dense.values().any(begun)
+    }
+
+    /// Whether `index_reserve` has graph nodes to reserve.
+    pub fn index_due(&self) -> bool {
+        let (total, share) = (self.slots.len(), self.share);
+        let lacks = |d: &Column| d.params.m > 0 && d.graph.len() < total && due(d, total, share);
+        self.dense.values().any(lacks)
+    }
+
     /// Reserves graph nodes for vectors that are not indexed yet.
     pub fn index_reserve(&mut self) -> bool {
-        let total = self.slots.len();
+        let (total, share) = (self.slots.len(), self.share);
         let mut any = false;
-        // What waits is compared one by one, so it counts for all parts together.
-        let more = INDEX_FROM / 4 / self.share;
         for d in self.dense.values_mut().filter(|d| d.params.m > 0) {
-            if total - d.indexed >= INDEX_FROM || (d.indexed > 0 && total - d.indexed >= more) {
+            if due(d, total, share) {
                 d.graph.grow(total);
                 any = true;
             }
@@ -1769,6 +1831,13 @@ fn check(expected: usize, got: usize) -> ApiResult<()> {
     }
     let msg = format!("Wrong input: Vector dimension error: expected dim: {expected}, got {got}");
     Err(ApiError::BadRequest(msg))
+}
+
+/// Whether so many vectors wait for the graph that it should take them in. What waits is
+/// compared one by one, so it counts for all parts together.
+fn due(d: &Column, total: usize, share: usize) -> bool {
+    let waiting = total - d.indexed;
+    waiting >= INDEX_FROM || (d.indexed > 0 && waiting >= INDEX_FROM / 4 / share)
 }
 
 fn max_sim(metric: Distance, size: usize, a: &[f32], b: &[f32]) -> f32 {
@@ -2294,6 +2363,158 @@ mod tests {
             assert!(parse(body["filter"].clone()).known.is_empty());
         }
         assert_eq!(used > 50, cache.is_some(), "{used}");
+    }
+
+    /// How many entries each payload index has.
+    fn entries(c: &Inner) -> BTreeMap<String, usize> {
+        c.indexes.0.iter().map(|(path, i)| (path.clone(), i.entries())).collect()
+    }
+
+    /// Payloads in memory or in files, and whether the text index counts words. Without that,
+    /// payloads in files are not read for a change.
+    fn ways(dir: &std::path::Path) -> [(Option<PathBuf>, bool); 4] {
+        [(None, true), (None, false), (Some(dir.join("a")), true), (Some(dir.join("b")), false)]
+    }
+
+    /// Writing the same points again adds nothing to the payload indexes.
+    #[test]
+    fn equal_payloads_leave_the_indexes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        for (cache, scoring) in ways(dir.path()) {
+            let mut c = Inner::new(&[(String::new(), plain(4))].into(), &BTreeMap::new());
+            let files = cache.is_some();
+            c.keep_payloads(cache);
+            let words = json!({"type": "text", "scoring": scoring});
+            for (f, kind) in [
+                ("n", json!("integer")),
+                ("x", json!("float")),
+                ("k", json!("keyword")),
+                ("words", words),
+            ] {
+                c.set_schema(f, Some(Field::new(&kind).unwrap()));
+            }
+            let point = |i: u64| {
+                let (k, words) =
+                    (["red", "green", "blue"][i as usize % 3], format!("point {i} of group {}", i % 5));
+                let payload = json!({"n": i % 7, "x": i as f64 / 4.0, "k": k, "words": words});
+                let vectors = vec![(String::new(), Vector::Dense(vec![i as f32, 1.0, 0.0, 0.0]))];
+                Point { id: PointId::Num(i), payload: serde_json::from_value(payload).unwrap(), vectors }
+            };
+            (0..300).for_each(|i| c.apply(Change::Put(point(i))));
+            let (first, places) = (entries(&c), c.slots.clone());
+            assert!(first.values().all(|n| *n >= 300), "{first:?}");
+            assert_eq!(c.payloads.any_in_files(), files);
+            for round in 0..20 {
+                for i in 0..300 {
+                    // An upsert, `set_payload`, and a change that a standby takes over.
+                    c.apply(match round % 3 {
+                        0 => Change::Put(point(i)),
+                        1 => Change::Payload(point(i)),
+                        _ => Change::Follow(point(i)),
+                    });
+                }
+            }
+            assert_eq!(entries(&c), first, "payloads in files: {files}, words are counted: {scoring}");
+            assert!(c.slots == places, "the payloads were stored again");
+        }
+    }
+
+    /// Old values of changed payloads stay in the indexes, but only until a quarter as many
+    /// payloads were replaced as there are points. Filters find what the payloads say.
+    #[test]
+    fn changed_payloads_keep_the_indexes_small_and_right() {
+        let dir = tempfile::tempdir().unwrap();
+        for (cache, scoring) in ways(dir.path()) {
+            let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+            c.keep_payloads(cache);
+            let words = json!({"type": "text", "scoring": scoring});
+            let keyword = json!("keyword");
+            let fields = [
+                ("n", json!("integer")),
+                ("x", json!("float")),
+                ("k", keyword.clone()),
+                ("tags", keyword),
+                ("words", words),
+            ];
+            for (f, kind) in &fields {
+                c.set_schema(f, Some(Field::new(kind).unwrap()));
+            }
+            let mut seed = 11u64;
+            let mut pick = |n: usize| ((random(&mut seed) + 0.5) * n as f32) as usize % n;
+            let colours = ["red", "green", "blue", "black", "white"];
+            let things = ["bolt", "nut", "gear", "belt", "pump", "valve"];
+            let (mut narrowed, mut most) = (0, 0.0f64);
+            // The first round makes the points, each of the others changes all of them.
+            for round in 0..=20 {
+                for i in 0..400 {
+                    // Every point has as many entries in an index as any other.
+                    let (k, tag) = (pick(5), pick(5));
+                    let payload = json!({
+                        "n": pick(40), "x": pick(1000) as f64 / 8.0, "k": colours[k], "round": round,
+                        "tags": [colours[tag], colours[(tag + 1 + pick(4)) % 5]],
+                        "words": format!("{} {}", things[pick(6)], colours[pick(5)]),
+                    });
+                    let payload = serde_json::from_value(payload).unwrap();
+                    let p = Point { id: PointId::Num(i), payload, vectors: vec![] };
+                    c.apply(if round > 0 && pick(2) == 0 { Change::Payload(p) } else { Change::Put(p) });
+                    if i % 30 != 29 {
+                        continue;
+                    }
+                    // What follows every change of a collection.
+                    if let Some(plan) = c.plan(false) {
+                        c.leave_out(plan);
+                    }
+                    for (path, kind) in &fields {
+                        let new = c.build_index(path, Field::new(kind).unwrap()).unwrap().1.entries();
+                        let now = c.indexes.0[*path].entries();
+                        assert!(
+                            now * 4 <= new * 5,
+                            "`{path}` in round {round}: {now} entries, a new index has {new}"
+                        );
+                        most = most.max(now as f64 / new as f64);
+                    }
+                }
+                assert_eq!((c.slots.len(), c.ids.len(), c.generation), (400, 400, 0));
+                for _ in 0..40 {
+                    let mut one = || match pick(6) {
+                        0 => json!({"key": "k", "match": {"any": [colours[pick(5)], colours[pick(5)]]}}),
+                        1 => json!({"key": "tags", "match": {"value": colours[pick(5)]}}),
+                        2 => json!({"key": "n", "match": {"value": pick(40)}}),
+                        3 => json!({"key": "n", "range": {"gte": pick(20), "lt": 20 + pick(20)}}),
+                        4 => json!({"key": "x", "range": {"gt": pick(60), "lte": 60 + pick(65)}}),
+                        _ => {
+                            let text = format!("{} {}", things[pick(6)], colours[pick(5)]);
+                            json!({"key": "words", "match": {"text": text}})
+                        }
+                    };
+                    let (a, b) = (one(), one());
+                    let f = match pick(4) {
+                        0 => json!({"must": [a, b]}),
+                        1 => json!({"should": [a, b]}),
+                        2 => json!({"must": [a], "must_not": [b]}),
+                        _ => json!({"must": [a]}),
+                    };
+                    let parsed = Filter::parse(Some(&f)).unwrap().unwrap();
+                    let all = [&parsed];
+                    let right: Vec<u32> = (0..400).filter(|s| c.matches(*s, Some(&all))).collect();
+                    let found = c.narrow(&all, usize::MAX);
+                    narrowed += found.is_some() as usize;
+                    assert!(found.is_none_or(|x| x == right), "{f}");
+                    let scanned: HashSet<u32> = c.scan(None, Some(&all)).collect();
+                    assert_eq!(scanned, right.into_iter().collect(), "{f}");
+                }
+                if scoring {
+                    // Scores count every point once, with the words it has now.
+                    let word = things[pick(6)];
+                    let has = |s: &u32| c.payload(*s)["words"].as_str().unwrap().starts_with(word);
+                    let counts = c.word_counts("words", word, None).unwrap();
+                    let having = (0..400).filter(has).count() as u64;
+                    assert_eq!((counts.points, counts.having), (400, vec![having]));
+                }
+            }
+            assert!(narrowed > 400, "{narrowed}");
+            println!("an index had at most {most:.3} times the entries of a new one");
+        }
     }
 
     /// The numbers of the slots change, the payloads and what the indexes say do not.

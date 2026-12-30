@@ -41,6 +41,12 @@ pub struct Place {
 impl Place {
     /// For slots without a point.
     pub const NONE: Place = Place { part: u32::MAX, at: 0, len: 0, sum: 0 };
+
+    /// Whether the payload there has the same length and checksum, so that it is most likely
+    /// the same.
+    pub fn resembles(&self, raw: &[u8]) -> bool {
+        self.len as usize == raw.len() && self.sum == crc32fast::hash(raw)
+    }
 }
 
 struct Cached {

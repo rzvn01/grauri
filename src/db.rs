@@ -557,7 +557,10 @@ impl Collection {
             let plan = part.read().plan(short);
             if let Some(plan) = plan {
                 let mut inner = if background { write_soon(part) } else { part.write() };
-                inner.leave_out(plan);
+                let old = inner.leave_out(plan);
+                drop(inner);
+                drop(old);
+                memory::freed();
             }
         }
     }
@@ -2807,15 +2810,11 @@ fn payloads(part: &RwLock<Inner>) {
 /// Parts, generations and vector names whose files were looked at.
 type Tried = HashSet<(String, u64, String)>;
 
-/// Work on the indexes and caches of one part. None if the storage was closed.
-fn tend(
-    db: &Weak<Db>,
-    c: &Collection,
-    number: usize,
-    dir: &Path,
-    tried: &mut Tried,
-    threads: usize,
-) -> Option<()> {
+/// So many steps a part gets for its search index before the next part has its turn.
+const STEPS: usize = 8;
+
+/// Reads the stored search indexes of one part. The files of indexes that were given up go.
+fn restore(db: &Weak<Db>, c: &Collection, number: usize, dir: &Path, tried: &mut Tried) {
     let (part, owner) = (&c.parts[number], &c.owner(number));
     let (wanted, generation, outdated) = {
         let inner = part.read();
@@ -2841,7 +2840,29 @@ fn tend(
             }
         }
     }
-    let grown = part.read().graphs_grown();
+}
+
+/// Work on the indexes and caches of one part, with some steps for its search index. None if
+/// the storage was closed, else whether more steps are left.
+fn tend(
+    db: &Weak<Db>,
+    c: &Collection,
+    number: usize,
+    dir: &Path,
+    tried: &mut Tried,
+    threads: usize,
+) -> Option<bool> {
+    restore(db, c, number, dir, tried);
+    let (part, owner) = (&c.parts[number], &c.owner(number));
+    let grown = {
+        let inner = part.read();
+        // An index in the middle of its steps is stored when they are done.
+        if inner.index_begun() {
+            Vec::new()
+        } else {
+            inner.graphs_grown()
+        }
+    };
     for name in grown {
         let db = db.upgrade()?;
         if !db.leads_now() && !db.is_alone_here() {
@@ -2869,19 +2890,51 @@ fn tend(
             c.compact(true, true);
         }
     }
-    // Waiting for the lock would hold up new searches behind a long one.
-    if !part.try_write().is_some_and(|mut inner| inner.index_reserve()) {
-        return Some(());
+    let (begun, due) = {
+        let inner = part.read();
+        (inner.index_begun(), inner.index_due())
+    };
+    // While points are added all the time, the steps still come to an end: nodes for the next
+    // ones are reserved after the index was stored.
+    if !begun {
+        if !due {
+            return Some(false);
+        }
+        // Searches that overlap all the time never leave the lock free, so a try is not enough.
+        write_soon(part).index_reserve();
     }
-    loop {
+    for _ in 0..STEPS {
         // Changes would shift the slots, so hold them off for one step.
         let _hold = c.gate.hold();
         let done = part.read().index_step(threads);
         if c.gate.is_closed() || done.is_empty() {
-            return Some(());
+            return Some(false);
         }
         write_soon(part).index_commit(done, threads);
     }
+    Some(true)
+}
+
+/// A turn for every part of all collections. None if the storage was closed, else whether steps
+/// are left for any of them.
+fn round(
+    db: &Weak<Db>,
+    all: &[Arc<Collection>],
+    dir: &Path,
+    tried: &mut Tried,
+    threads: usize,
+) -> Option<bool> {
+    // Reading a stored index takes moments, so none of them waits while another one is built.
+    for c in all {
+        (0..c.parts.len()).for_each(|part| restore(db, c, part, dir, tried));
+    }
+    let mut left = false;
+    for c in all {
+        for part in 0..c.parts.len() {
+            left |= tend(db, c, part, dir, tried, threads)?;
+        }
+    }
+    Some(left)
 }
 
 fn index_loop(db: Weak<Db>) {
@@ -2899,14 +2952,11 @@ fn index_loop(db: Weak<Db>) {
         let all: Vec<_> = strong.collections.read().values().cloned().collect();
         let dir = strong.dir.clone();
         drop(strong);
-        for c in all {
-            for part in 0..c.parts.len() {
-                if tend(&db, &c, part, &dir, &mut tried, threads).is_none() {
-                    return;
-                }
-            }
+        match round(&db, &all, &dir, &mut tried, threads) {
+            None => return,
+            Some(true) => {}
+            Some(false) => std::thread::sleep(Duration::from_millis(100)),
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -3482,5 +3532,119 @@ mod tests {
             end.store(true, Ordering::SeqCst);
             assert!(start.elapsed() < Duration::from_secs(5));
         });
+    }
+
+    /// A collection without a server around it, for the work of the indexer alone.
+    fn bare(number: u64) -> Arc<Collection> {
+        let config = json!({"vectors": {"size": 8, "distance": "Dot"}});
+        let meta = json!({"number": number, "config": config, "schema": {}});
+        Arc::new(Collection::new(&meta, Path::new("")).unwrap())
+    }
+
+    fn fill(c: &Collection, ids: std::ops::Range<u64>) {
+        let mut inner = c.parts[0].write();
+        for id in ids {
+            let v = (0..8).map(|d| ((id * 31 + d * 17) % 101) as f32).collect();
+            let vectors = vec![(String::new(), Vector::Dense(v))];
+            inner.apply(Change::Put(Point { id: PointId::Num(id), payload: Default::default(), vectors }));
+        }
+    }
+
+    fn indexed(c: &Collection) -> usize {
+        c.parts[0].read().indexed()
+    }
+
+    /// Searches that overlap all the time leave no moment without a reader. New points are
+    /// indexed all the same, within 20 seconds here.
+    #[test]
+    fn new_points_are_indexed_while_searches_overlap() {
+        let (c, dir) = (bare(1), tempfile::tempdir().unwrap());
+        let (end, mut took) = (AtomicBool::new(false), None);
+        std::thread::scope(|s| {
+            for n in 0..6 {
+                let (c, end) = (&c, &end);
+                s.spawn(move || {
+                    let (none, q) = (HashSet::new(), Vector::Dense(vec![n as f32; 8]));
+                    while !end.load(SeqCst) {
+                        let inner = c.parts[0].read();
+                        let allowed = inner.allowed(None, &none, None);
+                        inner.search("", &q, 10, &allowed, Default::default()).unwrap();
+                    }
+                });
+            }
+            s.spawn(|| {
+                let (all, mut tried) = ([c.clone()], Tried::new());
+                while !end.load(SeqCst) {
+                    assert!(round(&Weak::new(), &all, dir.path(), &mut tried, 2).is_some());
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            for from in (0..6000).step_by(500) {
+                fill(&c, from..from + 500);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let start = Instant::now();
+            while took.is_none() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+                took = (indexed(&c) == 6000).then(|| start.elapsed());
+            }
+            end.store(true, SeqCst);
+        });
+        println!("all points are indexed after {took:?}");
+        assert!(took.is_some(), "{} of 6000 points are indexed after 20 seconds", indexed(&c));
+    }
+
+    /// The indexer goes from one collection to the next after some steps.
+    #[test]
+    fn a_small_collection_is_indexed_long_before_a_large_one() {
+        let (all, dir) = ([bare(1), bare(2)], tempfile::tempdir().unwrap());
+        let ([large, small], mut tried) = (&all, Tried::new());
+        fill(large, 0..9000);
+        fill(small, 0..2000);
+        let mut turn = |all: &[_]| round(&Weak::new(), all, dir.path(), &mut tried, 1).unwrap();
+        for _ in 0..100 {
+            if indexed(small) < 2000 {
+                turn(&all);
+            }
+        }
+        assert_eq!(indexed(small), 2000);
+        assert!(indexed(large) < 4500, "{} of 9000 points of the large one are indexed", indexed(large));
+        assert!((0..100).any(|_| !turn(&all)), "the work has no end");
+        assert_eq!(indexed(large), 9000);
+    }
+
+    /// The index can be stored only when no steps are left, so that has to happen also while
+    /// points are added all the time.
+    #[test]
+    fn an_index_is_complete_from_time_to_time_while_points_are_added() {
+        let (all, dir, mut tried) = ([bare(1)], tempfile::tempdir().unwrap(), Tried::new());
+        fill(&all[0], 0..3000);
+        for more in 0..6 {
+            round(&Weak::new(), &all, dir.path(), &mut tried, 1).unwrap();
+            fill(&all[0], 3000 + more * 1000..4000 + more * 1000);
+        }
+        assert_eq!(indexed(&all[0]), 3000);
+        assert!(!all[0].parts[0].read().index_begun());
+        assert!((0..100).any(|_| !round(&Weak::new(), &all, dir.path(), &mut tried, 1).unwrap()));
+        assert_eq!(indexed(&all[0]), 9000);
+    }
+
+    /// After a start, stored indexes are read before others are built.
+    #[test]
+    fn a_stored_index_does_not_wait_for_others() {
+        let (dir, mut tried) = (tempfile::tempdir().unwrap(), Tried::new());
+        let before = [bare(2)];
+        fill(&before[0], 0..3000);
+        assert!((0..100).any(|_| !round(&Weak::new(), &before, dir.path(), &mut tried, 1).unwrap()));
+        let (part, owner) = (&before[0].parts[0], before[0].owner(0));
+        assert!(stored::save(dir.path(), &owner, part, "", &|| true).unwrap());
+        let (all, seen) = ([bare(1), bare(2)], Arc::new(AtomicUsize::new(usize::MAX)));
+        all.iter().for_each(|c| fill(c, 0..3000));
+        let (other, at) = (all[0].clone(), seen.clone());
+        stored::BETWEEN.set(Some(Box::new(move || at.store(indexed(&other), SeqCst))));
+        round(&Weak::new(), &all, dir.path(), &mut Tried::new(), 1).unwrap();
+        assert_eq!(seen.load(SeqCst), 0, "points of another collection were indexed first");
+        assert_eq!(indexed(&all[1]), 3000);
+        assert!(indexed(&all[0]) < 3000);
     }
 }
