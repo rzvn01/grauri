@@ -5,6 +5,8 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto proto
 COPY src src
 COPY web web
+# The program names this commit: docker build --build-arg GRAURI_COMMIT=$(git rev-parse HEAD)
+ARG GRAURI_COMMIT
 # The caches stay between builds and are not part of the image.
 RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --bin grauri && cp target/release/grauri /grauri

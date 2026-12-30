@@ -102,7 +102,9 @@ try:
     for i in [*again, n]:
         status, r = call("GET", f"{P}/points/{i * 100 + 99}")
         assert status == 200 and r["result"]["payload"]["n"] == i, (i, r)
-    print("full disk ok" if all(good) else "NOT GOOD")
+    if not all(good):
+        sys.exit("NOT GOOD")
+    print("full disk ok")
 finally:
     for s in servers.values():
         s.kill(), s.wait()

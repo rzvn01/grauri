@@ -111,6 +111,7 @@ A pod that was away for so long that the common log does not reach back gets eve
 
 - With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
 - Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead. 5 means that the part that follows the leader and takes over had a fault: such an instance ends, so that it is started again, instead of answering with old data.
+- `GET /` names the version of Grauri in `build` and the commit of its sources in `commit`, and the first line that the program prints has both. The commit is the value of `GRAURI_COMMIT` at the build, in a checkout what git says, with the ending `-dirty` if the sources have changes that are in no commit, and otherwise `unknown`. For the image it is the build argument `GRAURI_COMMIT`.
 - `/readyz` answers `ok` when all data is loaded. Alone and on a shared volume, no address answers before that. With a volume for each pod, the addresses answer as soon as the own volume is read, because the pods need each other to begin: until a pod has what the others wrote meanwhile, `/readyz` answers 503 and searches go to the leader. So searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
 - `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), the same for memory as `grauri_memory_used_bytes`, `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`, `grauri_leader` (1 on the leader), with a volume for each pod `grauri_group_voters`, `grauri_group_learners` (pods that have no vote yet) and `grauri_group_term` (rises with every vote for a leader), `grauri_parts` (parts of divided collections that are here), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total` (the two times are missing until the leader knows them, see [Alerts](#alerts)), with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).
@@ -407,6 +408,38 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/clients` | The official clients for Go, Rust and JavaScript |
 
 The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
+
+### The complete run
+
+`tests/run.sh` is the run before a release. It runs `cargo fmt --check`, `cargo clippy`, `cargo test --release --no-fail-fast` and the Python tests one after another, on Linux and as root, because some tests mount file systems and make network namespaces. It leaves out what measures speed (`src/bin/writes`, `million.py`, `scale.py`, `speed.py`), what runs for hours or needs Kubernetes (`soak.py`, `ha_load.py`, `chaos.py`), the tests inside Dify, Flowise, n8n and Open WebUI, and `tests/clients`.
+
+```sh
+cargo build --release
+GRAURI_BIN=target/release/grauri OLD_BIN=/older/grauri QDRANT_URL=http://127.0.0.1:6333 tests/run.sh
+```
+
+| Variable | What it is |
+| --- | --- |
+| `GRAURI_BIN` | The program to test |
+| `TORTURE_BIN` | The program of `src/bin/torture.rs`. Without it, `torture` beside `GRAURI_BIN` |
+| `OLD_BIN` | An older program, for the tests of upgrades |
+| `QDRANT_URL` | A Qdrant server for the comparisons, with gRPC on the next port. Its collections are deleted |
+| `QDRANT_TOKENS_URL`, `QDRANT_TOKENS_KEY` | A second Qdrant server with tokens turned on, and its API key |
+| `S3_URL`, `S3_KEY`, `S3_SECRET`, `S3_CA` | An empty bucket on an S3 server (`https://address/bucket`), its keys, and the certificate of its authority. That has to be a private one, because `backup.py` checks that an unknown authority is refused |
+| `NFS_DIR` | A directory on NFS, like `/mnt/node2` after `tests/nfs/setup.sh`. `torture.py` and `failover.py` use both directories of that script |
+| `MODELS_DIR`, `MODEL_NAME`, `MODEL_REFERENCE`, `ZOO_REFERENCES` | Model files, one model and its reference for `models.py`, and the folder with the files of `zoo-reference.py` |
+| `PYTHON` | The Python that has the packages, for `company.py` also `cryptography`. Without it, `python3` |
+| `RESULTS` | The folder for the outputs. Without it, a new one in the temporary folder |
+
+Every test writes its whole output to a file of its own in `RESULTS`, and only its exit code decides. `stranger.py` and `overwrite.py` depend on the moment at which things happen, so each of them runs three times, as `stranger-1` to `stranger-3`, and all three runs must pass. The Rust tests also fail when a file under `tests/*.rs` did not run or ran no test. Where the script starts the server for a test, that server must also end with 0. Settings of Grauri and of the tests in the environment of the caller do not reach the tests. A test is stopped after a time of its own, and what it left running is ended before the next one starts.
+
+At the end comes one table with the exit code and the seconds of every test. The run ends with 0 if every test ran and ended with 0, otherwise with 1. A test that lacks what it needs does not run and stands in the table with the reason, and so does a Python file under `tests` that the script does not know. `--allow` accepts a missing need for the tests it names. Names as arguments run only these tests, and `--list` prints every name with what it needs:
+
+```sh
+tests/run.sh --list
+GRAURI_BIN=target/release/grauri tests/run.sh --allow nfs-crash,zoo
+GRAURI_BIN=target/release/grauri tests/run.sh explain stranger
+```
 
 ## The stored search index
 

@@ -207,8 +207,11 @@ try:
     assert setting("disk")[0] and len(setting("disk")[1]) == 1, setting("disk")
     print("payloads: without a cache directory they stay in memory", flush=True)
     crash()
-    small = tempfile.mkdtemp()
-    if os.geteuid() == 0 and subprocess.run(["mount", "-t", "tmpfs", "-o", "size=2m", "tmpfs", small], capture_output=True).returncode == 0:
+    if os.geteuid():
+        print("payloads: a full cache is not tested, that needs root", flush=True)
+    else:
+        small = tempfile.mkdtemp()
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "size=2m", "tmpfs", small], check=True)
         try:
             start(small)
             more = [m.PointStruct(id=i, vector=[0, 1], payload=payload(i)) for i in range(N, 2 * N)]

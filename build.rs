@@ -30,8 +30,42 @@ fn pages() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Names the commit of the sources: `GRAURI_COMMIT`, or what git says where a `.git` is, or "unknown".
+/// From git, sources with changes that no commit has get the ending "-dirty".
+fn commit() -> String {
+    println!("cargo::rerun-if-env-changed=GRAURI_COMMIT");
+    let given = std::env::var("GRAURI_COMMIT").unwrap_or_default();
+    if let Some(name) = given.split_whitespace().next() {
+        return name.to_string();
+    }
+    if !Path::new(".git").exists() {
+        return "unknown".into();
+    }
+    let git = |args: &[&str]| {
+        // The folder may belong to another user, as in a container.
+        let first = ["--no-optional-locks", "-c", "safe.directory=*"];
+        let out = std::process::Command::new("git").args(first).args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    // The head and its record change with every commit and with every change of the branch.
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]).filter(|p| Path::new(p).exists()) {
+            println!("cargo::rerun-if-changed={path}");
+        }
+    }
+    let mut changes = vec!["status", "--porcelain", "--"];
+    for part in ["src", "web", "proto", "build.rs", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo::rerun-if-changed={part}");
+        changes.push(part);
+    }
+    let Some(head) = git(&["rev-parse", "HEAD"]) else { return "unknown".into() };
+    head + if git(&changes).is_some() { "-dirty" } else { "" }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     pages()?;
+    println!("cargo::rustc-env=GRAURI_COMMIT={}", commit());
     println!("cargo::rerun-if-changed=proto");
     let files =
         ["collections_service.proto", "points_service.proto", "snapshots_service.proto", "health.proto"];
