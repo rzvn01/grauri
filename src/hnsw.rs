@@ -10,6 +10,20 @@ const ENTRIES: usize = 16;
 /// With a mask, this many nodes are compared for each one that is opened.
 const AROUND: usize = 32;
 
+/// The nodes that a search compares. All others cannot be accepted.
+#[derive(Clone, Copy)]
+pub struct Among<'a> {
+    pub mask: &'a Mask,
+    /// Whether a node fails that is in the mask, if that is known without much work.
+    pub fails: Option<&'a dyn Fn(u32) -> bool>,
+}
+
+impl Among<'_> {
+    fn passes(&self, n: u32) -> bool {
+        self.fails.is_none_or(|fails| !fails(n))
+    }
+}
+
 /// Similarity with a total order; larger is closer.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Hit(pub f32, pub u32);
@@ -367,7 +381,7 @@ impl Hnsw {
         ef: usize,
         near: &impl Fn(u32) -> f32,
         accept: &impl Fn(u32) -> bool,
-        mask: Option<&Mask>,
+        among: Option<Among>,
     ) -> Vec<Hit> {
         VISITED.with_borrow_mut(|(seen, stamp)| {
             seen.resize(seen.len().max(self.len), 0);
@@ -401,18 +415,24 @@ impl Hnsw {
                         around.push(n);
                     }
                 });
-                if let Some(m) = mask {
+                if let Some(a) = among {
                     // Comparing nodes that cannot be accepted would take most of the time.
                     // Their neighbours are looked at instead.
                     behind.clear();
-                    behind.extend(around.iter().copied().filter(|n| !m.has(*n)));
-                    around.retain(|n| m.has(*n));
+                    around.retain(|n| {
+                        let passes = a.mask.has(*n) && a.passes(*n);
+                        if !passes {
+                            behind.push(*n);
+                        }
+                        passes
+                    });
                     for &b in &behind {
                         if around.len() >= AROUND {
                             break;
                         }
                         self.each(b, layer, |n| {
-                            if m.has(n) && std::mem::replace(&mut seen[n as usize], *stamp) != *stamp {
+                            if a.mask.has(n) && seen[n as usize] != *stamp && a.passes(n) {
+                                seen[n as usize] = *stamp;
                                 around.push(n);
                             }
                         });
@@ -437,13 +457,13 @@ impl Hnsw {
         })
     }
 
-    /// Nodes outside of the mask cannot be accepted.
+    /// The best `ef` accepted nodes. With `among`, no others are compared.
     pub fn search(
         &self,
         ef: usize,
         near: &impl Fn(u32) -> f32,
         accept: &impl Fn(u32) -> bool,
-        mask: Option<&Mask>,
+        among: Option<Among>,
     ) -> Vec<Hit> {
         let Some((at, top)) = *self.entry.read() else {
             return Vec::new();
@@ -452,8 +472,8 @@ impl Hnsw {
         for layer in (1..=top).rev() {
             starts = self.closer(&starts, layer, near);
         }
-        let found = self.search_layer(&starts, 0, ef, near, accept, mask);
-        if mask.is_some() && found.len() < ef {
+        let found = self.search_layer(&starts, 0, ef, near, accept, among);
+        if among.is_some() && found.len() < ef {
             // Every way on led through more than one rejected node.
             return self.search_layer(&starts, 0, ef, near, accept, None);
         }

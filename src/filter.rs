@@ -649,12 +649,12 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::packed::pack;
     use serde_json::json;
 
-    fn pick(seed: &mut u64, n: usize) -> usize {
+    pub fn pick(seed: &mut u64, n: usize) -> usize {
         *seed ^= *seed << 13;
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
@@ -707,6 +707,19 @@ mod tests {
         Value::Object(f)
     }
 
+    /// `m` is for a field without an index, `o` for conditions on objects in a list.
+    pub fn payload(s: &mut u64) -> Payload {
+        let numbers =
+            [json!(0), json!(1), json!(2), json!(2.0), json!(1.5), json!([0, 2]), json!(null), json!("1")];
+        let words = [json!("a"), json!("b"), json!("c"), json!(["a", "b"]), json!(1), json!(null)];
+        let payload = json!({
+            "n": one(s, &numbers), "x": one(s, &numbers), "m": one(s, &numbers),
+            "k": one(s, &words), "b": pick(s, 3) == 0,
+            "o": [{"n": pick(s, 3)}, {"n": pick(s, 3)}],
+        });
+        serde_json::from_value(payload).unwrap()
+    }
+
     /// Whatever a plan says about a slot, its payload says the same.
     #[test]
     fn a_plan_says_what_the_payload_says() {
@@ -717,18 +730,9 @@ mod tests {
             indexes.0.insert(path.to_string(), FieldIndex::new(&field));
             indexes.1.insert(path.to_string(), Arc::new(field));
         }
-        let numbers =
-            [json!(0), json!(1), json!(2), json!(2.0), json!(1.5), json!([0, 2]), json!(null), json!("1")];
-        let words = [json!("a"), json!("b"), json!("c"), json!(["a", "b"]), json!(1), json!(null)];
         let (mut payloads, mut replaced) = (Vec::<Vec<u8>>::new(), Mask::default());
         for step in 0..1500 {
-            // `m` has no index. `o` is for conditions on objects in a list.
-            let payload = json!({
-                "n": one(s, &numbers), "x": one(s, &numbers), "m": one(s, &numbers),
-                "k": one(s, &words), "b": pick(s, 3) == 0,
-                "o": [{"n": pick(s, 3)}, {"n": pick(s, 3)}],
-            });
-            let raw = pack(payload.as_object().unwrap());
+            let raw = pack(&payload(s));
             // Every fourth payload takes the place of an older one, whose values stay in the lists.
             let slot = if step % 4 == 3 { pick(s, payloads.len()) } else { payloads.len() };
             if slot < payloads.len() {
