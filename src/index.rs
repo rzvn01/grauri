@@ -68,13 +68,15 @@ impl List {
         }
     }
 
-    fn add(&mut self, slot: u32) {
+    /// Returns how many entries that makes.
+    fn add(&mut self, slot: u32) -> usize {
         match self {
-            List::One(s) if *s == slot => {}
+            List::One(s) if *s == slot => return 0,
             List::One(s) => *self = List::Many(Box::new(vec![*s, slot])),
-            List::Many(l) if l.last() == Some(&slot) => {}
+            List::Many(l) if l.last() == Some(&slot) => return 0,
             List::Many(l) => l.push(slot),
         }
+        1
     }
 }
 
@@ -85,6 +87,10 @@ pub struct FieldIndex {
     order: BTreeMap<Num, List>,
     /// The number or time of every slot, for checks without the payload. See `Numbers`.
     single: Vec<f64>,
+    /// How many entries all lists have together.
+    size: usize,
+    /// How many of them came with changed payloads. As many old ones may be left.
+    late: usize,
 }
 
 /// A slot without any number.
@@ -191,14 +197,31 @@ impl FieldIndex {
             exact: HashMap::new(),
             order: BTreeMap::new(),
             single: Vec::new(),
+            size: 0,
+            late: 0,
         }
     }
 
-    /// How many entries all lists have together.
+    /// How many entries all lists have together, counted one by one.
     #[cfg(test)]
     pub fn entries(&self) -> usize {
         let lists = self.exact.values().chain(self.order.values()).map(|l| l.slots().len());
-        lists.sum::<usize>() + self.scores.as_ref().map_or(0, Scores::entries)
+        let all = lists.sum::<usize>() + self.scores.as_ref().map_or(0, Scores::entries);
+        assert_eq!(all, self.size);
+        all
+    }
+
+    /// Whether changed payloads added a quarter as many entries as there are others, or as
+    /// there are points if that is more: a new index has to read all of them.
+    pub fn outgrown(&self, points: usize) -> bool {
+        self.late > 0 && self.late >= (self.size - self.late).max(points) / 4
+    }
+
+    /// Like `add`, for a slot that is in the index with other values. They stay there.
+    pub fn add_again(&mut self, slot: u32, payload: View, path: &str, field: &Field) {
+        let before = self.size;
+        self.add(slot, payload, path, field);
+        self.late += self.size - before;
     }
 
     /// Without the payload, some words count as more common than they are.
@@ -212,11 +235,12 @@ impl FieldIndex {
         if let Some(a) = &field.analyzer {
             let terms = field_terms(payload, path, a);
             if let Some(s) = &mut self.scores {
-                s.add(slot, &terms);
+                self.size += s.add(slot, &terms);
             }
             for t in terms {
-                let list = self.exact.entry(Key::Text(t.into()));
-                list.and_modify(|l| l.add(slot)).or_insert(List::One(slot));
+                let (list, mut new) = (self.exact.entry(Key::Text(t.into())), 1);
+                list.and_modify(|l| new = l.add(slot)).or_insert(List::One(slot));
+                self.size += new;
             }
             return;
         }
@@ -238,10 +262,14 @@ impl FieldIndex {
             if let Some(one) = self.single.get_mut(slot as usize) {
                 *one = if one.to_bits() == NONE.to_bits() { x } else { ASK };
             }
-            self.order.entry(Num(x)).and_modify(|l| l.add(slot)).or_insert(List::One(slot));
+            let mut new = 1;
+            self.order.entry(Num(x)).and_modify(|l| new = l.add(slot)).or_insert(List::One(slot));
+            self.size += new;
         }
         if let Some(k) = self.key_of(v) {
-            self.exact.entry(k).and_modify(|l| l.add(slot)).or_insert(List::One(slot));
+            let mut new = 1;
+            self.exact.entry(k).and_modify(|l| new = l.add(slot)).or_insert(List::One(slot));
+            self.size += new;
         }
     }
 

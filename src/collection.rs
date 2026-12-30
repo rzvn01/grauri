@@ -408,7 +408,7 @@ impl Inner {
                 continue;
             }
             i.remove(slot, old, path, &fields[path]);
-            i.add(slot, new, path, &fields[path]);
+            i.add_again(slot, new, path, &fields[path]);
             stale = true;
         }
         if stale {
@@ -632,7 +632,7 @@ impl Inner {
 
     /// Begins to drop the room of deleted points once they are the majority, or already if
     /// they are some and memory is short. Before that, the payload indexes alone are built
-    /// again once a quarter as many payloads as there are points left old values in them.
+    /// again if they are `outdated`.
     /// Nothing changes yet, so searches go on. No point may change until `leave_out`.
     pub fn plan(&self, short: bool) -> Option<Result<Plan, String>> {
         let (dead, live) = (self.slots.len() - self.ids.len(), self.ids.len());
@@ -643,8 +643,7 @@ impl Inner {
             return None;
         }
         if few {
-            let old = self.stale > 0 && self.stale >= live / 4;
-            return old.then(|| self.plan_for(None));
+            return self.outdated().then(|| self.plan_for(None));
         }
         let mut next = 0;
         let number = |p: &Place| {
@@ -656,6 +655,15 @@ impl Inner {
             }
         };
         Some(self.plan_for(Some(self.slots.iter().map(number).collect())))
+    }
+
+    /// Whether the payload indexes are worth building again: a quarter as many payloads as
+    /// there are points left old values in them, or one of them grew by a quarter.
+    pub fn outdated(&self) -> bool {
+        let live = self.ids.len();
+        let old = self.stale > 0 && self.stale >= live / 4;
+        (old || self.indexes.0.values().any(|i| i.outgrown(live)))
+            && self.stuck.is_none_or(|at| at.elapsed() >= AGAIN)
     }
 
     /// Without new numbers, the vectors stay as they are.
@@ -672,17 +680,17 @@ impl Inner {
             }
         }
         let number = |old: u32| moved.as_ref().map_or(old, |moved| moved[old as usize]);
-        let mut indexes = HashMap::new();
-        for (path, field) in &self.indexes.1 {
-            let (mut index, mut failed) = (FieldIndex::new(field), None);
-            let all = self.places().map(|(old, p)| (p, number(old)));
-            self.payloads.each(all, &mut |slot, raw| match raw {
-                Ok(raw) => index.add(*slot, raw.view(), path, field),
+        let mut all: Vec<_> = self.indexes.1.iter().map(|(p, f)| (p, f, FieldIndex::new(f))).collect();
+        if !all.is_empty() {
+            // Payloads may be in files, so each of them is read once for all fields.
+            let (places, mut failed) = (self.places().map(|(old, p)| (p, number(old))), None);
+            self.payloads.each(places, &mut |slot, raw| match raw {
+                Ok(raw) => all.iter_mut().for_each(|(path, f, i)| i.add(*slot, raw.view(), path, f)),
                 Err(e) => failed = Some(e),
             });
             failed.map_or(Ok(()), Err)?;
-            indexes.insert(path.clone(), index);
         }
+        let indexes = all.into_iter().map(|(path, _, i)| (path.clone(), i)).collect();
         Ok(Plan { moved, vectors, indexes })
     }
 
@@ -2514,6 +2522,43 @@ mod tests {
             }
             assert!(narrowed > 400, "{narrowed}");
             println!("an index had at most {most:.3} times the entries of a new one");
+        }
+    }
+
+    /// Two long texts that are changed often, among many short ones, do not fill the indexes.
+    #[test]
+    fn long_texts_that_change_keep_the_indexes_small() {
+        for scoring in [true, false] {
+            let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+            let words = json!({"type": "text", "scoring": scoring});
+            c.set_schema("words", Some(Field::new(&words).unwrap()));
+            c.set_schema("rare", Some(Field::new(&json!("keyword")).unwrap()));
+            let point = |i: u64, payload: Value| {
+                Point { id: PointId::Num(i), payload: serde_json::from_value(payload).unwrap(), vectors: vec![] }
+            };
+            (0..2000).for_each(|i| c.apply(Change::Put(point(i, json!({"words": format!("point {i}")})))));
+            let (first, mut built, mut most) = (entries(&c)["words"], 0, 0);
+            for n in 0..600u64 {
+                let long: Vec<String> = (0..200).map(|w| format!("w{}", w + n / 2 % 2 * 100)).collect();
+                let payload = json!({"words": long.join(" "), "rare": n.to_string()});
+                c.apply(Change::Payload(point(7 + n % 2, payload)));
+                if let Some(plan) = c.plan(false) {
+                    built += 1;
+                    c.leave_out(plan);
+                }
+                most = most.max(entries(&c)["words"]);
+                assert!(entries(&c)["rare"] <= 2 + 2000 / 4);
+            }
+            let live = c.build_index("words", Field::new(&words).unwrap()).unwrap().1.entries();
+            println!("{first} entries at first, at most {most}, {live} in a new index, built {built} times");
+            assert!(most * 4 <= live * 5, "{most} entries, a new index has {live}");
+            // Each of them adds less than a twentieth, so that the work is worth it.
+            assert!((50..=120).contains(&built), "built {built} times");
+            for (word, there) in [("w150", true), ("w10", false), ("w250", true)] {
+                let f = Filter::parse(Some(&json!({"must": [{"key": "words", "match": {"text": word}}]})));
+                let found: Vec<u32> = c.scan(None, Some(&[&f.unwrap().unwrap()])).collect();
+                assert_eq!(found, if there { vec![7, 8] } else { vec![] }, "{word}");
+            }
         }
     }
 

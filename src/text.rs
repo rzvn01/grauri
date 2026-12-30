@@ -331,22 +331,26 @@ impl Scores {
         self.lists.values().map(Vec::len).sum()
     }
 
-    pub fn add(&mut self, slot: u32, terms: &[String]) {
+    /// Returns how many entries that makes.
+    pub fn add(&mut self, slot: u32, terms: &[String]) -> usize {
         if self.slots.len() <= slot as usize {
             self.slots.resize(slot as usize + 1, (0, 0));
         }
         if terms.is_empty() {
-            return;
+            return 0;
         }
         let entry = &mut self.slots[slot as usize];
         entry.0 = terms.len() as u32;
         let version = entry.1;
         self.count += 1;
         self.total += terms.len() as u64;
-        for (t, n) in Self::counts(terms) {
+        let counts = Self::counts(terms);
+        let new = counts.len();
+        for (t, n) in counts {
             self.lists.entry(t.into()).or_default().push((slot, n, version));
             *self.documents.entry(t.into()).or_default() += 1;
         }
+        new
     }
 
     pub fn remove(&mut self, slot: u32, terms: &[String]) {
