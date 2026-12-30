@@ -2665,7 +2665,12 @@ impl Db {
         if let Update::SetVectors(list, _) = &update {
             let ids: Vec<PointId> = list.iter().map(|p| p.0).collect();
             let find = || Ok(c.read().find(&ids).iter().position(Option::is_none));
-            let missing = crate::limits::run_for(crate::limits::USUAL, find).0?;
+            let missing = crate::limits::run_for(crate::limits::USUAL, find).0;
+            // Without memory to look for them, this is like new data that does not fit.
+            let missing = missing.map_err(|e| match (e, memory::short(0)) {
+                (ApiError::BadRequest(_), Some((used, limit))) => Error::Memory(used, limit).into(),
+                (e, _) => e,
+            })?;
             if let Some(i) = missing {
                 let m = format!("Not found: No point with id {} found", ids[i].json());
                 return Err(ApiError::NotFound(m));
@@ -3042,6 +3047,44 @@ mod tests {
             others.into_iter().for_each(|t| drop(t.join().unwrap().unwrap()));
         });
         assert_eq!(on_the_way(&db), 0);
+    }
+
+    /// A change that names very many points of several cells. What is in the way is the memory, and
+    /// a client that is told of a mistake would drop it.
+    #[test]
+    fn a_change_of_many_points_is_no_mistake_when_memory_is_in_the_way() {
+        use crate::limits::{borrow, run, run_patiently, ALONE};
+        let _alone = ALONE.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        let _ = db.cells.set(Cells::here(&db, 2));
+        db.create("far", json!({"vectors": {"v": {"size": 1, "distance": "Dot"}}, "shard_number": 2}))
+            .unwrap();
+        // The question to each part has more than 1 MB.
+        let points: Vec<Value> = (0..260_000).map(|i| json!({"id": i, "vector": {"v": [1.0]}})).collect();
+        let points = json!({"points": points});
+        // As a server does it: the first try uses up the body.
+        let change = || {
+            let mut body = Some(points.clone());
+            let once = || send(&db, "PUT", "collections/far/points/vectors", body.take().unwrap_or_default());
+            run_patiently(false, None, once).0
+        };
+        // Others have nearly all the memory for answers.
+        let (busy, held) = run(true, || {
+            let _kept = (borrow(200 << 20), borrow(100 << 20));
+            Ok(std::thread::scope(|s| s.spawn(change).join().unwrap()))
+        });
+        let busy = busy.unwrap();
+        assert!(matches!(busy, Err(ApiError::Busy(_))), "{busy:?}");
+        drop(held);
+        // The process has no more memory to give.
+        memory::tests::PRETENDED.set(Some((500 << 20, 512 << 20)));
+        let short = change();
+        memory::tests::PRETENDED.set(None);
+        assert!(matches!(short, Err(ApiError::Storage(Error::Memory(..)))), "{short:?}");
+        // The request itself is understood.
+        let r = change();
+        assert!(matches!(&r, Err(ApiError::NotFound(m)) if m.contains("No point with id")), "{r:?}");
     }
 
     /// The second write waits for the sync of the first one and is not in the file yet when the
