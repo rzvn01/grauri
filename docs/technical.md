@@ -406,7 +406,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/integrations/frameworks.py` | LangChain, LlamaIndex, Haystack and Mem0. The other files there run inside the containers of Dify, Flowise, n8n and Open WebUI |
 | `tests/clients` | The official clients for Go, Rust and JavaScript |
 
-The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
+The Python packages are in `tests/requirements.txt`. Without root, `payloads.py` leaves out the full cache, and without an older program, `restore.py` leaves out the backups of an older version. Both then print a line that begins with `SKIPPED`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
 
 ## The stored search index
 
