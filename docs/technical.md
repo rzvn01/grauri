@@ -408,6 +408,38 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 The Python packages are in `tests/requirements.txt`. The GitHub workflow runs the unit tests, the comparison, the framework tests and the crash tests on NFS for every version tag, or when it is started by hand.
 
+### The complete run
+
+`tests/run.sh` is the run before a release. It runs `cargo fmt --check`, `cargo clippy`, `cargo test --release --no-fail-fast` and the Python tests one after another, on Linux and as root, because some tests mount file systems and make network namespaces. It leaves out what measures speed (`src/bin/writes`, `million.py`, `scale.py`, `speed.py`), what runs for hours or needs Kubernetes (`soak.py`, `ha_load.py`, `chaos.py`), the tests inside Dify, Flowise, n8n and Open WebUI, and `tests/clients`.
+
+```sh
+cargo build --release
+GRAURI_BIN=target/release/grauri OLD_BIN=/older/grauri QDRANT_URL=http://127.0.0.1:6333 tests/run.sh
+```
+
+| Variable | What it is |
+| --- | --- |
+| `GRAURI_BIN` | The program to test |
+| `TORTURE_BIN` | The program of `src/bin/torture.rs`. Without it, `torture` beside `GRAURI_BIN` |
+| `OLD_BIN` | An older program, for the tests of upgrades |
+| `QDRANT_URL` | A Qdrant server for the comparisons, with gRPC on the next port. Its collections are deleted |
+| `QDRANT_TOKENS_URL`, `QDRANT_TOKENS_KEY` | A second Qdrant server with tokens turned on, and its API key |
+| `S3_URL`, `S3_KEY`, `S3_SECRET`, `S3_CA` | An empty bucket on an S3 server (`https://address/bucket`), its keys, and the certificate of its authority. That has to be a private one, because `backup.py` checks that an unknown authority is refused |
+| `NFS_DIR` | A directory on NFS, like `/mnt/node2` after `tests/nfs/setup.sh`. `torture.py` and `failover.py` use both directories of that script |
+| `MODELS_DIR`, `MODEL_NAME`, `MODEL_REFERENCE`, `ZOO_REFERENCES` | Model files, one model and its reference for `models.py`, and the folder with the files of `zoo-reference.py` |
+| `PYTHON` | The Python that has the packages, for `company.py` also `cryptography`. Without it, `python3` |
+| `RESULTS` | The folder for the outputs. Without it, a new one in the temporary folder |
+
+Every test writes its whole output to a file of its own in `RESULTS`, and only its exit code decides. `stranger.py` and `overwrite.py` depend on the moment at which things happen, so each of them runs three times, as `stranger-1` to `stranger-3`, and all three runs must pass. The Rust tests also fail when a file under `tests/*.rs` did not run or ran no test. Where the script starts the server for a test, that server must also end with 0. Settings of Grauri and of the tests in the environment of the caller do not reach the tests. A test is stopped after a time of its own, and what it left running is ended before the next one starts.
+
+At the end comes one table with the exit code and the seconds of every test. The run ends with 0 if every test ran and ended with 0, otherwise with 1. A test that lacks what it needs does not run and stands in the table with the reason, and so does a Python file under `tests` that the script does not know. `--allow` accepts a missing need for the tests it names. Names as arguments run only these tests, and `--list` prints every name with what it needs:
+
+```sh
+tests/run.sh --list
+GRAURI_BIN=target/release/grauri tests/run.sh --allow nfs-crash,zoo
+GRAURI_BIN=target/release/grauri tests/run.sh explain stranger
+```
+
 ## The stored search index
 
 The leader stores the search index of collections with 10,000 points or more, and again whenever it has grown by 5 %. The files need about 130 bytes per point. They are only a shortcut: every entry has a checksum of its vector, so changed points are added again, and a missing or damaged file means that the index is built from the data. Files can be deleted at any time while Grauri is stopped. Backups do not contain them.
