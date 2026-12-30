@@ -141,6 +141,29 @@ fn only_one_of_two_standbys_wins() {
     assert_eq!(seen.len(), 2, "the loser keeps following");
 }
 
+/// The winner ends before its first beat, so nobody tells the other one about it.
+#[test]
+fn whoever_lost_goes_on_from_the_claim_that_it_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Engine::open(dir.path(), Options::default()).unwrap();
+    old.write(vec![put(1, "a")]).unwrap();
+    let ((mut a, _), (mut b, mut seen)) = (open(dir.path()), open(dir.path()));
+    old.write(vec![put(2, "b")]).unwrap();
+    let Takeover::Done(new, _) = a.take_over().unwrap() else { panic!("the first must win") };
+    new.write(vec![put(3, "c")]).unwrap();
+    drop(new);
+    assert!(matches!(b.take_over().unwrap(), Takeover::Lost));
+    apply(&mut seen, b.poll(0).unwrap());
+    let Takeover::Done(last, rest) = b.take_over().unwrap() else { panic!("it loses against nobody") };
+    apply(&mut seen, rest);
+    assert!(matches!(old.write(vec![put(9, "late")]), Err(Error::Fenced)));
+    last.write(vec![put(4, "d")]).unwrap();
+    apply(&mut seen, vec![vec![put(4, "d")]]);
+    drop((old, last));
+    assert_eq!(seen.len(), 4);
+    assert_eq!(contents(dir.path()), seen);
+}
+
 #[test]
 fn beats_are_read_back() {
     let dir = tempfile::tempdir().unwrap();

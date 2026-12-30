@@ -1,7 +1,7 @@
 //! Two servers on the same data while many clients change the same points, and leaders that end
 //! or stand still at every step of a write and of a takeover.
 use grauri::db::Db;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering::SeqCst;
@@ -13,16 +13,16 @@ mod world;
 use http::Http;
 use world::{until, Client, Direct, Random, Stop, World};
 
-/// Two servers with the same data.
+/// Servers with the same data.
 struct Servers<'a> {
     dir: &'a Path,
     port: u16,
-    all: [Option<Child>; 2],
+    all: [Option<Child>; 3],
 }
 
 impl Drop for Servers<'_> {
     fn drop(&mut self) {
-        (0..2).for_each(|i| self.end(i));
+        (0..3).for_each(|i| self.end(i));
     }
 }
 
@@ -67,7 +67,7 @@ impl Servers<'_> {
     fn leader(&self) -> usize {
         let mut found = None;
         until("nobody leads", 40, || {
-            found = (0..2).find(|i| self.leads(*i));
+            found = (0..3).find(|i| self.leads(*i));
             found.is_some()
         });
         found.unwrap()
@@ -148,7 +148,7 @@ fn nothing_is_lost_or_mixed_up_when_leaders_end_at_any_step() {
     let dir = tempfile::tempdir().unwrap();
     // Four ports from here on.
     let port = std::env::var("ORDER_PORT").map_or(8500, |p| p.parse().unwrap());
-    let mut servers = Servers { dir: dir.path(), port, all: [None, None] };
+    let mut servers = Servers { dir: dir.path(), port, all: [None, None, None] };
     (0..2).for_each(|i| servers.start(i, None));
     servers.leader();
     let clients = 8;
@@ -220,4 +220,52 @@ fn nothing_is_lost_or_mixed_up_when_leaders_end_at_any_step() {
     drop(servers);
     let again = Db::open(&dir.path().join("data")).unwrap();
     assert!(Direct(again).dump() == all, "a restart finds something else");
+}
+
+/// The winner of a takeover ends before its first sign of life, so only the files tell the third
+/// server about it.
+#[test]
+fn the_third_server_leads_when_the_winner_of_a_takeover_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    // Six ports from here on. Those before are for other tests.
+    let port = std::env::var("ORDER_PORT").map_or(8500, |p| p.parse::<u16>().unwrap()) + 6;
+    let mut servers = Servers { dir: dir.path(), port, all: [None, None, None] };
+    let send = |i: usize, method: &str, path: &str, body: Value| -> Value {
+        let mut http = Http::new(&Servers::address(port, i), Duration::from_secs(40));
+        let (status, text) = http.send(method, path, &body.to_string()).unwrap();
+        assert_eq!(status, 200, "{method} {path}: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()["result"].take()
+    };
+    servers.start(0, None);
+    servers.leader();
+    send(0, "PUT", "/collections/c", json!({"vectors": {}}));
+    let write = |i: usize, id: usize| {
+        let points = json!([{"id": id, "vector": {}, "payload": {}}]);
+        send(i, "PUT", "/collections/c/points?wait=true", json!({ "points": points }));
+    };
+    let steps = [
+        ("claimed:1", libc::SIGKILL),
+        ("claimed:1", libc::SIGTERM),
+        ("owner-written:1", libc::SIGKILL),
+        ("committed-before-cleanup:1", libc::SIGTERM),
+    ];
+    for (n, (crash, signal)) in steps.into_iter().enumerate() {
+        let old = servers.leader();
+        let (winner, third) = ((old + 1) % 3, (old + 2) % 3);
+        servers.start(winner, Some(crash));
+        servers.start(third, None);
+        write(old, 2 * n);
+        // It stands still until the other one has won.
+        servers.signal(third, libc::SIGSTOP);
+        servers.signal(old, signal);
+        until(&format!("{crash} does not happen"), 40, || !servers.runs(old) && !servers.runs(winner));
+        servers.signal(third, libc::SIGCONT);
+        let start = Instant::now();
+        until(&format!("the third one does not lead after {crash}"), 15, || servers.leads(third));
+        // The winner could also have been slow, so it gets some time before the next try.
+        assert!(start.elapsed() > Duration::from_secs(1), "after {crash}: {:?}", start.elapsed());
+        write(third, 2 * n + 1);
+        let found = send(third, "POST", "/collections/c/points/count", json!({"exact": true}));
+        assert_eq!(found["count"], 2 * (n + 1), "after {crash}");
+    }
 }

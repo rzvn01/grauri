@@ -66,6 +66,9 @@ pub struct Follower {
     offset: u64,
     /// Changes in this log, needed to take over.
     delta: Delta,
+    /// The manifest of another standby that was faster. It counts like one from a beat, because that
+    /// standby may have ended before its first one.
+    found: u64,
 }
 
 impl Follower {
@@ -75,7 +78,14 @@ impl Follower {
         let missing = || Error::Io("no leader has used this directory".into());
         let manifest = read_manifest(dir, None)?.ok_or_else(missing)?;
         let log = manifest.log.clone().ok_or_else(missing)?;
-        let mut f = Follower { dir: dir.to_path_buf(), manifest, log, offset: 0, delta: Delta::new() };
+        let mut f = Follower {
+            dir: dir.to_path_buf(),
+            manifest,
+            log,
+            offset: 0,
+            delta: Delta::new(),
+            found: 0,
+        };
         f.read(None)?;
         merged(dir, &f.manifest.segments, &f.delta, &mut |k, v| match v {
             Some(v) => visit(k, v),
@@ -96,7 +106,7 @@ impl Follower {
         offset: u64,
         delta: Delta,
     ) -> Follower {
-        Follower { dir, manifest, log, offset, delta }
+        Follower { dir, manifest, log, offset, delta, found: 0 }
     }
 
     /// Follows an engine of this process from its present end on. Nothing may be written until
@@ -107,7 +117,12 @@ impl Follower {
         if manifest.log.as_ref() != Some(&log) {
             return Err(Error::Behind);
         }
-        Ok(Follower { dir: dir.to_path_buf(), manifest, log, offset, delta: Delta::new() })
+        Ok(Follower { dir: dir.to_path_buf(), manifest, log, offset, delta: Delta::new(), found: 0 })
+    }
+
+    /// Newest manifest that was read.
+    pub fn version(&self) -> u64 {
+        self.manifest.version
     }
 
     pub fn position(&self) -> (String, u64) {
@@ -136,6 +151,7 @@ impl Follower {
     /// New changes in order. `version` is the newest manifest known from a beat.
     /// `Error::Behind` means that the contents have to be loaded again.
     pub fn poll(&mut self, version: u64) -> Result<Vec<Vec<Op>>> {
+        let version = version.max(self.found);
         if version > self.manifest.version {
             let next = read_manifest(&self.dir, Some(version))?.ok_or(Error::Behind)?;
             return self.advance(next);
@@ -182,6 +198,7 @@ impl Follower {
             // without telling; anybody else is a new leader.
             let next = self.next_manifest()?;
             if next.epoch != self.manifest.epoch {
+                self.found = next.version;
                 return if seen.is_empty() { Ok(Takeover::Lost) } else { Err(Error::Behind) };
             }
             seen.extend(self.advance(next)?);
