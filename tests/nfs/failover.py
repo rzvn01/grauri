@@ -11,17 +11,28 @@ usage: failover.py <grauri binary> <seconds> [fault ...]
   standby   kill the standby and start it again
 
 Every acknowledged write must be on both servers afterwards, a write must be
-visible on the server that acknowledged it, and values never go backwards."""
+visible on the server that acknowledged it, and values never go backwards.
+Every request also brings a point with an id that is never used again: such a
+point must stay on both servers once its request was acknowledged, and be gone
+for good once its deleting was acknowledged.
+
+SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point
+behind the back of the writers in the middle of the run, which must end with a
+failure that names the point."""
 import atexit, http.client, json, os, random, signal, subprocess, sys, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
 FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby"]
-NODES, WRITERS, R = (1, 2), 4, random.Random()
+SEED = int(os.environ.get("SEED", time.time_ns()))
+NODES, WRITERS, R = (1, 2), 4, random.Random(SEED)
 NAME = f"failover-{os.getpid()}"
 TLS = os.environ.get("FAILOVER_TLS")
 procs, logs, wrong = {}, {}, []
 acked, sent = [0] * WRITERS, [0] * WRITERS
-stats = {"writes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
+# Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
+# those whose deleting was acknowledged. A request without an answer leaves its point in neither.
+there, gone, FIRST = set(), set(), 10**6
+stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
 finished = threading.Event()
 gap = {"longest": 0.0}
 
@@ -93,14 +104,17 @@ C = "/collections/f"
 
 
 def write(t):
-    n = 0
+    """Ten points get a new value again and again. Every request also brings a point of its own,
+    and every eighth of those is deleted later."""
+    r, n, k, short = random.Random(R.random()), 0, 0, []
     while not finished.is_set():
         n += 1
         sent[t] = n
         begin = time.time()
         while not finished.is_set():
-            on = R.choice(NODES)
-            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)]
+            on, k = r.choice(NODES), k + 1
+            new = FIRST * (t + 1) + k
+            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)] + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]
             try:
                 call(on, "PUT", C + "/points?wait=true", {"points": points}, timeout=8)
             except (OSError, http.client.HTTPException):
@@ -108,6 +122,9 @@ def write(t):
                 time.sleep(0.05)
                 continue
             acked[t] = n
+            there.add(new)
+            if k % 8 == 0:
+                short.append(new)
             stats["writes"] += 1
             gap["longest"] = max(gap["longest"], time.time() - begin)
             try:
@@ -117,12 +134,27 @@ def write(t):
             except (OSError, http.client.HTTPException):
                 pass
             break
+        if short and r.random() < 0.1:
+            # From now on nobody may count on it, and after the answer it must be gone.
+            old = short.pop(r.randrange(len(short)))
+            there.discard(old)
+            while not finished.is_set():
+                try:
+                    call(r.choice(NODES), "POST", C + "/points/delete?wait=true", {"points": [old]}, timeout=8)
+                except (OSError, http.client.HTTPException):
+                    stats["unanswered"] += 1
+                    time.sleep(0.05)
+                    continue
+                gone.add(old)
+                stats["deletes"] += 1
+                break
         time.sleep(0.005)
 
 
 def read():
+    r = random.Random(R.random())
     while not finished.is_set():
-        on, t = R.choice(NODES), R.randrange(WRITERS)
+        on, t = r.choice(NODES), r.randrange(WRITERS)
         try:
             floor = acked[t]
             rows = call(on, "POST", C + "/points", {"ids": [t * 100 + i for i in range(10)], "with_vector": True}, timeout=3)
@@ -130,7 +162,7 @@ def read():
             values = {p["payload"]["n"] for p in rows} | {p["vector"][0] for p in rows}
             if len(values) > 1:
                 wrong.append(f"server {on} shows half of a write: {values}")
-            strict = call(on, "GET", C + "/points/%d?consistency=all" % (t * 100), timeout=3)["payload"]["n"] if R.random() < 0.1 and floor else floor
+            strict = call(on, "GET", C + "/points/%d?consistency=all" % (t * 100), timeout=3)["payload"]["n"] if r.random() < 0.1 and floor else floor
             if strict < floor:
                 wrong.append(f"strict read on {on} shows {strict} after {floor} was acknowledged")
         except (OSError, http.client.HTTPException):
@@ -144,17 +176,46 @@ def cut(n, on):
         subprocess.run(["ip", "netns", "exec", f"node{n}", "iptables", "-w", "-A" if on else "-D", chain, flag, "eth0", "-j", "DROP"], check=True)
 
 
+def scroll(n, **more):
+    """All points of a server, page by page."""
+    found, at = [], None
+    while True:
+        page = call(n, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, **more})
+        found, at = found + page["points"], page["next_page_offset"]
+        if at is None:
+            return found
+
+
 def compare():
-    """Both servers must agree and hold every acknowledged write."""
-    floor = list(acked)
+    """Both servers must agree and hold every acknowledged write, every acknowledged point with an
+    id of its own, and none that was deleted. Returns how many of these points it looked for."""
+    floor, must, never = list(acked), set(there), set(gone)
     end = time.time() + 30
     while True:
         dumps = [{p["id"]: p["payload"]["n"] for p in call(n, "POST", C + "/points/scroll", {"limit": 1000})["points"]} for n in NODES]
-        behind = [(n, t) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]]
+        have = [{p["id"] for p in scroll(n, with_payload=False)} for n in NODES]
+        # What a writer asked to delete meanwhile may be gone.
+        must &= there
+        found = {"acknowledged writes are missing (server, writer)": [(n, t) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]],
+                 "acknowledged points are missing (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(must - h)],
+                 "deleted points are back (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(never & h)]}
+        behind = "; ".join(f"{what}: {rows[:12]}" for what, rows in found.items() if rows)
         if not behind:
-            return
-        assert time.time() < end, f"acknowledged writes are missing (server, writer): {behind}"
+            return len(must), len(never)
+        assert time.time() < end, behind
         time.sleep(0.1)
+
+
+def lose():
+    """Deletes an acknowledged point that no writer will ask for: they delete only every eighth."""
+    lost = R.choice(sorted(i for i in set(there) if i % 8))
+    while True:
+        try:
+            call(leader(), "POST", C + "/points/delete?wait=true", {"points": [lost]})
+            break
+        except OSError:
+            time.sleep(0.1)
+    print(f"  sabotage: point {lost} was acknowledged and is now deleted behind the back of the writers", flush=True)
 
 
 atexit.register(lambda: [p.kill() for p in procs.values()])
@@ -167,10 +228,13 @@ call(2, "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "inte
 threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(3)]
 [t.start() for t in threads]
 rounds, pauses, until = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS
-error = None
+error, checked, sabotage = None, None, os.environ.get("SABOTAGE") == "lose"
 try:
     while time.time() < until and not wrong:
         fault = min(FAULTS, key=lambda f: rounds[f] + R.random())
+        if sabotage and time.time() > until - SECONDS / 2:
+            lose()
+            sabotage = False
         first = leader()
         victim = first if fault != "standby" else NODES[0] + NODES[1] - first
         gap["longest"] = 0.0
@@ -212,16 +276,24 @@ except Exception as e:
     error = f"{fault}: {type(e).__name__}: {e}"
 finished.set()
 [t.join() for t in threads]
-if not error and not wrong:
-    [ready(n) for n in NODES]
-    compare()
+try:
+    if not error and not wrong:
+        [ready(n) for n in NODES]
+        # A short run can be over before a round begins in its second half.
+        if sabotage:
+            lose()
+        checked = compare()
+except Exception as e:
+    error = f"end: {type(e).__name__}: {e}"
 for p in procs.values():
     p.kill()
 for f in FAULTS:
     if pauses[f]:
         s = sorted(pauses[f])
         print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
-print(f"failover: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
+if checked:
+    print(f"  at the end both servers had all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
+print(f"failover: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {SEED}")
 sys.exit(bool(error or wrong))
