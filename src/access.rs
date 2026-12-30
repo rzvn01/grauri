@@ -253,51 +253,32 @@ impl Tls {
     }
 }
 
-/// Accepts connections and completes each handshake on its own, so that a slow
-/// client does not hold up others.
+/// Accepts connections that are encrypted with the certificate of the operator. The handshake
+/// is part of the connection: it begins when somebody reads, so a silent client holds up nobody
+/// and meets the limits of the server, also the share of its address.
 pub struct Secure {
-    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    listener: TcpListener,
+    tls: Tls,
     address: SocketAddr,
 }
 
 impl Secure {
     pub fn new(listener: TcpListener, tls: Tls) -> std::io::Result<Secure> {
         let address = listener.local_addr()?;
-        let (tx, ready) = tokio::sync::mpsc::channel(64);
-        // Connections count from the start, not only once the handshake is done.
-        let slots = Arc::new(tokio::sync::Semaphore::new(256));
-        tokio::spawn(async move {
-            loop {
-                let slot = slots.clone().acquire_owned().await.expect("the semaphore stays open");
-                let Ok((stream, from)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let config = tls.now.read().unwrap().0.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let _ = stream.set_nodelay(true);
-                    let shake = TlsAcceptor::from(config).accept(stream);
-                    if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), shake).await {
-                        let _ = tx.send((s, from)).await;
-                    }
-                    drop(slot);
-                });
-            }
-        });
-        Ok(Secure { ready, address })
+        Ok(Secure { listener, tls, address })
     }
 }
 
 impl axum::serve::Listener for Secure {
-    type Io = TlsStream<TcpStream>;
+    type Io = Either;
     type Addr = SocketAddr;
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready.recv().await {
-            Some(c) => c,
-            None => std::future::pending().await,
-        }
+    async fn accept(&mut self) -> (Either, SocketAddr) {
+        let (stream, from) = axum::serve::Listener::accept(&mut self.listener).await;
+        // Without this, small answers wait 40 ms for the client.
+        let _ = stream.set_nodelay(true);
+        let config = self.tls.now.read().unwrap().0.clone();
+        (Either::Shaking(Box::new(TlsAcceptor::from(config).accept(stream))), from)
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
