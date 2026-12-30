@@ -327,6 +327,19 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("PUT", ["collections", c, "vectors", name]) => done(db.add_vector(c, name, &body)?),
         ("DELETE", ["collections", c, "vectors", name]) => done(db.remove_vector(c, name)?),
         ("DELETE", ["collections", c]) => json!(db.delete(c)?),
+        ("GET", ["collections", c, "cluster"]) => db.cluster(c)?,
+        ("POST", ["collections", c, "cluster"]) => {
+            let order = &body["move_shard"];
+            if !order.is_object() {
+                return Err(bad("only `move_shard` with `shard_id`, `from_peer_id` and `to_peer_id` works"));
+            }
+            let number = |k: &str| {
+                let n = order[k].as_u64().and_then(|n| usize::try_from(n).ok());
+                n.ok_or_else(|| bad(format!("`{k}` must be a number")))
+            };
+            db.move_part(c, number("shard_id")?, number("from_peer_id")?, number("to_peer_id")?)?;
+            json!(true)
+        }
         ("GET", ["collections", c, "exists"]) => json!({"exists": db.get(c).is_ok()}),
         ("GET", ["collections", c, "aliases"]) => aliases(db, Some(c)),
         ("PUT", ["collections", c, "index"]) => {

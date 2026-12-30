@@ -4,7 +4,7 @@ use crate::backup::{Backup, Holds};
 pub use crate::collection::Change;
 use crate::collection::{self, Inner, Params};
 use crate::engine::{merged, read_manifest, Engine, Error, Frozen, Op, Options, Pending};
-use crate::far::{self, Cells, Far, Placed, Term, HIDDEN};
+use crate::far::{self, Cells, Far, Moving, Placed, Term, HIDDEN};
 use crate::filter::Filter;
 use crate::follow::Follower;
 use crate::frame;
@@ -13,6 +13,7 @@ use crate::gate::{Entry, Gate, Quiet, Ready};
 use crate::group::state::{self, At};
 use crate::ha::Ha;
 use crate::index::{Field, FieldIndex};
+use crate::limits;
 use crate::memory;
 use crate::parts::{self, part_of, Parts};
 use crate::stored;
@@ -139,7 +140,7 @@ impl Restore {
         let points = std::mem::take(&mut self.points);
         let Some(placed) = self.made().filter(|_| !points.is_empty()) else { return Ok(()) };
         let mut update = Update::Upsert { points, mode: Mode::Upsert, only: None };
-        let own = update.split(placed.cells.len());
+        let own = update.split(placed.count());
         db.tell(placed, far::STORED, |i, q| {
             update.put_for(&own[i], q);
             // Nobody else knows these points, so they can be stored twice.
@@ -270,8 +271,8 @@ pub struct Db {
     pub(crate) hold: RwLock<()>,
     /// How often everything was loaded. Meanwhile, collections seem to be missing.
     loads: AtomicUsize,
-    /// Parts that seem to belong to nothing, and since when.
-    orphans: Mutex<BTreeMap<String, Instant>>,
+    /// Parts in a cell that seem to belong to nothing there, and since when.
+    orphans: Mutex<BTreeMap<(usize, String), Instant>>,
     /// Restores that are running, and how many have ended.
     restoring: AtomicUsize,
     restores: AtomicUsize,
@@ -351,6 +352,16 @@ struct Durable {
     _memory: OnTheWay,
 }
 
+/// What is known about a change before it is worked out.
+struct Kind {
+    /// The result is the same whatever is stored now.
+    plain: bool,
+    /// It can need more memory.
+    grows: bool,
+    /// It may be carried out twice.
+    again: bool,
+}
+
 /// Searches wait while changes become visible, so not many more points than this at once.
 const AT_ONCE: usize = 2000;
 
@@ -383,6 +394,20 @@ pub(crate) struct Front {
     cell: usize,
 }
 
+fn too_long() -> ApiError {
+    let seconds = far::move_time().as_secs();
+    let m = format!("writes would have to wait for more than {seconds} seconds (GRAURI_MOVE_SECONDS)");
+    ApiError::Outside(m)
+}
+
+/// A step of a move, if there is time for it before `end`.
+fn within<T>(end: Instant, f: impl FnOnce() -> ApiResult<T>) -> ApiResult<T> {
+    match end.saturating_duration_since(Instant::now()) {
+        Duration::ZERO => Err(too_long()),
+        left => limits::run_for(left, f).0,
+    }
+}
+
 /// A part that belongs to no collection is removed after this time. Tests do not wait so long.
 fn grace() -> Duration {
     static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
@@ -392,6 +417,9 @@ fn grace() -> Duration {
 
 /// Asked once a collection is free for a change of its settings, whether it is still wanted.
 type Still<'a> = &'a dyn Fn() -> ApiResult<()>;
+
+/// Adds what a question to another cell needs.
+type Put<'a> = &'a dyn Fn(&mut Vec<u8>);
 
 /// A change of points in a part waits so long for the collection. Meanwhile it holds up all changes
 /// with a higher number.
@@ -600,7 +628,7 @@ impl Collection {
 
     /// Into how many parts it is divided.
     pub fn divided(&self) -> usize {
-        self.placed.as_ref().map_or(self.parts.len(), |p| p.cells.len())
+        self.placed.as_ref().map_or(self.parts.len(), |p| p.count())
     }
 
     /// All parts for a change that has to become visible at once.
@@ -672,6 +700,11 @@ impl Collection {
     }
 
     fn meta(&self) -> Vec<u8> {
+        self.meta_in(&self.placed.as_ref().map_or(Vec::new(), |p| p.cells()))
+    }
+
+    /// The same with its parts in these cells.
+    fn meta_in(&self, cells: &[usize]) -> Vec<u8> {
         let mut out = json!({"number": self.number, "config": *self.config.read(), "schema": self.specs()});
         let versions = self.versions.read();
         if !versions.is_empty() {
@@ -681,7 +714,7 @@ impl Collection {
             out["small"] = json!(true);
         }
         if let Some(placed) = &self.placed {
-            out["placed"] = placed.json();
+            out["placed"] = placed.json(cells);
         }
         if self.share > 0 {
             out["share"] = json!(self.share);
@@ -975,11 +1008,7 @@ impl Update {
                 };
                 (0u8, mode).put(out);
                 own.points.len().put(out);
-                for p in &own.points {
-                    p.id.put(out);
-                    p.payload.put(out);
-                    p.vectors.put(out);
-                }
+                own.points.iter().for_each(|p| p.put(out));
                 filter(only, out);
             }
             Update::Delete(to) => {
@@ -1033,11 +1062,7 @@ impl Update {
                     2 => Mode::UpdateOnly,
                     _ => return None,
                 };
-                let n = usize::read(b)?;
-                let one =
-                    |_| Some(Point { id: Wire::read(b)?, payload: Wire::read(b)?, vectors: Wire::read(b)? });
-                let points = (0..n).map(one).collect::<Option<_>>()?;
-                Update::Upsert { points, mode, only: filter(b)? }
+                Update::Upsert { points: Vec::read(b)?, mode, only: filter(b)? }
             }
             1 => Update::Delete(select(b)?),
             2 => {
@@ -1982,6 +2007,10 @@ impl Db {
         c.small.store(is_small(&meta), Ordering::Relaxed);
         *c.config.write() = meta["config"].clone();
         *c.versions.write() = versions_of(&meta);
+        // The leader can have moved a part.
+        if let (Some(placed), Some(new)) = (&c.placed, Placed::read(&meta["placed"])) {
+            placed.take(&new.cells());
+        }
         let new = meta["schema"].as_object().cloned().unwrap_or_default();
         for (inner, ready) in c.write().iter_mut().zip(ready) {
             inner.change_names(&dense, &sparse);
@@ -2078,8 +2107,13 @@ impl Db {
     /// must be the same as once.
     fn tell(&self, placed: &Placed, what: u8, put: impl Fn(usize, &mut Vec<u8>) + Sync) -> ApiResult<()> {
         let cells = placed.link(self.cells.get())?;
-        let one = |i: usize| cells.change(placed.cells[i], &placed.name(i), what, true, &|q| put(i, q));
-        crate::limits::beside(placed.cells.len(), one).into_iter().collect()
+        let one = |i: usize| cells.change(placed.cell(i), &placed.name(i), what, true, &|q| put(i, q));
+        crate::limits::beside(placed.count(), one).into_iter().collect()
+    }
+
+    /// Where the parts of the collection with this id are.
+    pub(crate) fn placed(&self, id: &str) -> Option<Arc<Placed>> {
+        self.collections.read().values().find_map(|c| c.placed.clone().filter(|p| p.id == id))
     }
 
     /// Who this front is, and the number of its leader.
@@ -2191,16 +2225,16 @@ impl Db {
         let loads = self.loads.load(Ordering::SeqCst);
         let restores = self.restores.load(Ordering::SeqCst);
         let Some(cells) = self.cells.get().filter(|_| self.still_leads()) else { return };
-        if let Err(e) = self.front_term() {
-            if !matches!(e, ApiError::Standby) {
-                eprintln!("cells: {e:?}");
-            }
-            return;
-        }
-        for cell in 0..cells.count() {
-            // A cell that does not answer is asked again the next time.
-            let Ok(parts) = cells.list(cell) else { continue };
-            for (name, config, schema) in parts {
+        let led = match self.front_term() {
+            Ok((_, led)) => led,
+            Err(ApiError::Standby) => return,
+            Err(e) => return eprintln!("cells: {e:?}"),
+        };
+        // First all of them: a copy is only removed if the right one is there. A cell that does not
+        // answer is asked again the next time.
+        let lists: Vec<Option<Vec<_>>> = (0..cells.count()).map(|cell| cells.list(cell).ok()).collect();
+        for (cell, parts) in lists.iter().enumerate() {
+            for (name, config, schema) in parts.iter().flatten() {
                 let mut path = name.split('/').skip(1);
                 let (id, part) =
                     (path.next().unwrap_or(""), path.next().and_then(|p| p.parse::<usize>().ok()));
@@ -2217,53 +2251,77 @@ impl Db {
                     self.orphans.lock().clear();
                     return;
                 }
-                let right = |p: &Placed| part.is_some_and(|i| p.cells.get(i) == Some(&cell));
-                match own {
-                    Some((of, c)) if c.placed.as_ref().is_some_and(|p| right(p)) => {
-                        self.orphans.lock().remove(&name);
-                        let placed = c.placed.clone().expect("it was just looked at");
-                        // Whoever changes the settings now takes care of them.
-                        let Some(_one) = placed.settings.try_lock() else { continue };
-                        if let Err(e) = self.align(cells, &c, cell, &name, &config, &schema) {
-                            eprintln!("the settings of a part of `{of}` cannot be brought up to date: {e:?}");
-                        }
-                    }
-                    // It is needed, only not found there. Whoever changed the list can change it back.
-                    Some((of, _)) => {
-                        if self.orphans.lock().insert(name.clone(), Instant::now()).is_none() {
-                            eprintln!(
-                                "a part of `{of}` is not in the cell where it was made; look at GRAURI_CELLS"
-                            );
-                        }
-                    }
-                    _ if making => {}
+                let key = (cell, name.clone());
+                let send = |what: u8, put: Put| cells.change_in(led, cell, name, (what, true), put);
+                let Some((of, c)) = own else {
                     // Perhaps the cell was just restored, and the front will be in a moment.
-                    _ if self.orphans.lock().entry(name.clone()).or_insert_with(Instant::now).elapsed()
-                        < grace() => {}
-                    _ => match cells.change(cell, &name, far::DELETE, true, &|_| {}) {
+                    if making || !self.overdue(&key) {
+                        continue;
+                    }
+                    match send(far::DELETE, &|_| {}) {
                         Ok(()) => {
-                            self.orphans.lock().remove(&name);
+                            self.orphans.lock().remove(&key);
                             println!("removed `{name}`, which belonged to no collection any more");
                         }
                         Err(e) => eprintln!("`{name}` belongs to no collection, but stays: {e:?}"),
-                    },
+                    }
+                    continue;
+                };
+                let placed = c.placed.clone().expect("it was just looked at");
+                // Whoever changes the settings now takes care of them, and a move of its copies.
+                let Some(_one) = placed.settings.try_lock() else { continue };
+                // Not before: a move can have changed it.
+                let right = part.filter(|i| *i < placed.count()).map(|i| placed.cell(i));
+                if right == Some(cell) {
+                    self.orphans.lock().remove(&key);
+                    if let Err(e) = self.align(&send, &c, config, schema) {
+                        eprintln!("the settings of a part of `{of}` cannot be brought up to date: {e:?}");
+                    }
+                    continue;
+                }
+                match right.map(|r| (r, lists.get(r))) {
+                    Some((r, _)) if !cells.apart(r, cell) => continue,
+                    // Nobody knows what is in the cell that should have it.
+                    Some((_, Some(None))) => continue,
+                    Some((_, Some(Some(there)))) if there.iter().any(|(n, ..)| n == name) => {}
+                    // It is needed, only not found there. Whoever changed the list can change it back.
+                    _ => {
+                        if self.orphans.lock().insert(key, Instant::now()).is_none() {
+                            eprintln!("a part of `{of}` is not in its cell; look at GRAURI_CELLS");
+                        }
+                        continue;
+                    }
+                }
+                // A move has left this copy behind.
+                if !self.overdue(&key) {
+                    continue;
+                }
+                match send(far::DELETE, &|_| {}) {
+                    Ok(()) => {
+                        self.orphans.lock().remove(&key);
+                        println!("removed a needless copy of a part of `{of}` from {}", cells.name(cell));
+                    }
+                    Err(e) => eprintln!("a needless copy of a part of `{of}` stays: {e:?}"),
                 }
             }
         }
     }
 
+    /// Whether something has belonged to nothing for so long that it can go. The time begins with
+    /// the first question.
+    fn overdue(&self, key: &(usize, String)) -> bool {
+        self.orphans.lock().entry(key.clone()).or_insert_with(Instant::now).elapsed() >= grace()
+    }
+
     /// Gives one part the settings of its collection, if it has others.
     fn align(
         &self,
-        cells: &Cells,
+        send: &dyn Fn(u8, Put) -> ApiResult<()>,
         c: &Collection,
-        cell: usize,
-        name: &str,
         config: &Value,
         schema: &Value,
     ) -> ApiResult<()> {
         let (right, specs) = (c.config.read().clone(), c.specs());
-        let send = |what: u8, put: &dyn Fn(&mut Vec<u8>)| cells.change(cell, name, what, true, put);
         for (kind, sort) in [("vectors", "dense"), ("sparse_vectors", "sparse")] {
             let named = |v: &Value| -> Map<String, Value> {
                 match v[kind].get("size").is_some_and(|s| !s.is_object()) {
@@ -2301,6 +2359,140 @@ impl Db {
         Ok(())
     }
 
+    /// Moves a part of a divided collection to another cell, and returns when that is done or given
+    /// up. Changes of the collection wait while its points are copied, at most for
+    /// `far::move_time`. Searches go on.
+    ///
+    /// The stored entry of the collection says which copy counts, and nothing else does: until it is
+    /// written anew the old one, from then on the new one. The other one is removed at the end, and
+    /// if this server cannot do it any more, by `tend_cells`.
+    pub fn move_part(&self, name: &str, part: usize, from: usize, to: usize) -> ApiResult<()> {
+        let c = self.get(name)?;
+        let Some(placed) = &c.placed else {
+            return Err(bad(format!("`{name}` is not divided over cells, so it has no part to move")));
+        };
+        let (cells, parts) = (placed.link(self.cells.get())?, placed.count());
+        if part >= parts {
+            return Err(bad(format!("`{name}` has {parts} parts, so `shard_id` can be 0 to {}", parts - 1)));
+        }
+        if to >= cells.count() || !cells.apart(from, to) {
+            let most = cells.count() - 1;
+            return Err(bad(format!("`to_peer_id` must be another cell, 0 to {most}, see GRAURI_CELLS")));
+        }
+        let Some(_one) = placed.settings.try_lock_for(SHORTLY) else {
+            return Err(ApiError::Conflict(format!(
+                "a part of `{name}` is being moved, or its settings are changed. Try again when that is done"
+            )));
+        };
+        // If this server loses the lead and gets it back, this move has no right to go on.
+        let led = self.front_term()?.1;
+        self.name_of(&c)?;
+        if placed.cell(part) != from {
+            return Err(bad(format!("part {part} of `{name}` is in cell {}, not {from}", placed.cell(part))));
+        }
+        let (shown, copy) = (placed.show(part, from, to), placed.name(part));
+        self.orphans.lock().retain(|(_, name), _| *name != copy);
+        let send = |cell: usize, what: u8, put: Put| cells.change_in(led, cell, &copy, (what, true), put);
+        // Stores nothing, but afterwards the cell refuses everything that was sent before: by an
+        // earlier leader, or by this one if it got lost on its way.
+        let first = || send(from, far::FILL, &|q| Vec::<Point>::new().put(q));
+        let step = |what: &'static str| {
+            shown.step(what);
+            self.still_leads().then_some(()).ok_or(ApiError::Standby)
+        };
+        // Before anybody has to wait: a cell can take long to answer. `accept` checks the new one
+        // as for a new collection.
+        let prepare = || {
+            step("looks for the part")?;
+            first()?;
+            step("makes room for the copy")?;
+            send(to, far::DELETE, &|_| {})?;
+            let config = c.config.read().clone();
+            send(to, far::CREATE, &|q| (config.clone(), parts).put(q))?;
+            self.align(&|what, put| send(to, what, put), &c, &config, &json!({}))?;
+            step("waits for changes that have begun")
+        };
+        // An error means that the new place is not stored.
+        let moved = limits::run_for(limits::USUAL, prepare).0.and_then(|()| {
+            let end = Instant::now() + far::move_time();
+            let _changes = placed.changes.try_write_for(far::move_time()).ok_or_else(too_long)?;
+            within(end, first)?;
+            let mut last: Option<PointId> = None;
+            loop {
+                step("copies points")?;
+                let ask = || cells.ask_newest(from, &copy, far::COPY, &|q| last.put(q));
+                let page: Vec<Point> = within(end, ask)?;
+                let Some(p) = page.last() else { break };
+                last = Some(p.id);
+                within(end, || send(to, far::FILL, &|q| page.put(q)))?;
+            }
+            step("compares the copies")?;
+            let count = |cell| within(end, || cells.ask_newest(cell, &copy, far::COUNT, &|q| false.put(q)));
+            let (old, new): (usize, usize) = (count(from)?, count(to)?);
+            if old != new {
+                return Err(ApiError::Outside(format!("the copy has {new} points instead of {old}")));
+            }
+            step("stores the new place")?;
+            within(end, || Ok(()))?;
+            // From here on without limits: what is begun has to be finished. A backup of all cells has
+            // either the old place or the new one with all points, never the new one with some.
+            let _on = self.hold.read();
+            let _alone = self.lock(&c, name)?;
+            let real = self.name_of(&c)?;
+            let mut places = placed.cells();
+            places[part] = to;
+            match self.write(vec![Op::Put(format!("{META}{real}").into(), c.meta_in(&places))]) {
+                Ok(_kept) => {
+                    shown.step("goes on with the new copy");
+                    placed.take(&places);
+                    Ok(())
+                }
+                Err(ApiError::Storage(e @ (Error::Io(_) | Error::Stopped(_) | Error::Fenced))) => {
+                    // It may be stored. Nobody may change either copy before that is known, and
+                    // whoever leads next reads it.
+                    eprintln!("nobody knows in which cell part {part} of `{real}` is: {e}; stopping");
+                    std::process::exit(5);
+                }
+                Err(e) => Err(e),
+            }
+        });
+        // Changes go on. The copy that does not count is not needed any more.
+        shown.step("removes the other copy");
+        let other = if moved.is_ok() { from } else { to };
+        if let Err(e) = send(other, far::DELETE, &|_| {}) {
+            eprintln!("a needless copy of a part of `{name}` is still in {}: {e:?}", cells.name(other));
+        }
+        moved.map_err(|e| match e {
+            ApiError::Outside(m) => {
+                ApiError::Outside(format!("{m}. Part {part} stays in cell {from}, and can be moved later"))
+            }
+            e => e,
+        })
+    }
+
+    /// Where the parts of a collection are, in the form of Qdrant. The number of a peer is that of a
+    /// cell, so 0 is this installation.
+    pub fn cluster(&self, name: &str) -> ApiResult<Value> {
+        let c = self.get(name)?;
+        let (mut here, mut there) = (Vec::new(), Vec::new());
+        for i in 0..c.divided() {
+            let own = |points: usize| json!({"shard_id": i, "points_count": points, "state": "Active"});
+            match c.placed.as_ref().map(|p| (p.cell(i), p.name(i))) {
+                None => here.push(own(c.parts[i].read().len())),
+                Some((0, part)) => {
+                    let held = self.hidden(&part);
+                    here.push(own(held.iter().map(|p| p.held().count(None)).sum()));
+                }
+                Some((cell, _)) => there.push(json!({"shard_id": i, "peer_id": cell, "state": "Active"})),
+            }
+        }
+        let one = |m: Moving| json!({"shard_id": m.part, "from": m.from, "to": m.to, "sync": false, "method": "stream_records", "comment": m.step});
+        let moves: Vec<Value> = c.placed.iter().filter_map(|p| p.moving()).map(one).collect();
+        Ok(
+            json!({"peer_id": 0, "shard_count": c.divided(), "local_shards": here, "remote_shards": there, "shard_transfers": moves}),
+        )
+    }
+
     pub fn create(&self, name: &str, config: Value) -> ApiResult<()> {
         check_name(name)?;
         check_depth(&[&config])?;
@@ -2322,7 +2514,7 @@ impl Db {
         let _on = self.hold.read();
         cells.making.lock().insert(placed.id.clone());
         let parts_made = self.tell(&placed, far::CREATE, |_, q| (config.clone(), parts as usize).put(q));
-        let entry = || self.make(name, json!({"config": config, "placed": placed.json()}));
+        let entry = || self.make(name, json!({"config": config, "placed": placed.json(&placed.cells())}));
         // If nobody knows whether the entry is stored, the parts may be needed. `tend_cells` decides
         // that later.
         let (made, needless) = match parts_made {
@@ -2754,7 +2946,7 @@ impl Db {
         }
         put(SNAPSHOT, &serde_json::to_vec(&meta).expect("it was just read"))?;
         let mut points = 0u64;
-        for part in 0..placed.cells.len() {
+        for part in 0..placed.count() {
             let mut after = None;
             loop {
                 let rows = cells.rows(placed, part, after, 1000).map_err(|e| {
@@ -2896,7 +3088,8 @@ impl Db {
                 // Nobody can change the number in the file.
                 let parts = n.min(parts::MOST as u64) as usize;
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                meta["placed"] = Placed::new(id, cells.choose(parts)).json();
+                let placed = Placed::new(id, cells.choose(parts));
+                meta["placed"] = placed.json(&placed.cells());
                 if n != parts as u64 {
                     meta["config"]["shard_number"] = json!(parts);
                 }
@@ -2926,7 +3119,7 @@ impl Db {
     /// Makes the parts for a snapshot, with their indexes. They get their points later.
     fn make_parts(&self, placed: &Placed, meta: &Value) -> ApiResult<()> {
         let config = &meta["config"];
-        self.tell(placed, far::CREATE, |_, q| (config.clone(), placed.cells.len()).put(q))?;
+        self.tell(placed, far::CREATE, |_, q| (config.clone(), placed.count()).put(q))?;
         for (field, spec) in meta["schema"].as_object().into_iter().flatten() {
             self.tell(placed, far::SCHEMA, |_, q| {
                 put_text(field, q);
@@ -3075,10 +3268,17 @@ impl Db {
         mut update: Update,
         again: bool,
     ) -> ApiResult<u64> {
+        update.check(&c.parts[0].read())?;
+        // Later, this server may lead again, but others can have moved the parts meanwhile.
+        let led = self.front_term()?.1;
+        // A move waits for all changes that have begun, and the others wait for it.
+        let _moves = placed.enter()?;
         if c.gate.is_closed() {
             return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")));
         }
-        update.check(&c.parts[0].read())?;
+        if !self.collections.read().values().any(|x| std::ptr::eq(&**x, c)) {
+            return Err(ApiError::Standby);
+        }
         if let Update::SetVectors(list, _) = &update {
             let ids: Vec<PointId> = list.iter().map(|p| p.0).collect();
             let find = || Ok(c.read().find(&ids).iter().position(Option::is_none));
@@ -3088,14 +3288,14 @@ impl Db {
                 return Err(ApiError::NotFound(m));
             }
         }
-        let own = update.split(placed.cells.len());
+        let own = update.split(placed.count());
         let asked: Vec<usize> =
             (0..own.len()).filter(|i| !update.names_points() || !own[*i].is_empty()).collect();
         let cells = placed.link(self.cells.get())?;
         let on = self.hold.read();
         let one = |n: usize| {
             let i = asked[n];
-            cells.change(placed.cells[i], &placed.name(i), far::CHANGE, again, &|q| {
+            cells.change_in(led, placed.cell(i), &placed.name(i), (far::CHANGE, again), &|q| {
                 update.put_for(&own[i], q);
                 again.put(q);
             })
@@ -3120,6 +3320,43 @@ impl Db {
     }
 
     fn update_here(&self, c: &Collection, name: &str, update: Update, again: bool) -> ApiResult<u64> {
+        // These make points smaller, so they are welcome when memory is short.
+        let grows = !matches!(
+            update,
+            Update::DeletePayload(..) | Update::ClearPayload(_) | Update::DeleteVectors(..)
+        );
+        let kind = Kind { plain: update.is_plain(), grows, again };
+        self.carry_out(c, name, kind, || {
+            let changes = c.held().changes(update)?;
+            for x in changes.iter().flatten() {
+                if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
+                    check_depth(&p.payload.values().collect::<Vec<_>>())?;
+                }
+            }
+            Ok(changes)
+        })
+    }
+
+    /// Stores points of a part that comes from another cell, exactly as they are there.
+    pub(crate) fn fill_part(&self, name: &str, points: Vec<Point>) -> ApiResult<()> {
+        let c = self.hidden(name)?;
+        let kind = Kind { plain: true, grows: true, again: true };
+        self.carry_out(&c, name, kind, || {
+            let inner = c.parts[0].read();
+            points.iter().try_for_each(|p| inner.check_point(p))?;
+            Ok(vec![points.into_iter().map(Change::Put).collect()])
+        })?;
+        Ok(())
+    }
+
+    /// `changes` works out what to do, for each part its own, while no other change can begin.
+    fn carry_out(
+        &self,
+        c: &Collection,
+        name: &str,
+        Kind { plain, grows, again }: Kind,
+        changes: impl FnOnce() -> ApiResult<Vec<Vec<Change>>>,
+    ) -> ApiResult<u64> {
         let entry = match c.share {
             0 => self.enter(c, name)?,
             _ => match c.gate.enter_within(SHORTLY) {
@@ -3130,21 +3367,11 @@ impl Db {
                 Some(entry) => entry,
             },
         };
-        if !update.is_plain() {
+        if !plain {
             // It would be worked out from points that others are about to replace.
             entry.settle();
         }
-        // These make points smaller, so they are welcome when memory is short.
-        let grows = !matches!(
-            update,
-            Update::DeletePayload(..) | Update::ClearPayload(_) | Update::DeleteVectors(..)
-        );
-        let changes = c.held().changes(update)?;
-        for x in changes.iter().flatten() {
-            if let Change::Put(p) | Change::Payload(p) | Change::Follow(p) = x {
-                check_depth(&p.payload.values().collect::<Vec<_>>())?;
-            }
-        }
+        let changes = changes()?;
         let number = || c.operations.fetch_add(1, Ordering::Relaxed);
         if changes.iter().all(|own| own.is_empty()) {
             return Ok(number());
@@ -3403,7 +3630,8 @@ mod tests {
         let (kind, settings) = frame::read(&mut rest).unwrap().unwrap();
         let mut settings: Value = serde_json::from_slice(&settings).unwrap();
         assert!(settings["placed"].is_null());
-        settings["placed"] = db.find("c").unwrap().placed.as_ref().unwrap().json();
+        let placed = db.find("c").unwrap().placed.clone().unwrap();
+        settings["placed"] = placed.json(&placed.cells());
         let forged = |settings: &Value| {
             let mut raw = Vec::new();
             frame::encode(&mut raw, kind, &serde_json::to_vec(settings).unwrap()).unwrap();
@@ -3420,7 +3648,7 @@ mod tests {
         db.import(Some("y"), false, &mut &forged(&settings)[..]).unwrap();
         let y = db.find("y").unwrap();
         let meta: Value = read_json(&y.meta()).unwrap();
-        assert_eq!((count("y"), y.placed.as_ref().unwrap().cells.len()), (50, parts::MOST));
+        assert_eq!((count("y"), y.placed.as_ref().unwrap().count()), (50, parts::MOST));
         assert_eq!(meta["config"]["shard_number"], json!(parts::MOST));
     }
 

@@ -37,7 +37,7 @@ These have no counterpart in Qdrant, and none of them changes an answer that Qdr
 
 These requests get an error that names the feature:
 
-- Shard keys and moving shards. A `shard_number` divides a collection over several installations, see [Collections over several machines](technical.md#collections-over-several-machines), and has no effect without them
+- Shard keys, replicas, and changing the number of shards. A `shard_number` divides a collection over several installations, and its parts can be moved, see [Collections over several machines](technical.md#collections-over-several-machines). It has no effect without them
 - Computing vectors from other objects than texts and pictures
 - Strict mode: a `strict_mode_config` with `enabled` set to `true`. With `false`, or without `enabled`, it is accepted and has no effect
 

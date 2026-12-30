@@ -15,14 +15,14 @@ use crate::parts::{Blend, Counts, Facets, Given, Order, Part, Scope, Search, Sta
 use crate::query::Shape;
 use crate::relay::{Connector, NEWEST, RETRY};
 use crate::rights;
-use crate::types::{ApiError, ApiResult, Fault, PointId, Vector};
+use crate::types::{ApiError, ApiResult, Fault, Point, PointId, Vector};
 use crate::wire::{put_all, put_text, Wire};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -38,20 +38,101 @@ const VERSION: u8 = 1;
 pub struct Placed {
     /// Different for every collection that was ever made, also if the name is the same.
     pub id: String,
-    /// The cell of each part, by its place in the list of cells.
-    pub cells: Vec<usize>,
+    /// The cell of each part, by its place in the list of cells. What is stored decides, and this
+    /// follows it.
+    cells: Vec<AtomicUsize>,
     /// What each part said last about its size.
     slots: Vec<AtomicUsize>,
-    /// Held by whoever changes the settings of all parts.
+    /// Held by whoever changes the settings of all parts, or moves one of them.
     pub settings: Mutex<()>,
+    /// Changes of points hold this for reading. A move keeps them out while it copies.
+    pub changes: RwLock<()>,
+    /// So many of them wait for a move.
+    waiting: AtomicUsize,
+    /// The move that is running.
+    moving: Mutex<Option<Moving>>,
     /// The way there. Known as soon as somebody asks for the collection.
     link: OnceLock<Arc<Cells>>,
+}
+
+/// A part on its way from one cell to another one.
+#[derive(Clone, Copy)]
+pub struct Moving {
+    pub part: usize,
+    pub from: usize,
+    pub to: usize,
+    /// What is done right now.
+    pub step: &'static str,
+}
+
+/// Until this is dropped, others see that a part is being moved.
+pub struct Shown<'a>(&'a Placed);
+
+impl Shown<'_> {
+    pub fn step(&self, step: &'static str) {
+        if let Some(m) = &mut *self.0.moving.lock() {
+            m.step = step;
+        }
+        // `GRAURI_SLOW_MOVE_MS`, only for tests: time to stop a server at this step.
+        static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
+        pause(&GIVEN, "GRAURI_SLOW_MOVE_MS");
+    }
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        *self.0.moving.lock() = None;
+    }
 }
 
 impl Placed {
     pub fn new(id: String, cells: Vec<usize>) -> Placed {
         let slots = cells.iter().map(|_| AtomicUsize::new(0)).collect();
-        Placed { id, cells, slots, settings: Mutex::new(()), link: OnceLock::new() }
+        let cells = cells.into_iter().map(AtomicUsize::new).collect();
+        let (settings, changes, moving) = (Mutex::new(()), RwLock::new(()), Mutex::new(None));
+        let waiting = AtomicUsize::new(0);
+        Placed { id, cells, slots, settings, changes, waiting, moving, link: OnceLock::new() }
+    }
+
+    /// The right to change points. While a part is moved, some wait for it, and the others hear
+    /// that at once.
+    pub fn enter(&self) -> ApiResult<RwLockReadGuard<'_, ()>> {
+        if let Some(entered) = self.changes.try_read() {
+            return Ok(entered);
+        }
+        let few = self.waiting.fetch_add(1, Ordering::SeqCst) < WAITING;
+        let entered = if few { self.changes.try_read_for(MOVED_FOR) } else { None };
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let m = "a part of the collection is being moved to another cell. Nothing was changed; send the request again later";
+        entered.ok_or_else(|| ApiError::Outside(m.into()))
+    }
+
+    /// Into how many parts the collection is divided.
+    pub fn count(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Where a part is now.
+    pub fn cell(&self, part: usize) -> usize {
+        self.cells[part].load(Ordering::SeqCst)
+    }
+
+    pub fn cells(&self) -> Vec<usize> {
+        (0..self.count()).map(|i| self.cell(i)).collect()
+    }
+
+    /// Takes over what is stored.
+    pub fn take(&self, cells: &[usize]) {
+        self.cells.iter().zip(cells).for_each(|(have, new)| have.store(*new, Ordering::SeqCst));
+    }
+
+    pub fn moving(&self) -> Option<Moving> {
+        *self.moving.lock()
+    }
+
+    pub fn show(&self, part: usize, from: usize, to: usize) -> Shown<'_> {
+        *self.moving.lock() = Some(Moving { part, from, to, step: "" });
+        Shown(self)
     }
 
     /// All cells. `known` are those that this server was started with.
@@ -68,8 +149,9 @@ impl Placed {
         format!("{HIDDEN}{}/{part}", self.id)
     }
 
-    pub fn json(&self) -> Value {
-        json!({"id": self.id, "cells": self.cells})
+    /// With its parts in these cells.
+    pub fn json(&self, cells: &[usize]) -> Value {
+        json!({"id": self.id, "cells": cells})
     }
 
     pub fn read(v: &Value) -> Option<Placed> {
@@ -169,8 +251,16 @@ pub type Term = (u64, u64, u64);
 pub const OCCUPIED: &str = "the collection is occupied";
 /// Changes of points wait so long for that.
 const OCCUPIED_FOR: Duration = Duration::from_secs(60);
+/// So many changes of a collection wait for a move. Each keeps one of the places for changes of all
+/// collections.
+const WAITING: usize = 64;
+/// And they wait so long, for the same reason as above. It is a little longer than a move takes if
+/// nothing else is set, so that the move is given up and not the change.
+const MOVED_FOR: Duration = Duration::from_secs(70);
 /// The answer to a change with a lower number.
 pub const OUTDATED: &str = "the front has sent something newer meanwhile";
+/// A standby hears of a move at most so much later than the leader.
+const HEARD: Duration = Duration::from_secs(2);
 /// A change is tried again for so long while a cell does not answer.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -223,8 +313,18 @@ impl Cells {
         (0..parts).map(|i| i % self.places.len()).collect()
     }
 
+    /// Whether these are two servers. In one server, a part would have the same name twice.
+    pub fn apart(&self, a: usize, b: usize) -> bool {
+        let same = match (self.places.get(a), self.places.get(b)) {
+            (Some(Place::Here), Some(Place::Here)) => true,
+            (Some(Place::There(a)), Some(Place::There(b))) => a == b,
+            _ => a == b,
+        };
+        !same
+    }
+
     /// What a cell is called in messages.
-    fn name(&self, cell: usize) -> String {
+    pub fn name(&self, cell: usize) -> String {
         match self.places.get(cell) {
             Some(Place::There(address)) => format!("the cell {address}"),
             _ => format!("the cell {cell}"),
@@ -249,8 +349,8 @@ impl Cells {
             Some(Place::There(address)) => {
                 let net = self.net.as_ref().expect("other cells come with a way to them");
                 let time = match way {
-                    Way::Slow => LONG,
                     Way::Soon(time) => time,
+                    Way::Slow => limits::left().unwrap_or(LONG) + Duration::from_secs(1),
                     _ => limits::left().unwrap_or(limits::USUAL) + Duration::from_secs(1),
                 };
                 let ask = net.ask(address, question, way, time);
@@ -308,19 +408,59 @@ impl Cells {
         rules: &[Value],
         put: &dyn Fn(&mut Vec<u8>),
     ) -> ApiResult<T> {
-        let end = Instant::now() + PATIENCE.min(limits::left().unwrap_or(PATIENCE));
+        let (end, name) = (Instant::now() + patience(), placed.name(part));
         loop {
-            match self.put_and_send(placed.cells[part], &placed.name(part), what, rules, put) {
+            let cell = placed.cell(part);
+            match self.put_and_send(cell, &name, what, rules, put) {
+                // It was moved since this server has looked where it is.
+                Ok((Err(ApiError::NotFound(m)), _))
+                    if m == not_here(&name) && Instant::now() < end && self.moved(placed, part, cell) => {}
                 Ok((done, slots)) => {
                     placed.slots[part].store(slots, Ordering::Relaxed);
                     return done;
                 }
-                Err(Lost::Never(_) | Lost::Maybe(_)) if Instant::now() < end => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m)) => return Err(ApiError::Outside(m)),
-                Err(Lost::Standby) => return Err(ApiError::Standby),
+                Err(lost) => once_more(lost, end)?,
             }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Whether a part that is not in this cell is in another one now. The leader knows that before
+    /// the old copy goes, so without a new place the part is missing. A standby waits a moment.
+    fn moved(&self, placed: &Placed, part: usize, cell: usize) -> bool {
+        let end = Instant::now() + HEARD.min(patience());
+        loop {
+            let Some(db) = self.db.upgrade() else { return false };
+            // First this: whoever leads now has seen all moves until now.
+            let last = db.still_leads() || Instant::now() >= end;
+            let Some(now) = db.placed(&placed.id) else { return false };
+            // Everything was loaded again, and only what is new hears of later changes.
+            if !std::ptr::eq(&*now, placed) {
+                placed.take(&now.cells());
+            }
+            if placed.cell(part) != cell || last {
+                return placed.cell(part) != cell;
+            }
+            drop((now, db));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Asks this cell about a part, wherever the part belongs. The answer is the newest state.
+    pub fn ask_newest<T: Wire>(
+        &self,
+        cell: usize,
+        name: &str,
+        what: u8,
+        put: &dyn Fn(&mut Vec<u8>),
+    ) -> ApiResult<T> {
+        let end = Instant::now() + patience();
+        loop {
+            match self.put_and_send(cell, name, (what, Way::Strict), &[], put) {
+                Ok((done, _)) => return done,
+                Err(lost) => once_more(lost, end)?,
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -335,12 +475,31 @@ impl Cells {
         put: &dyn Fn(&mut Vec<u8>),
     ) -> ApiResult<()> {
         let db = self.db.upgrade().ok_or(ApiError::Standby)?;
+        let led = db.front_term()?.1;
+        self.change_in(led, cell, name, (what, again), put)
+    }
+
+    /// The same, but only while this server leads for the time with the number `led`. If it leads
+    /// again later, others may have changed what the caller has looked at.
+    pub fn change_in(
+        &self,
+        led: (u64, u64),
+        cell: usize,
+        name: &str,
+        (what, again): (u8, bool),
+        put: &dyn Fn(&mut Vec<u8>),
+    ) -> ApiResult<()> {
+        let db = self.db.upgrade().ok_or(ApiError::Standby)?;
         let begun = Instant::now();
-        let mut end = begun + PATIENCE;
+        let mut end = begun + patience();
+        let occupied = limits::left().unwrap_or(OCCUPIED_FOR).min(OCCUPIED_FOR);
         // Tests have this process at several places. It is always the first one.
         let place = if matches!(self.places.get(cell), Some(Place::Here)) { 0 } else { cell };
         loop {
             let (front, epoch) = db.front_term()?;
+            if epoch != led {
+                return Err(ApiError::Standby);
+            }
             let term: Term = (epoch.0, epoch.1, self.lost.load(Ordering::SeqCst));
             let way = if what >= SCHEMA { Way::Slow } else { Way::Change };
             let sent = self.put_and_send::<()>(cell, name, (what, way), &[], &|q| {
@@ -361,12 +520,12 @@ impl Cells {
                 // As in an undivided collection, changes wait until it is done. But not for long: a
                 // client that has given up must not find its change after a newer one.
                 Ok((Err(ApiError::Outside(m)), _)) if m == OCCUPIED => {
-                    if what == DELETE || begun.elapsed() > OCCUPIED_FOR {
+                    if what == DELETE || begun.elapsed() > occupied {
                         let m = "a part of the collection is busy with a change of its settings. Nothing was changed there; try again later";
                         return Err(ApiError::Outside(m.into()));
                     }
                     std::thread::sleep(Duration::from_millis(200));
-                    end = Instant::now() + PATIENCE;
+                    end = Instant::now() + patience();
                 }
                 Ok((done, _)) => return done,
                 Err(Lost::Never(_)) if Instant::now() < end => {
@@ -395,7 +554,7 @@ impl Cells {
         after: Option<PointId>,
         most: usize,
     ) -> ApiResult<Vec<(PointId, Vec<u8>)>> {
-        let cell = self.name(placed.cells[part]);
+        let cell = self.name(placed.cell(part));
         let rows = self.ask(placed, part, (ROWS, Way::Strict), &[], &|q| (after, most).put(q));
         rows.map_err(|e| match e {
             // The cell has answered, but without its name.
@@ -480,6 +639,20 @@ impl Cells {
     }
 }
 
+/// How long a question is asked again if a cell does not answer.
+fn patience() -> Duration {
+    PATIENCE.min(limits::left().unwrap_or(PATIENCE))
+}
+
+/// Whether a question that changes nothing can be asked again.
+fn once_more(lost: Lost, end: Instant) -> ApiResult<()> {
+    match lost {
+        Lost::Never(_) | Lost::Maybe(_) if Instant::now() < end => Ok(()),
+        Lost::Never(m) | Lost::Maybe(m) | Lost::Refused(m) => Err(ApiError::Outside(m)),
+        Lost::Standby => Err(ApiError::Standby),
+    }
+}
+
 impl Net {
     async fn ask(&self, address: &str, question: Vec<u8>, way: Way, time: Duration) -> Result<Vec<u8>, Lost> {
         let scheme = if self.encrypted { "https" } else { "http" };
@@ -516,7 +689,7 @@ impl Net {
 }
 
 const STATE: u8 = 1;
-const COUNT: u8 = 2;
+pub const COUNT: u8 = 2;
 const FIND: u8 = 3;
 const SCAN: u8 = 4;
 const SAMPLE: u8 = 5;
@@ -531,6 +704,10 @@ const POINTS: u8 = 13;
 const FACET: u8 = 14;
 const FAILED: u8 = 15;
 const LIST: u8 = 16;
+/// The next points after an id, as they are stored. For a move.
+pub const COPY: u8 = 20;
+/// Stores such points as they are. This is a change.
+pub const FILL: u8 = 21;
 /// Of a backup of all cells: keep this moment, and whether it is stored.
 const MARK: u8 = 30;
 const MARKED: u8 = 31;
@@ -553,6 +730,26 @@ pub const ADD_VECTOR: u8 = 69;
 pub const REMOVE_VECTOR: u8 = 70;
 /// All settings as they are given, instead of some of them.
 pub const REPLACE: u8 = 71;
+
+fn changes(what: u8) -> bool {
+    what >= CHANGE || matches!(what, FILL | STORED)
+}
+
+/// So many bytes of points are copied at a time. Larger questions and answers count as memory of
+/// all requests together.
+const COPIED: usize = 900 << 10;
+
+/// `GRAURI_MOVE_SECONDS`.
+static MOVE_TIME: AtomicU64 = AtomicU64::new(60);
+
+pub fn set_move_time(seconds: u64) {
+    MOVE_TIME.store(seconds, Ordering::Relaxed);
+}
+
+/// A move keeps changes of the collection out for at most so long.
+pub fn move_time() -> Duration {
+    Duration::from_secs(MOVE_TIME.load(Ordering::Relaxed))
+}
 
 // ---------- the side that asks ----------
 
@@ -586,7 +783,7 @@ impl Far {
             strict: STRICT.get(),
             names: RwLock::default(),
         };
-        (0..placed.cells.len()).map(one).collect()
+        (0..placed.count()).map(one).collect()
     }
 
     fn ask<T: Wire>(&self, what: u8, put: impl Fn(&mut Vec<u8>)) -> ApiResult<T> {
@@ -815,8 +1012,8 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
         reply(0, 0, Err(ApiError::Outside("this cell has another version than the front".into())));
         return out;
     };
-    let (changes, set) = (what >= CHANGE || what == STORED, matches!(what, MARK | MARKED));
-    if reads && (changes || set) {
+    let set = matches!(what, MARK | MARKED);
+    if reads && (changes(what) || set) {
         reply(0, 0, Err(unread()));
         return out;
     }
@@ -827,8 +1024,8 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
         reply(0, 0, done);
         return out;
     }
-    if changes {
-        let done = change(db, &name, what, b);
+    if changes(what) {
+        let done = limits::unlimited(|| change(db, &name, what, b));
         if matches!(done, Err(ApiError::Storage(Error::Fenced))) && db.ha.is_none() {
             // Answers from this process would be outdated from now on.
             eprintln!("{}; stopping", Error::Fenced);
@@ -862,7 +1059,7 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
     let mut slots = 0;
     let c = db.hidden(&name);
     let work = || {
-        let c = c.as_ref().map_err(|_| gone(&name))?;
+        let c = c.as_ref().map_err(|_| ApiError::NotFound(not_here(&name)))?;
         let parse = |v: &Value| Ok(Arc::new(Filter::parse(Some(v))?.ok_or_else(unread)?));
         let rules: Vec<Arc<Filter>> = rules.iter().map(parse).collect::<ApiResult<_>>()?;
         // Without rules, too: this thread can belong to a request that has some.
@@ -896,8 +1093,8 @@ fn backed_up(db: &Db, what: u8, b: &mut &[u8]) -> ApiResult<Vec<u8>> {
     Ok(raw)
 }
 
-fn gone(name: &str) -> ApiError {
-    ApiError::NotFound(format!("Not found: there is no `{name}` in this cell"))
+fn not_here(name: &str) -> String {
+    format!("Not found: there is no `{name}` in this cell")
 }
 
 fn unread() -> ApiError {
@@ -907,7 +1104,11 @@ fn unread() -> ApiError {
 /// `GRAURI_SLOW_SETTINGS_MS`, only for tests: as if all points had to be read.
 pub fn slowly() {
     static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
-    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_SLOW_SETTINGS_MS").ok()?.parse().ok());
+    pause(&GIVEN, "GRAURI_SLOW_SETTINGS_MS");
+}
+
+fn pause(given: &OnceLock<Option<u64>>, name: &str) {
+    let given = given.get_or_init(|| std::env::var(name).ok()?.parse().ok());
     given.iter().for_each(|ms| std::thread::sleep(Duration::from_millis(*ms)));
 }
 
@@ -929,6 +1130,7 @@ fn change(db: &Db, name: &str, what: u8, b: &mut &[u8]) -> ApiResult<()> {
             let _stored = (what == STORED).then(as_stored);
             db.change_part(name, update, again)?;
         }
+        FILL => db.fill_part(name, Vec::read(b).ok_or_else(unread)?)?,
         CREATE => {
             let (config, share) = <(Value, usize)>::read(b).ok_or_else(unread)?;
             db.create_part(name, config, share)?;
@@ -1070,6 +1272,21 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
             let all: Option<Vec<&Filter>> = all.as_ref().map(|a| a.iter().collect());
             let inner = c.parts[0].read();
             ids(&inner, &Part::scan(&*inner, from, all.as_deref(), skip, limit)).put(out);
+        }
+        COPY => {
+            let after = Option::read(b).ok_or_else(unread)?;
+            let inner = c.parts[0].read();
+            let (mut n, mut page) = (0usize, Vec::new());
+            for slot in inner.scan(after, None).filter(|s| Some(inner.id(*s)) != after) {
+                inner.point(slot).put(&mut page);
+                n += 1;
+                if page.len() > COPIED {
+                    break;
+                }
+            }
+            // The same as a list of them.
+            n.put(out);
+            out.extend(page);
         }
         SAMPLE => {
             let read = |b: &mut &[u8]| Some((Filters::read(b)?, usize::read(b)?));
@@ -1240,6 +1457,17 @@ impl Wanted {
             _ => return None,
         };
         Some(Wanted { using, what })
+    }
+}
+
+impl Wire for Point {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.id.put(out);
+        self.payload.put(out);
+        self.vectors.put(out);
+    }
+    fn read(b: &mut &[u8]) -> Option<Point> {
+        Some(Point { id: Wire::read(b)?, payload: Wire::read(b)?, vectors: Wire::read(b)? })
     }
 }
 

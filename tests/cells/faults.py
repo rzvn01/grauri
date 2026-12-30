@@ -12,6 +12,8 @@ Kubernetes does. The first cell is the front.
   late      a change is held back on its way to a cell until long after its sender gave it up
   both      kill the leaders of the front and of a cell at once
   make      make and delete collections while leaders die: no part may stay that belongs to none
+  move      move parts from cell to cell while another one of these happens: afterwards every part is
+            in one cell only
 
 Every acknowledged write must be there afterwards, a point that was deleted must be gone, and
 values never go backwards. Every request that writes points also brings one with an id that is
@@ -27,7 +29,7 @@ import atexit, http.client, json, os, random, shutil, signal, socket, subprocess
 # A run without a seed chooses one, so that the end can name it.
 os.environ.setdefault("SEED", str(time.time_ns()))
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["front", "cell", "freeze", "away", "late", "both", "make"]
+FAULTS = sys.argv[3:] or ["front", "cell", "freeze", "away", "late", "both", "make", "move"]
 R, KEY, BASE, WRITERS, PARTS = random.Random(int(os.environ.get("SEED", time.time_ns()))), "the-key-of-all-cells", int(os.environ.get("PORT", 7300)), 4, 6
 ROOT = tempfile.mkdtemp(prefix="cells-")
 procs, wrong, finished, why = {}, [], threading.Event(), {}
@@ -320,8 +322,58 @@ def parts(cell):
     return int(re.search(r"grauri_parts (\d+)", raw_names).group(1))
 
 
+def move(part, to, timeout=100):
+    """Brings a part to this cell, if it is in another one."""
+    at = {s["shard_id"]: s.get("peer_id", 0) for c in [call("GET", C + "/cluster")] for s in c["local_shards"] + c["remote_shards"]}[part]
+    if at != to:
+        call("POST", C + "/cluster", {"move_shard": {"shard_id": part, "from_peer_id": at, "to_peer_id": to}}, timeout)
+        stats["moves"] = stats.get("moves", 0) + 1
+
+
 def carry_out(fault):
-    if fault in ("front", "cell", "both"):
+    if fault == "move":
+        stop = threading.Event()
+
+        def busy():
+            r = random.Random(R.random())
+            while not stop.is_set():
+                try:
+                    move(r.randrange(PARTS), r.randrange(3))
+                except OSError as e:
+                    # A move whose answer was lost can still be carried out, and then the part is elsewhere.
+                    if str(e)[:3].isdigit() and str(e)[:3] not in ("409", "502", "503") and "is in cell" not in str(e):
+                        wrong.append(f"a move is refused: {e}")
+                    stats["moves given up"] = stats.get("moves given up", 0) + 1
+                    why[str(e)[:110]] = why.get(str(e)[:110], 0) + 1
+                    time.sleep(0.1)
+        mover = threading.Thread(target=busy)
+        mover.start()
+        for k in range(2):
+            time.sleep(R.uniform(0.2, 1.5))
+            # A late change is the most dangerous one, so it comes in every run.
+            carry_out(R.choice(("front", "cell", "freeze", "away", "late", "both")) if k or rounds["move"] else "late")
+        stop.set()
+        mover.join()
+        # Where they were at first, as the other faults expect it. What was left behind has to go.
+        end = time.time() + 90
+        for part in range(PARTS):
+            while True:
+                try:
+                    move(part, part % 3)
+                    break
+                except OSError as e:
+                    assert time.time() < end, f"part {part} cannot be moved back: {e}"
+                    time.sleep(0.2)
+        while (have := [parts(c) for c in range(3)]) != [PARTS // 3] * 3:
+            assert time.time() < end, f"after moves, the cells have {have} parts instead of {PARTS // 3} each"
+            time.sleep(0.5)
+        # A front that did not know whether a move was stored has ended.
+        for (cell, i), p in list(procs.items()):
+            if p.poll() is not None:
+                assert (cell, p.returncode) == (0, 5), f"a server of cell {cell} has ended with {p.returncode}"
+                stats["ended"] = stats.get("ended", 0) + 1
+                start(cell, i)
+    elif fault in ("front", "cell", "both"):
         down = ([kill(0)] if fault != "cell" else []) + ([kill(R.choice((1, 2)))] if fault != "front" else [])
         time.sleep(R.uniform(0, 3))
         [start(*d) for d in down]
@@ -427,6 +479,8 @@ except Exception as e:
     error = f"end: {type(e).__name__}: {e}"
 text = "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").read() for c in range(3) for i in (0, 1))
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
+if rounds.get("move") and not stats["held back"]:
+    wrong.append("no change was held back")
 print("  rounds:", rounds)
 [print(f"  {n} times {m}") for m, n in sorted(why.items(), key=lambda x: -x[1])[:5]]
 if checked:

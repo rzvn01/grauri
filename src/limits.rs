@@ -191,6 +191,15 @@ pub fn own(e: ApiError) -> ApiError {
     }
 }
 
+/// Runs `f` without the limits of the request of this thread. For changes that are carried out for
+/// it in this process: they always run to the end.
+pub fn unlimited<T>(f: impl FnOnce() -> T) -> T {
+    let outer = WORK.replace(None);
+    let done = catch_unwind(AssertUnwindSafe(f));
+    WORK.set(outer);
+    done.unwrap_or_else(|e| resume_unwind(e))
+}
+
 /// Ends the request with this error, wherever it is. Only for requests that run within limits.
 pub fn fail(e: ApiError) -> ! {
     // No message in the log, unlike a panic.

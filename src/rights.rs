@@ -417,6 +417,9 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("PUT", "collections/*", Never),
     ("PATCH", "collections/*", Never),
     ("DELETE", "collections/*", Never),
+    // Its numbers of points are of all.
+    ("GET", "collections/*/cluster", Unlimited),
+    ("POST", "collections/*/cluster", Never),
     ("GET", "collections/*/exists", Open),
     ("GET", "collections/*/aliases", Open),
     ("PUT", "collections/*/vectors/*", Unlimited),

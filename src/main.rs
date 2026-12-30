@@ -1094,6 +1094,11 @@ async fn run() {
         Some(Ok(n)) if (2..=86400).contains(&n) => recall::start(n),
         Some(_) => fail("GRAURI_RECALL_SECONDS must be 0 or a number from 2 to 86400", 2),
     }
+    match env("GRAURI_MOVE_SECONDS").map(|v| v.parse::<u64>()) {
+        None => {}
+        Some(Ok(n)) if (1..=3600).contains(&n) => far::set_move_time(n),
+        Some(_) => fail("GRAURI_MOVE_SECONDS must be a number from 1 to 3600", 2),
+    }
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
     let start = Instant::now();

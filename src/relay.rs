@@ -118,6 +118,8 @@ impl Relay {
         let path = r.uri().path();
         path == "/users"
             || path.starts_with("/backups")
+            // And which part it moves.
+            || path.ends_with("/cluster")
             // In a group, these files are on the volume of the leader.
             || self.ha.group().is_some() && path.contains("/snapshots")
             // A code of the provider works only once, and the account is stored.
