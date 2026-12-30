@@ -3,12 +3,13 @@
 
 usage: ha_load.py <seconds> <url of the service> <url of pod 1> <url of pod 2> ...
 GRAURI_API_KEY is the key. Every acknowledged write must be on every pod afterwards, and a
-write must be visible on the pod that acknowledged it. Every request also brings a point with an
-id that is never used again: such a point must be on every pod at the end once its request was
-acknowledged, and on none once its deleting was acknowledged.
+write must be visible on the pod that acknowledged it. Every request of the writers also brings a
+point with an id that is never used again: such a point must be on every pod at the end once its
+request was acknowledged, and on none once its deleting was acknowledged.
 
-SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point behind the back of
-the writers in the middle of the run, which must end with a failure that names the point."""
+SEED is the seed of the choices, but the course of a run also depends on the time. SABOTAGE=lose
+deletes one acknowledged point behind the back of the writers in the middle of the run, which must
+end with a failure that names the point."""
 import http.client, json, os, random, sys, threading, time
 from urllib.parse import urlparse
 
@@ -20,17 +21,20 @@ acked, wrong, pauses = [0] * WRITERS, [], []
 # Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
 # those whose deleting was acknowledged. A request without an answer leaves its point in neither.
 there, gone, FIRST = set(), set(), 10**6
+# With this header, a standby that is behind what was written through it refuses a request. Without
+# it, the leader would answer in its place.
+OWN = {"x-grauri-forwarded": "1"}
 stats = {"writes": 0, "deletes": 0, "retries": 0, "searches": 0, "failed searches": 0}
 finished = threading.Event()
 
 
-def call(url, method, path, body=None, timeout=30):
+def call(url, method, path, body=None, timeout=30, **head):
     kept.all = getattr(kept, "all", {})
     c = kept.all.pop(url, None) or http.client.HTTPConnection(urlparse(url).netloc, timeout=timeout)
     if c.sock:
         c.sock.settimeout(timeout)
     try:
-        c.request(method, path, None if body is None else json.dumps(body), HEAD)
+        c.request(method, path, None if body is None else json.dumps(body), {**HEAD, **head})
         r = c.getresponse()
         raw = r.read()
     except (OSError, http.client.HTTPException) as e:
@@ -42,10 +46,10 @@ def call(url, method, path, body=None, timeout=30):
     return json.loads(raw)["result"]
 
 
-def write(t):
+def write(t, seed):
     """Ten points get a new value again and again. Every request also brings a point of its own,
     and every eighth of those is deleted later."""
-    r, n, k, short = random.Random(R.random()), 0, 0, []
+    r, n, k, short = random.Random(seed), 0, 0, []
     while not finished.is_set():
         n, begin = n + 1, time.time()
         while True:
@@ -90,21 +94,23 @@ def write(t):
 
 def lose():
     """Deletes an acknowledged point that no writer will ask for: they delete only every eighth."""
-    lost = R.choice(sorted(i for i in set(there) if i % 8))
+    lost, end = R.choice(sorted(i for i in set(there) if i % 8)), time.time() + 60
     while True:
         try:
             call(SERVICE, "POST", C + "/points/delete?wait=true", {"points": [lost]})
             break
         except OSError:
+            if time.time() > end:
+                raise
             time.sleep(0.1)
     print(f"sabotage: point {lost} was acknowledged and is now deleted behind the back of the writers", flush=True)
 
 
 def scroll(url):
-    """The ids of all points of a pod, page by page."""
+    """The ids of all points that a pod has itself, page by page."""
     found, at = set(), None
     while True:
-        page = call(url, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, "with_payload": False})
+        page = call(url, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, "with_payload": False}, **OWN)
         found, at = found | {p["id"] for p in page["points"]}, page["next_page_offset"]
         if at is None:
             return found
@@ -126,7 +132,8 @@ call(SERVICE, "DELETE", C)
 call(SERVICE, "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})
 call(SERVICE, "PUT", C + "/points?wait=true", {"points": [{"id": 9000 + i, "vector": [0, i]} for i in range(10)]})
 time.sleep(1)
-threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=search) for _ in range(2)]
+# They do not keep the program alive if it fails here.
+threads = [threading.Thread(target=write, args=(t, R.random()), daemon=True) for t in range(WRITERS)] + [threading.Thread(target=search, daemon=True) for _ in range(2)]
 [t.start() for t in threads]
 time.sleep(SECONDS / 2)
 if os.environ.get("SABOTAGE") == "lose":
@@ -138,7 +145,7 @@ end = time.time() + 120
 for pod in PODS:
     while True:
         try:
-            have = {p["id"]: p["payload"]["n"] for p in call(pod, "POST", C + "/points", {"ids": [t * 100 + i for t in range(WRITERS) for i in range(10)]})}
+            have = {p["id"]: p["payload"]["n"] for p in call(pod, "POST", C + "/points", {"ids": [t * 100 + i for t in range(WRITERS) for i in range(10)]}, **OWN)}
             behind, ids = [(t, acked[t], have.get(t * 100 + i)) for t in range(WRITERS) for i in range(10) if have.get(t * 100 + i, 0) < acked[t]], scroll(pod)
             found = {"lacks acknowledged writes": behind, "lacks acknowledged points": sorted(there - ids), "has deleted points again": sorted(gone & ids)}
             problem = "; ".join(f"{pod} {what}: {rows[:3]}" for what, rows in found.items() if rows)

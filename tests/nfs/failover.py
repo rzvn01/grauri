@@ -12,13 +12,15 @@ usage: failover.py <grauri binary> <seconds> [fault ...]
 
 Every acknowledged write must be on both servers afterwards, a write must be
 visible on the server that acknowledged it, and values never go backwards.
-Every request also brings a point with an id that is never used again: such a
-point must stay on both servers once its request was acknowledged, and be gone
-for good once its deleting was acknowledged.
+Every request that writes points also brings one with an id that is never used
+again: such a point must stay on both servers once its request was acknowledged,
+and be gone for good once its deleting was acknowledged.
 
-SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point
-behind the back of the writers in the middle of the run, which must end with a
-failure that names the point."""
+SEED is the seed of the choices: the faults, their order and their lengths. What
+a server does in the meantime depends on the time, so the same seed does not
+repeat a run exactly. SABOTAGE=lose deletes one acknowledged point behind the
+back of the writers in the middle of the run, which must end with a failure that
+names the point."""
 import atexit, http.client, json, os, random, signal, subprocess, sys, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
@@ -56,7 +58,7 @@ def connect(n, timeout):
     return http.client.HTTPConnection(f"10.213.{n}.2", 7000, timeout=timeout)
 
 
-def call(n, method, path, body=None, timeout=30):
+def call(n, method, path, body=None, timeout=30, **head):
     """Connections are kept, as real clients do."""
     if not hasattr(kept, "all"):
         kept.all = {}
@@ -64,7 +66,7 @@ def call(n, method, path, body=None, timeout=30):
     if c.sock:
         c.sock.settimeout(timeout)
     try:
-        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json"})
+        c.request(method, path, None if body is None else json.dumps(body), {"content-type": "application/json", **head})
         r = c.getresponse()
         raw = r.read()
     except (OSError, http.client.HTTPException) as e:
@@ -103,10 +105,10 @@ def ready(n):
 C = "/collections/f"
 
 
-def write(t):
+def write(t, seed):
     """Ten points get a new value again and again. Every request also brings a point of its own,
     and every eighth of those is deleted later."""
-    r, n, k, short = random.Random(R.random()), 0, 0, []
+    r, n, k, short = random.Random(seed), 0, 0, []
     while not finished.is_set():
         n += 1
         sent[t] = n
@@ -151,8 +153,8 @@ def write(t):
         time.sleep(0.005)
 
 
-def read():
-    r = random.Random(R.random())
+def read(seed):
+    r = random.Random(seed)
     while not finished.is_set():
         on, t = r.choice(NODES), r.randrange(WRITERS)
         try:
@@ -176,11 +178,26 @@ def cut(n, on):
         subprocess.run(["ip", "netns", "exec", f"node{n}", "iptables", "-w", "-A" if on else "-D", chain, flag, "eth0", "-j", "DROP"], check=True)
 
 
+def own(n, body, patience=15):
+    """A page of what a server has itself. With this header, a standby that is behind what was
+    written through it refuses the request. Without it, the leader would answer in its place."""
+    until = time.time() + patience
+    while True:
+        try:
+            return call(n, "POST", C + "/points/scroll", body, **{"x-grauri-forwarded": "1"})
+        except OSError as e:
+            if "does not lead" not in str(e):
+                raise
+            if time.time() > until:
+                raise OSError(f"server {n} stays behind what was written through it")
+            time.sleep(0.002)
+
+
 def scroll(n, **more):
-    """All points of a server, page by page."""
+    """All points that a server has itself, page by page."""
     found, at = [], None
     while True:
-        page = call(n, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, **more})
+        page = own(n, {"limit": 20000, "offset": at, **more})
         found, at = found + page["points"], page["next_page_offset"]
         if at is None:
             return found
@@ -192,14 +209,17 @@ def compare():
     floor, must, never = list(acked), set(there), set(gone)
     end = time.time() + 30
     while True:
-        dumps = [{p["id"]: p["payload"]["n"] for p in call(n, "POST", C + "/points/scroll", {"limit": 1000})["points"]} for n in NODES]
-        have = [{p["id"] for p in scroll(n, with_payload=False)} for n in NODES]
-        # What a writer asked to delete meanwhile may be gone.
-        must &= there
-        found = {"acknowledged writes are missing (server, writer)": [(n, t) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]],
-                 "acknowledged points are missing (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(must - h)],
-                 "deleted points are back (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(never & h)]}
-        behind = "; ".join(f"{what}: {rows[:12]}" for what, rows in found.items() if rows)
+        try:
+            dumps = [{p["id"]: p["payload"]["n"] for p in own(n, {"limit": 1000})["points"]} for n in NODES]
+            have = [{p["id"] for p in scroll(n, with_payload=False)} for n in NODES]
+            # What a writer asked to delete meanwhile may be gone.
+            must &= there
+            found = {"acknowledged writes are missing (server, writer)": [(n, t) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]],
+                     "acknowledged points are missing (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(must - h)],
+                     "deleted points are back (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(never & h)]}
+            behind = "; ".join(f"{what}: {rows[:12]}" for what, rows in found.items() if rows)
+        except OSError as e:
+            behind = repr(e)
         if not behind:
             return len(must), len(never)
         assert time.time() < end, behind
@@ -225,7 +245,7 @@ for n in NODES:
 leader()
 call(1, "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})
 call(2, "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
-threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(3)]
+threads = [threading.Thread(target=write, args=(t, R.random())) for t in range(WRITERS)] + [threading.Thread(target=read, args=(R.random(),)) for _ in range(3)]
 [t.start() for t in threads]
 rounds, pauses, until = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS
 error, checked, sabotage = None, None, os.environ.get("SABOTAGE") == "lose"
@@ -292,7 +312,7 @@ for f in FAULTS:
         s = sorted(pauses[f])
         print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
 if checked:
-    print(f"  at the end both servers had all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
+    print(f"  at the end both servers had themselves all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
 print(f"failover: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {SEED}")
