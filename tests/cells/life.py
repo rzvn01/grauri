@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """What can go wrong around cells: wrong lists, a setting that takes long or is interrupted, a new
-certificate, and a backup that is restored into new servers.
+certificate, and backups that are restored into new servers.
 usage: life.py <grauri binary> [part ...]
 
-Needs openssl for the certificate, and for the backup an S3 server: S3, S3_KEY, S3_SECRET and S3_CA."""
+Needs openssl for the certificate. The parts backup, moment, separate, away and refused need an S3 server:
+S3, S3_KEY, S3_SECRET and S3_CA. The part separate shows what happens without sets, so it has to fail."""
 import atexit, http.client, json, os, shutil, signal, ssl, subprocess, sys, tempfile, threading, time
 
 BIN, KEY, BASE = sys.argv[1], "the-key-of-all-cells", int(os.environ.get("PORT", 7500))
@@ -192,9 +193,13 @@ def certificate():
     print("certificate: cells are reached with the new one", flush=True)
 
 
-def backup():
+def stored(part, name):
     s3 = os.environ["S3"]  # https://address/bucket
-    env = lambda n: {"GRAURI_BACKUP_URL": f"{s3}/cells-{os.getpid()}-{n}", "GRAURI_BACKUP_ACCESS_KEY": os.environ["S3_KEY"], "GRAURI_BACKUP_SECRET_KEY": os.environ["S3_SECRET"], **({"GRAURI_BACKUP_CA": os.environ["S3_CA"]} if "S3_CA" in os.environ else {})}
+    return {"GRAURI_BACKUP_URL": f"{s3}/{part}-{os.getpid()}-{name}", "GRAURI_BACKUP_ACCESS_KEY": os.environ["S3_KEY"], "GRAURI_BACKUP_SECRET_KEY": os.environ["S3_SECRET"], **({"GRAURI_BACKUP_CA": os.environ["S3_CA"]} if "S3_CA" in os.environ else {})}
+
+
+def backup():
+    env = lambda n: stored("cells", n)
     start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
     fill(A)
     ok(A, "PUT", "/collections/one", {"vectors": {}})
@@ -216,6 +221,150 @@ def backup():
     assert status == 400 and "cells" in str(body), (status, body)
     stop()
     print("backup: the same points from new servers", flush=True)
+
+
+def make(port):
+    """A backup now. The first one after the start can be running."""
+    while (r := ask(port, "POST", "/backups"))[0] == 409:
+        time.sleep(0.05)
+    assert r[0] == 200, r
+    return r[1]["result"]
+
+
+def one_moment(part, back):
+    """Writers go on while the backups are made. Afterwards every batch, of which each cell has some
+    points, must be there as a whole or not at all, and all of those from before the backup."""
+    env = lambda n: stored(part, n)
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+    ok(A, "PUT", "/collections/f", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 3})
+    numbers, done, end, size = iter(range(10**9)), set(), threading.Event(), 12
+
+    def write():
+        while not end.is_set():
+            n = next(numbers)
+            ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": n * size + i, "vector": [n, i], "payload": {"batch": n}} for i in range(size)]})
+            done.add(n)
+    all = [threading.Thread(target=write) for _ in range(4)]
+    [t.start() for t in all]
+    time.sleep(3)
+    before = set(done)
+    begin = time.time()
+    ask_for = back()
+    took, during = time.time() - begin, len(done) - len(before)
+    time.sleep(0.5)
+    end.set(), [t.join() for t in all]
+    total = len(done)
+    assert during > 0 and total > len(before) + during, "nothing was written during the backups or after them"
+    stop()
+    for n in "abd":
+        os.rename(f"{ROOT}/{n}", f"{ROOT}/old-{part}-{n}")
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+    [ok(p, "POST", "/backups/restore", ask_for) for p in (A, B, D)]
+    time.sleep(12)
+    found, offset = {}, None
+    while True:
+        page = ok(A, "POST", "/collections/f/points/scroll", {"limit": 5000, "offset": offset})
+        for p in page["points"]:
+            found.setdefault(p["payload"]["batch"], []).append(p["id"])
+        offset = page["next_page_offset"]
+        if offset is None:
+            break
+    stop()
+    torn = {n: len(ids) for n, ids in found.items() if len(ids) != size}
+    print(f"{part}: {len(before)} batches before the backup, {during} more in the {took:.2f} s that it took, {total} in the end; restored {len(found)}, of these {len(torn)} incomplete, {len(before - set(found))} missing", flush=True)
+    assert not torn, f"batches of {size} points of which only some are there: {dict(list(torn.items())[:8])}"
+    assert before <= set(found), f"missing: {sorted(before - set(found))[:8]}"
+    assert len(found) < total, "the last batches were written after the backup"
+
+
+def moment():
+    def back():
+        made = make(A)
+        assert len(made["backups"]) == 3 and made["backups"][0] == made["name"], made
+        assert [b.get("set") for b in ok(A, "GET", "/backups")].count(made["set"]) == 1
+        return {"set": made["set"]}
+    one_moment("moment", back)
+    print("moment: all cells show the same moment", flush=True)
+
+
+def separate():
+    """Each installation makes its own backup, one after the other, as if there were no sets. In B and D
+    these are ordinary backups. The one of A is a set, and is not restored as one."""
+    def back():
+        [make(p) for p in (A, B, D)]
+        return {"backup": "latest"}
+    one_moment("separate", back)
+
+
+def away():
+    """Without one of the cells there is no set, and changes that do not need it go on."""
+    env = lambda n: stored("away", n)
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+    fill(A)
+    # This one has no part in the third cell.
+    ok(A, "PUT", "/collections/g", {"vectors": {}, "shard_number": 2})
+    made, longest, end = make(A), [0], threading.Event()
+
+    def write(first):
+        n = first
+        while not end.is_set():
+            n, begin = n + 1, time.time()
+            ok(A, "PUT", "/collections/g/points?wait=true", {"points": [{"id": n * 10 + i, "vector": {}} for i in range(6)]})
+            longest[0] = max(longest[0], time.time() - begin)
+    all = [threading.Thread(target=write, args=(i * 10**6,)) for i in range(4)]
+    [t.start() for t in all]
+    # A change that needs the third cell waits for it, and a backup waits for this change.
+    waits = threading.Thread(target=ask, args=(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [1, 1]} for i in range(12)]}))
+    steps = {"frozen": lambda: procs["d"].send_signal(signal.SIGSTOP), "gone": lambda: procs["d"].kill(), "waited for": lambda: (waits.start(), time.sleep(0.5))}
+    for how, step in steps.items():
+        step()
+        longest[0], begin = 0, time.time()
+        status, body = ask(A, "POST", "/backups")
+        took = time.time() - begin
+        time.sleep(1)
+        why = "did not end" if how == "waited for" else str(D)
+        assert status == 502 and "no backup of all cells was made" in str(body) and why in str(body), (status, body)
+        assert [b["set"] for b in ok(A, "GET", "/backups") if "set" in b] == [made["set"]], "a set without all cells"
+        assert took < 15 and 0 < longest[0] < 7, f"the answer took {took:.1f} s, and the longest write {longest[0]:.1f} s"
+        print(f"away: a cell is {how}: no set after {took:.1f} s, the longest write meanwhile took {longest[0]:.1f} s: {body['status']['error']}", flush=True)
+    procs.pop("d").wait(20)
+    start("d", D, **env("d"))
+    waits.join()
+    again = make(A)
+    assert again["set"] > made["set"] and len(again["backups"]) == 3, again
+    end.set(), [t.join() for t in all]
+    stop()
+    print("away: with all cells there is a set again", flush=True)
+
+
+def refused():
+    """What is not complete is not restored as a set."""
+    import boto3
+    from botocore.config import Config
+    at, bucket = os.environ["S3"].rsplit("/", 1)
+    s3 = boto3.client("s3", endpoint_url=at, aws_access_key_id=os.environ["S3_KEY"], aws_secret_access_key=os.environ["S3_SECRET"], region_name="us-east-1", verify=os.environ.get("S3_CA"), config=Config(s3={"addressing_style": "path"}))
+    env = lambda n: stored("refused", n)
+    key = lambda n, what: env(n)["GRAURI_BACKUP_URL"].split(f"/{bucket}/", 1)[1] + "/" + what
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+    fill(A)
+    first, second = make(A), make(A)
+    assert first["set"] < second["set"]
+    s3.delete_object(Bucket=bucket, Key=key("a", f"sets/{first['set']}.json"))
+    s3.delete_object(Bucket=bucket, Key=key("d", f"backups/{second['backups'][2]}.json"))
+    stop()
+    for n in "abd":
+        os.rename(f"{ROOT}/{n}", f"{ROOT}/old-refused-{n}")
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+    restore = lambda port, **body: ask(port, "POST", "/backups/restore", body)
+    for port, body, why in ((A, {"set": first["set"]}, "there is no set"), (D, {"set": second["set"]}, "no complete backup"), (B, {"set": "20200101T000000Z"}, "no complete backup"),
+                            (A, {"set": second["set"], "time": "2026-01-31T10:00:00Z"}, "restored whole"), (A, {"set": second["set"], "collection": "f"}, "restored whole"), (A, {"set": "latest"}, "name of a set")):
+        status, answer = restore(port, **body)
+        assert status == 400 and why in str(answer), (port, body, status, answer)
+    assert not ok(A, "GET", "/collections")["collections"] and parts(B) == parts(D) == 0, "something was restored"
+    # A backup of its own is still there for each of them.
+    assert restore(A, set=second["set"])[0] == 200 and restore(D, backup=first["backups"][2])[0] == 200
+    stop()
+    print("refused: a set without its description, or without a backup of a cell", flush=True)
 
 
 @atexit.register

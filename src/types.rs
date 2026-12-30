@@ -42,6 +42,23 @@ impl Fault {
     }
 }
 
+impl ApiError {
+    /// The message alone.
+    pub fn text(&self) -> String {
+        match self {
+            ApiError::BadRequest(m)
+            | ApiError::NotFound(m)
+            | ApiError::Conflict(m)
+            | ApiError::Unauthorized(m)
+            | ApiError::Forbidden(m)
+            | ApiError::Outside(m)
+            | ApiError::Query(Fault { message: m, .. }) => m.clone(),
+            ApiError::Storage(e) => e.to_string(),
+            ApiError::Standby => "another instance leads now".into(),
+        }
+    }
+}
+
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl From<engine::Error> for ApiError {

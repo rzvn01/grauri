@@ -415,6 +415,14 @@ impl Engine {
         self.ask(Msg::Freeze)
     }
 
+    /// The same, but gives up after some time. What comes later is let go.
+    pub fn freeze_within(&self, time: Duration) -> Result<Frozen> {
+        self.tell(Msg::Freeze)?.recv_timeout(time).map_err(|e| match e {
+            RecvTimeoutError::Timeout => Error::Io(format!("the storage took longer than {time:.1?}")),
+            RecvTimeoutError::Disconnected => gone(),
+        })?
+    }
+
     /// From now on, logs are held back until they are copied; see `Status::trail`.
     pub fn record(&self) -> Result<()> {
         self.send(Msg::Record)
