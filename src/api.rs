@@ -17,6 +17,7 @@ pub const API_LEVEL: &str = "1.20.0";
 
 /// Commit of the sources this program was built from, or "unknown".
 pub const COMMIT: &str = env!("GRAURI_COMMIT");
+
 /// A name for this process and when it began. The program looks at it first of all.
 pub static BEGAN: LazyLock<(String, String)> = LazyLock::new(|| {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);

@@ -1728,6 +1728,10 @@ impl qdrant_server::Qdrant for Service {
     }
 }
 
+/// The only request that needs no key. Its message is empty, so a few bytes are enough.
+const HEALTH: &str = "/qdrant.Qdrant/HealthCheck";
+const HEALTH_BYTES: usize = 64;
+
 /// All services as one router. Keys are checked before a request is read.
 pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::Router {
     let relay = db.ha.clone().map(|ha| Relay::new(db.clone(), ha, keys.clone(), true, limit));
@@ -1737,7 +1741,7 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
         .max_encoding_message_size(usize::MAX);
     let check = move |r: axum::extract::Request, next: axum::middleware::Next| {
         let path = r.uri().path();
-        let open = path.ends_with("/HealthCheck");
+        let open = path == HEALTH;
         let who = keys.check(&db, r.headers());
         // Only for servers without a key: with one, a page would have to know it.
         let kind = r.headers().get("content-type").map_or(&b""[..], |v| v.as_bytes());
@@ -1756,14 +1760,23 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             _ if web => Some(Status::permission_denied("requests of websites are refused")),
             _ => None,
         };
+        if !open && (who.refused() || matches!(who, Access::Person(_))) {
+            crate::access::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let reads = only_reads_grpc(path);
         let (limit, most) = if reads { (limit.min(READ_LIMIT), 1_000_000) } else { (limit, 8_000_000) };
+        let limit = if open { HEALTH_BYTES } else { limit };
         async move {
             let need;
             let answer = match refused {
                 Some(status) => return status.into_http(),
                 None => {
                     let (head, body) = r.into_parts();
+                    // Strangers are told so before any of it is read.
+                    if open && axum::body::HttpBody::size_hint(&body).lower() > limit as u64 {
+                        let why = format!("the request is larger than {limit} bytes");
+                        return Status::resource_exhausted(why).into_http();
+                    }
                     let (raw, _held) = match limits::collect(body, limit, reads).await {
                         Ok(b) => b,
                         Err(why) => return refused_grpc(&why).into_http(),

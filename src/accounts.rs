@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -204,8 +205,21 @@ fn check_key(role: Role, documents: &Documents) -> ApiResult<()> {
     }
 }
 
+/// A name, and the address if only sign-ins from there are counted.
+type Counted = (String, Option<String>);
+
 /// Failed sign-ins of this instance.
-static FAILED: Mutex<BTreeMap<String, (u32, Instant)>> = Mutex::new(BTreeMap::new());
+static FAILED: Mutex<BTreeMap<Counted, (u32, Instant)>> = Mutex::new(BTreeMap::new());
+
+fn counted(username: &str, from: Option<&str>) -> Counted {
+    (username.into(), from.map(String::from))
+}
+
+/// Whether somebody can have this name. Sign-ins with other names are not counted.
+fn is_username(name: &str) -> bool {
+    let fine = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
+    !name.is_empty() && name.len() <= 64 && name.chars().all(fine)
+}
 
 /// Wrong passwords for one name from everywhere. Much more than for one address, or anybody
 /// could keep others out.
@@ -218,20 +232,20 @@ fn full(e: Option<&(u32, Instant)>, tries: u32) -> bool {
 /// Whether somebody at this address has to wait.
 fn locked(username: &str, from: &str) -> bool {
     let failed = FAILED.lock();
-    full(failed.get(username), ALL_TRIES) || full(failed.get(&format!("{username} {from}")), TRIES)
+    full(failed.get(&counted(username, None)), ALL_TRIES)
+        || full(failed.get(&counted(username, Some(from))), TRIES)
 }
 
 fn locked_anywhere(username: &str) -> bool {
     let failed = FAILED.lock();
-    let start = format!("{username} ");
-    let mut each = failed.range(start.clone()..).take_while(|(k, _)| k.starts_with(&start));
-    full(failed.get(username), ALL_TRIES) || each.any(|(_, e)| full(Some(e), TRIES))
+    let mut each = failed.range(counted(username, None)..).take_while(|(k, _)| k.0 == username);
+    each.any(|(k, e)| full(Some(e), if k.1.is_none() { ALL_TRIES } else { TRIES }))
 }
 
 fn count_wrong(username: &str, from: &str) {
     let mut failed = FAILED.lock();
     failed.retain(|_, (_, at)| at.elapsed() < LOCK);
-    for k in [username.to_string(), format!("{username} {from}")] {
+    for k in [counted(username, None), counted(username, Some(from))] {
         if failed.len() >= 10_000 && !failed.contains_key(&k) {
             // The one that was quiet for the longest time makes room.
             let oldest = failed.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| k.clone());
@@ -243,8 +257,7 @@ fn count_wrong(username: &str, from: &str) {
 }
 
 fn unlock(username: &str) {
-    let start = format!("{username} ");
-    FAILED.lock().retain(|k, _| k != username && !k.starts_with(&start));
+    FAILED.lock().retain(|k, _| k.0 != username);
 }
 
 static BOUND: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -474,8 +487,7 @@ impl Accounts {
         let mut told = json!({});
         let mut user = match ask["action"].as_str() {
             Some("create") => {
-                let fine = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
-                if username.is_empty() || username.len() > 64 || !username.chars().all(fine) {
+                if !is_username(&username) {
                     return Err(bad(
                         "a user name has 1 to 64 letters, digits, dots, dashes, underscores or @",
                     ));
@@ -602,7 +614,8 @@ impl Accounts {
     /// same for unknown names. Takes a while.
     pub fn check(&self, username: &str, password: &str, from: &str) -> Result<u64, String> {
         let wrong = || "User name or password is wrong.".to_string();
-        if username.len() > 64 {
+        // Nobody can have such a name, so nothing is looked up or counted for it.
+        if !is_username(username) {
             return Err(wrong());
         }
         if locked(username, from) {
@@ -617,7 +630,7 @@ impl Accounts {
             count_wrong(username, from);
             return Err(wrong());
         };
-        FAILED.lock().remove(&format!("{username} {from}"));
+        FAILED.lock().remove(&counted(username, Some(from)));
         Ok(user.stamp)
     }
 
@@ -635,6 +648,7 @@ impl Accounts {
         }
         if locked(username, "own") || !verify(old, &user.password) {
             count_wrong(username, "own");
+            crate::access::WRONG.fetch_add(1, Ordering::Relaxed);
             return Err(bad("the current password is wrong"));
         }
         check_password(new, username)?;
@@ -768,6 +782,34 @@ mod tests {
         ] {
             assert!(a.change_user(&ask, "me").is_err(), "{ask}");
         }
+    }
+
+    #[test]
+    fn a_name_with_an_address_counts_for_nobody_else() {
+        let mut a = Accounts::default();
+        let ask = json!({"action": "create", "username": "hanna", "role": "reader"});
+        let (told, s) = a.change_user(&ask, "").unwrap();
+        save(&mut a, s);
+        let password = told["password"].as_str().unwrap();
+        // Names that nobody can have are refused, and nothing is counted for them.
+        let long = "a".repeat(65);
+        for name in ["hanna 10.0.0.7", "hanna\t10.0.0.7", "", "h\u{e4}nna", long.as_str()] {
+            assert!(!is_username(name) && a.check(name, "wrong", "10.9.9.9").is_err(), "{name:?}");
+            assert!(FAILED.lock().keys().all(|k| k.0 != name), "{name:?} was counted");
+        }
+        assert!(!locked("hanna", "10.0.0.7") && !locked_anywhere("hanna"));
+        assert!(a.check("hanna", password, "10.0.0.7").is_ok());
+        // Wrong passwords at one address lock the name there, and only there.
+        for _ in 0..TRIES {
+            assert!(a.check("hanna", "wrong", "10.0.0.8").is_err());
+        }
+        assert!(locked("hanna", "10.0.0.8") && locked_anywhere("hanna") && !locked("hanna", "10.0.0.7"));
+        assert!(a.check("hanna", password, "10.0.0.8").is_err() && a.check("hanna", password, "").is_ok());
+        // The name from everywhere and the name at an address are two counters.
+        let failed = FAILED.lock();
+        let of = |from| failed.get(&counted("hanna", from)).map(|e| e.0);
+        assert_eq!((of(None), of(Some("10.0.0.8")), of(Some("10.0.0.7"))), (Some(TRIES), Some(TRIES), None));
+        assert_eq!(failed.keys().filter(|k| k.0 == "hanna").count(), 2);
     }
 
     #[test]

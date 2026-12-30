@@ -7,6 +7,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
@@ -37,6 +38,12 @@ pub enum Access {
     Invalid(String),
     Denied,
 }
+
+/// Requests without a key, or with one that is not valid, for the metrics.
+pub static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Sign-ins with a wrong name, password or key, also to a locked account, and wrong passwords of
+/// people who set a new one, for the metrics.
+pub static WRONG: AtomicU64 = AtomicU64::new(0);
 
 tokio::task_local! {
     /// Rights of the gRPC request that this task answers.
@@ -102,6 +109,21 @@ impl Access {
 }
 
 impl Access {
+    /// `allow` without a body, for the threads that also accept connections. A check that
+    /// looks for a point runs on a thread that may wait.
+    pub async fn admits(&self, db: &Arc<Db>, method: &str, path: &[String]) -> ApiResult<()> {
+        fn check(who: &Access, db: &Db, method: &str, path: &[String]) -> ApiResult<()> {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            who.allow(db, method, &path, &serde_json::Value::Null).map(|_| ())
+        }
+        if !matches!(self, Access::Token(t) if t.searches()) {
+            return check(self, db, method, path);
+        }
+        let (who, db, method, path) = (self.clone(), db.clone(), method.to_string(), path.to_vec());
+        let done = tokio::task::spawn_blocking(move || check(&who, &db, &method, &path)).await;
+        done.unwrap_or_else(|_| Err(ApiError::Forbidden("the rights of this token were not checked".into())))
+    }
+
     /// Rules that show only some points.
     pub fn rules(&self) -> Option<Arc<crate::rights::Rules>> {
         match self {
@@ -305,51 +327,32 @@ impl Tls {
     }
 }
 
-/// Accepts connections and completes each handshake on its own, so that a slow
-/// client does not hold up others.
+/// Accepts connections that are encrypted with the certificate of the operator. The handshake
+/// is part of the connection: it begins when somebody reads, so a silent client holds up nobody
+/// and meets the limits of the server, also the share of its address.
 pub struct Secure {
-    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    listener: TcpListener,
+    tls: Tls,
     address: SocketAddr,
 }
 
 impl Secure {
     pub fn new(listener: TcpListener, tls: Tls) -> std::io::Result<Secure> {
         let address = listener.local_addr()?;
-        let (tx, ready) = tokio::sync::mpsc::channel(64);
-        // Connections count from the start, not only once the handshake is done.
-        let slots = Arc::new(tokio::sync::Semaphore::new(256));
-        tokio::spawn(async move {
-            loop {
-                let slot = slots.clone().acquire_owned().await.expect("the semaphore stays open");
-                let Ok((stream, from)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let config = tls.now.read().unwrap().0.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let _ = stream.set_nodelay(true);
-                    let shake = TlsAcceptor::from(config).accept(stream);
-                    if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), shake).await {
-                        let _ = tx.send((s, from)).await;
-                    }
-                    drop(slot);
-                });
-            }
-        });
-        Ok(Secure { ready, address })
+        Ok(Secure { listener, tls, address })
     }
 }
 
 impl axum::serve::Listener for Secure {
-    type Io = TlsStream<TcpStream>;
+    type Io = Either;
     type Addr = SocketAddr;
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready.recv().await {
-            Some(c) => c,
-            None => std::future::pending().await,
-        }
+    async fn accept(&mut self) -> (Either, SocketAddr) {
+        let (stream, from) = axum::serve::Listener::accept(&mut self.listener).await;
+        // Without this, small answers wait 40 ms for the client.
+        let _ = stream.set_nodelay(true);
+        let config = self.tls.now.read().unwrap().0.clone();
+        (Either::Shaking(Box::new(TlsAcceptor::from(config).accept(stream))), from)
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {

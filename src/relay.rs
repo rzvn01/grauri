@@ -1,10 +1,10 @@
 //! Sends writes to the leader. Runs in front of both interfaces.
-use crate::access::{only_reads, only_reads_grpc, Keys, READ_LIMIT};
+use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT};
 use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
 use crate::memory::Refused;
-use crate::server::Source;
+use crate::server::{Seen, Source};
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
@@ -34,6 +34,8 @@ pub const NEWEST: &str = "consistency";
 /// Log position after a write.
 const AT: &str = "x-grauri-at";
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Time for the body of a sign-in, as where the password is checked.
+const SIGN_IN: Duration = Duration::from_secs(10);
 
 type HttpClient = Client<Connector, Body>;
 
@@ -63,6 +65,9 @@ fn rebuild(head: &axum::http::request::Parts, body: &Bytes) -> Request {
     *r.uri_mut() = head.uri.clone();
     *r.version_mut() = head.version;
     *r.headers_mut() = head.headers.clone();
+    if let Some(from) = head.extensions.get::<Source>() {
+        r.extensions_mut().insert(Seen(from.0));
+    }
     r
 }
 
@@ -80,18 +85,16 @@ impl Relay {
     }
 
     /// Refused requests are answered here, before their body is read.
-    fn refused(&self, r: &Request) -> bool {
-        let who = self.keys.check(&self.db, r.headers());
+    async fn refused(&self, who: Access, method: &str, path: &str) -> bool {
         if self.grpc {
-            return who.refused() || (!who.changes() && !only_reads_grpc(r.uri().path()));
+            return who.refused() || (!who.changes() && !only_reads_grpc(path));
         }
-        let parts = parts_of(r.uri().path());
-        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if matches!(parts[..], ["auth", ..]) {
+        let parts = parts_of(path);
+        if parts.first().is_some_and(|p| p == "auth") {
             // These check for themselves.
             return false;
         }
-        who.allow(&self.db, r.method().as_str(), &parts, &serde_json::Value::Null).is_err()
+        who.admits(&self.db, method, &parts).await.is_err()
     }
 
     fn reads(&self, r: &Request) -> bool {
@@ -147,7 +150,11 @@ impl Relay {
         local &= !ask;
         // The front must find what it has just written, so standbys do not answer it.
         local &= !path.starts_with("/part/");
-        if own || local || self.refused(&r) {
+        if own || local {
+            return next.run(r).await;
+        }
+        let who = self.keys.check(&self.db, r.headers());
+        if self.refused(who, r.method().as_str(), path).await {
             return next.run(r).await;
         }
         if !self.grpc && path == "/part/ask" && !r.headers().contains_key(NEWEST) {
@@ -184,7 +191,14 @@ impl Relay {
         };
         let (mut head, body) = r.into_parts();
         let small = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
-        let (body, _held) = match crate::limits::collect(body, limit, small).await {
+        let collected = crate::limits::collect(body, limit, small);
+        let collected = match sign_in {
+            true => tokio::time::timeout(SIGN_IN, collected).await.unwrap_or_else(|_| {
+                Err(Refused::TooLarge("the request is too large or too slow".into()))
+            }),
+            false => collected.await,
+        };
+        let (body, _held) = match collected {
             Ok(b) => b,
             Err(why) => return self.not_taken(why),
         };

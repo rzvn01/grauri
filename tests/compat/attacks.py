@@ -2,6 +2,7 @@
 """Attacks with restricted keys, with tokens and without a key. Every one of them
 worked once or was close to it. usage: attacks.py <grauri binary>"""
 import atexit, base64, hashlib, hmac, http.client, json, os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import grpc as rpc
 
 binary, KEY, READ = sys.argv[1], "a-long-test-key", "a-read-only-key"
 data = tempfile.mkdtemp()
@@ -163,6 +164,22 @@ for port in ports:
         assert send("PUT" if path.endswith("points") else "POST", path, key=key, port=port, raw=b"[" + b" " * (200 << 20) + b"]")[0] in (0, 403, 413), (port, path)
     assert upload("moved", snapshot, port=port)[0] == 200, "upload through a standby"
     assert upload("moved", snapshot, READ, port)[0] in (0, 403)
+# A token that depends on a point is also checked where a request is only passed on.
+there = lambda n: token({"access": "m", "value_exists": {"collection": "a", "matches": [{"key": "n", "value": n}]}})
+put = lambda n, key, port: send("PUT", "/collections/a/points?wait=true", {"points": [{"id": n, "vector": [1, 1, 1, 1], "payload": {"n": n}}]}, key, port)[0]
+assert put(1, KEY, 8230) == 200
+for port in ports:
+    end = time.time() + 10
+    while put(2, there(1), port) != 200:
+        assert time.time() < end, f"a token that depends on a point is refused on {port}"
+        time.sleep(0.1)
+    assert put(3, there(7), port) == 401 and send("GET", "/collections/a/points/3", port=port)[0] == 404
+# A sign-in that never ends has ten seconds, wherever it arrives.
+late = [socket.create_connection(("127.0.0.1", port)) for port in ports]
+for s in late:
+    s.sendall(b"POST /auth/login HTTP/1.1\r\nhost: x\r\nx-grauri-page: 1\r\ncontent-length: 100\r\n\r\n{")
+    s.settimeout(20)
+assert all(b"413" in s.recv(100) for s in late), "a sign-in that never ends, through a standby"
 assert all(x.poll() is None for x in both), "an instance stopped"
 used = [int(open(f"/proc/{x.pid}/statm").read().split()[1]) * 4096 >> 20 for x in both]
 assert max(used) < 500, f"memory {used} MB"
@@ -204,6 +221,21 @@ for what, (path, body) in large.items():
     alive(what)
 assert 200 in {s for s, _ in together(8, lambda: send("POST", B + "/points", {"ids": [0] * 40000}, key=READ))}
 alive("many large answers at the same time")
+# The point that a token depends on is looked for on a thread that others do not need.
+depends = lambda *l: token({"access": "r", "value_exists": {"collection": "budget", "matches": [{"key": k, "value": v} for k, v in l]}})
+assert send("GET", B, key=depends(("a", 5)))[0] == 200 and send("GET", B, key=depends(("a", -5)))[0] == 401
+hard, begin = depends(*[("t", "x")] * 1200, ("a", -5)), time.time()
+assert send("GET", B, key=hard)[0] == 401
+one, times = time.time() - begin, []
+many = [threading.Thread(target=send, args=("GET", B), kwargs={"key": hard}) for _ in range(32)]
+[t.start() for t in many]
+while any(t.is_alive() for t in many):
+    t = time.time()
+    assert send("GET", "/livez", key=None)[0] == 200
+    times.append(time.time() - t)
+    time.sleep(0.02)
+assert max(times) < 1, f"/livez waited {max(times):.1f} s for the check of a token"
+alive(f"tokens that depend on a point ({one:.2f} s for one check, /livez within {max(times):.2f} s)")
 # Clients that ask for much and read nothing. Their answers are given up after 30 seconds.
 memory = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 >> 20
 ids, lazy = json.dumps({"ids": [0] * 40000}).encode(), []
@@ -274,6 +306,86 @@ for _ in range(11):
     last = sign_in("a wrong password", at="10.6.6.6")[0]
 assert last == 401 and sign_in(told, at="10.6.6.6")[0] == 401 and sign_in(told)[0] == 200, "others were locked out"
 alive("sign-in, signing out and the cookie")
+# A name with an address in it counts for nobody else.
+for _ in range(11):
+    assert sign_in("a wrong password", name="visitor 10.8.8.8", at="10.9.9.9")[0] == 401
+assert sign_in(told, at="10.8.8.8")[0] == 200, "locked by a name that nobody can have"
+# Every sign-in is in the log, with the name, the address and the result, and without the password or the key.
+key_in = lambda key: send("POST", "/auth/login", {"key": key}, key=None, head={**page, "x-forwarded-for": "10.5.5.5"})[0]
+assert key_in(KEY) == 200 and key_in("a wrong key") == 401 and sign_in("x", name=KEY.upper(), at="10.5.5.5")[0] == 401 == sign_in("x", name="grk_0a0b_0c0d", at="10.5.5.5")[0]
+log = open("/tmp/attack-8210.log").read()
+lines = [l for l in log.splitlines() if l.startswith("sign-in ")]
+for name, at, result in (("visitor", "10.0.0.1", "accepted"), ("visitor", "10.6.6.6", "refused"), ("visitor 10.8.8.8", "10.9.9.9", "refused"), ("visitor", "10.8.8.8", "accepted")):
+    assert any(f'of "{name}" from {at}: {result}' in l for l in lines), (name, at, result, lines[-3:])
+assert [sum(what in l for l in lines[-4:]) for what in ("with the API key from 10.5.5.5: accepted", "with the API key from 10.5.5.5: refused", "with a key as the user name from 10.5.5.5: refused")] == [1, 1, 2], lines[-4:]
+assert len(lines) == 30, len(lines)
+assert not [x for x in (told, "a wrong password", KEY, "a wrong key", "0c0d") if x in log], "a password or a key in the log"
+# Requests without a key and wrong passwords are counted.
+value = lambda name: int(next(l.split()[1] for l in send("GET", "/metrics")[1].decode().splitlines() if l.startswith(name + " ")))
+before = value("grauri_refused_requests_total"), value("grauri_wrong_passwords_total")
+assert before[1] == 26, before
+assert send("GET", "/collections", key="wrong")[0] == 401 == send("GET", "/collections", key=None)[0] and not grpc("/qdrant.Collections/List")[1]
+assert sign_in("another wrong one", at="10.7.7.7")[0] == 401
+assert (value("grauri_refused_requests_total"), value("grauri_wrong_passwords_total")) == (before[0] + 3, 27)
+mine = {**page, "cookie": sign_in(told, at="10.7.7.7")[1]}
+assert send("POST", "/auth/password", {"password": "not the right one", "new": "a long new password"}, key=None, head=mine)[0] == 400 and value("grauri_wrong_passwords_total") == 28
+alive("names that nobody can have, the log of sign-ins and the counters")
+
+
+# Only the health check itself needs no key, and nothing of a long one is read.
+def health(path, body=b"\0" * 5, key=None, length=None):
+    head = [f"POST {path} HTTP/1.1", "host: x", "connection: close", "content-type: application/grpc", "te: trailers", f"content-length: {length or len(body)}"] + ([f"api-key: {key}"] if key else [])
+    s, answer = socket.create_connection(("127.0.0.1", 8211)), b""
+    s.settimeout(8)
+    s.sendall("\r\n".join(head + ["", ""]).encode() + body)
+    try:
+        while b"grpc-status" not in answer and (part := s.recv(4096)):
+            answer += part
+    except (TimeoutError, ConnectionResetError):
+        pass
+    s.close()
+    return answer.lower()
+
+
+for path in ("/x/HealthCheck", "/qdrant.Points/HealthCheck", "/qdrant.Qdrant/HealthCheck/", "//qdrant.Qdrant/HealthCheck"):
+    assert b"grpc-status: 16" in health(path), f"{path} needs a key"
+assert b"grpc-status: 16" not in health("/x/HealthCheck", key=READ)
+fine = health("/qdrant.Qdrant/HealthCheck")
+assert fine.startswith(b"http/1.1 200") and b"grauri" in fine and b"grpc-status: 16" not in fine, fine
+assert b"grpc-status: 8" in health("/qdrant.Qdrant/HealthCheck", b"\0" + struct.pack(">I", 100) + b"x" * 100)
+begin = time.time()
+assert b"grpc-status: 8" in health("/qdrant.Qdrant/HealthCheck", b"", length=8 << 20) and time.time() - begin < 5, "a long health check was read"
+
+
+def asked(path, message=b"", key=None):
+    """The same through the official client, which sends no length."""
+    with rpc.insecure_channel("127.0.0.1:8211") as c:
+        try:
+            return c.unary_unary(path)(message, timeout=8, metadata=[("api-key", key)] if key else None)
+        except rpc.RpcError as e:
+            return e.code().name
+
+
+assert b"grauri" in asked("/qdrant.Qdrant/HealthCheck") and asked("/x/HealthCheck") == "UNAUTHENTICATED" and asked("/x/HealthCheck", key=READ) == "UNIMPLEMENTED"
+assert asked("/qdrant.Qdrant/HealthCheck", b"x" * 100) == "RESOURCE_EXHAUSTED" == asked("/qdrant.Qdrant/HealthCheck", b"x" * 100, READ)
+alive("the health check of gRPC")
+
+# What one connection can make the server keep: a head of 64 KB and what the last read brings, and the streams and headers of HTTP/2.
+long = token({"access": [{"collection": f"collection-{i}", "access": "r"} for i in range(700)]})
+assert 40_000 < len(long) < 60_000 and send("GET", "/collections", key=long)[0] == 200, "a token for many collections"
+assert send("GET", "/collections", key="a" * 300_000)[0] in (0, 431), "a head of 300 KB"
+s, first = socket.create_connection(("127.0.0.1", 8211)), b""
+s.settimeout(5)
+s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0")
+size = lambda: int.from_bytes(first[:3], "big")
+while len(first) < 9 + size():
+    part = s.recv(4096)
+    assert part, first
+    first += part
+settings = {struct.unpack(">HI", first[i:i + 6]) for i in range(9, 9 + size(), 6)}
+assert first[3] == 4 and {(3, 200), (6, 16 << 10)} <= settings, settings
+s.close()
+alive("large heads and many streams")
 
 # Two bytes in a message of gRPC can become a value of a hundred.
 bomb = b"\n\6budget" + b"\x12\0" * 3_900_000

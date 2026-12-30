@@ -215,6 +215,8 @@ try:
     assert isinstance(enter(left, person("4", "late", "team")), tuple)
     text = "".join(open(f"/tmp/company-{p}.log").read() for p in PORTS)
     assert "none of the groups has a role here" in text and SECRET not in text and "panic" not in text, text[-2000:]
+    accepted = {n: text.count(f'sign-in of "{n}" with the company account from 127.0.0.1: accepted') for n in ("ray", "bo", "eve", "late", "root")}
+    assert accepted == {"ray": 3, "bo": 1, "eve": 1, "late": 1, "root": 0} and "sign-in with the company account from 127.0.0.1: refused. root: " in text, (accepted, text[-2000:])
     print("company: new keys, and another leader", flush=True)
 
     # A provider that is away: a word for the page, and not one question for each visitor.

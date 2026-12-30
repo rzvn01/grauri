@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TLS, API keys and certificate renewal. usage: secure.py <binary>   (needs openssl)"""
-import os, socket, ssl, subprocess, sys, tempfile, threading, time
+import os, resource, socket, ssl, subprocess, sys, tempfile, threading, time
 from qdrant_client import QdrantClient, models as m
 from ready import ready
 
@@ -72,14 +72,28 @@ def says(what):
         time.sleep(0.2)
 
 
-# A silent client must not block others.
+# A silent client must not block others, and neither do many from another address, on either port.
+most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if most < 0 else min(4096, most), most))
 idle = [socket.create_connection(("127.0.0.1", 7601)) for _ in range(100)]
+idle += [socket.create_connection(("127.0.0.1", port), source_address=("127.0.0.2", 0)) for port in (7601, 7602) for _ in range(400)]
 t = time.time()
 first = served()
 QdrantClient(**common, api_key="full").get_collections()
-assert time.time() - t < 2
+assert time.time() - t < 2, f"a new client waited {time.time() - t:.1f} s behind silent connections"
 open(cert, "w").write("broken")
 says("certificate not reloaded")
+time.sleep(max(0, t + 62 - time.time()))
+# The silent ones were disconnected meanwhile.
+closed = 0
+for s in idle:
+    s.settimeout(0.05)
+    try:
+        closed += s.recv(1) == b""
+    except (TimeoutError, OSError) as e:
+        closed += isinstance(e, ConnectionResetError)
+    s.close()
+assert closed == len(idle), f"only {closed} of {len(idle)} silent connections were closed"
 assert served() == first, "a broken file must not replace the certificate"
 make("second")
 says("certificate reloaded")

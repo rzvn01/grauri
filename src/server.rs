@@ -22,6 +22,14 @@ const FIRST: Duration = Duration::from_secs(20);
 /// Time for the headers of a request, also counted while a connection is idle.
 const HEADERS: Duration = Duration::from_secs(75);
 const MOST: usize = 10_000;
+/// A connection of HTTP/1 ends if the head of a request is not complete after this many bytes. The
+/// last read can bring about as much again. A token for hundreds of collections fits. Bodies pass
+/// in pieces.
+const HEAD: usize = 64 << 10;
+/// Requests that a connection of HTTP/2 may have open at once. More of them wait at the client.
+const STREAMS: u32 = 200;
+/// Bytes of the headers of one of them. A token for about two hundred collections fits.
+const HEADERS_2: u32 = 16 << 10;
 /// The next part of a request has to arrive in this time, and all of it in the other. Pods of a
 /// group send each other everything they have, which takes as long as it takes.
 const PART: Duration = Duration::from_secs(30);
@@ -30,6 +38,11 @@ const WHOLE: Duration = Duration::from_secs(1800);
 /// The address a connection comes from.
 #[derive(Clone, Copy)]
 pub struct Source(pub IpAddr);
+
+/// The same in a request that the relay has built again, for the log. For what a standby has passed
+/// on, this is the standby.
+#[derive(Clone, Copy)]
+pub struct Seen(pub IpAddr);
 
 /// Fails if the sender stops in the middle.
 struct Timed {
@@ -168,9 +181,11 @@ where
     let guests = Guests::default();
     let open = GracefulShutdown::new();
     let mut builder = Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADERS);
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADERS).max_buf_size(HEAD);
     let alive = Duration::from_secs(30);
-    builder.http2().timer(TokioTimer::new()).keep_alive_interval(alive).keep_alive_timeout(alive);
+    let http2 = &mut builder.http2();
+    http2.timer(TokioTimer::new()).keep_alive_interval(alive).keep_alive_timeout(alive);
+    http2.max_concurrent_streams(STREAMS).max_header_list_size(HEADERS_2);
     tokio::pin!(stop);
     loop {
         // Without a free slot, new connections wait in the queue of the system.
