@@ -309,6 +309,18 @@ impl FieldIndex {
         }
     }
 
+    /// The lists of all slots with one of the values of a match, and how many slots that are, if
+    /// it is a match for which they are exact. None if they have more than `limit` slots.
+    pub fn having(&self, test: &Test, limit: usize) -> Option<(usize, Vec<&[u32]>)> {
+        if !matches!(test, Test::Any(_)) || self.exact(test).is_none() {
+            return None;
+        }
+        match self.find(test, limit, None) {
+            Found::Lists(size, lists) => Some((size, lists)),
+            _ => None,
+        }
+    }
+
     pub fn find(&self, test: &Test, limit: usize, analyzer: Option<&Analyzer>) -> Found<'_> {
         let list = |k: Key| self.exact.get(&k).map_or(&[][..], List::slots);
         match (test, self.kind.as_str()) {

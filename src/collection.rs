@@ -1,10 +1,10 @@
 //! In-memory view of one collection. All durable state lives in the engine.
 use crate::column::{Column, Tidied};
 use crate::distance::Distance;
-use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Prepared};
+use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Plan as Said, Prepared};
 use crate::hnsw::{Hit, Hnsw};
 use crate::ids::{keep, Ids};
-use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
+use crate::index::{Field, FieldIndex, Found, Mask};
 use crate::limits::tick;
 use crate::memory;
 use crate::packed::{pack, View};
@@ -191,9 +191,9 @@ pub enum Allowed<'a> {
 /// Filters that all have to match.
 pub struct Test<'a> {
     filters: &'a [&'a Filter],
-    /// Conditions that need no payload, checked first.
-    numbers: Vec<Numbers<'a>>,
-    /// There are no other conditions.
+    /// What the indexes say without the payload, for each filter. Asked first.
+    plans: Vec<Said<'a>>,
+    /// Every condition is a range that an index answers.
     only: bool,
     /// Whether any condition looks at the payload.
     reads: bool,
@@ -889,11 +889,15 @@ impl Inner {
     }
 
     fn test<'a>(&'a self, filters: &'a [&'a Filter]) -> Test<'a> {
-        let (mut numbers, mut only) = (Vec::new(), true);
-        for f in filters {
-            only &= f.numbers(&self.indexes, &mut numbers);
-        }
-        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
+        self.planned(filters, 0)
+    }
+
+    /// The same, with as many masks as this much work allows, see `Filter::plan`.
+    fn planned<'a>(&'a self, filters: &'a [&'a Filter], mut work: usize) -> Test<'a> {
+        let plan = |f: &&'a Filter| f.plan(&self.indexes, self.slots.len(), &mut work);
+        let plans: Vec<_> = filters.iter().map(plan).collect();
+        let only = plans.iter().all(Said::only);
+        Test { filters, plans, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
     }
 
     /// Whether points of this part were looked at for the filter before the request.
@@ -928,16 +932,16 @@ impl Inner {
 
     /// None if the payload has to be read. Says nothing about the rule for the key.
     fn known(&self, s: u32, f: &Test) -> Option<bool> {
-        let mut only = f.only;
-        for n in &f.numbers {
-            match n.check(s) {
+        let mut sure = true;
+        for p in &f.plans {
+            match p.check(s, &self.replaced) {
                 Some(false) => return Some(false),
                 Some(true) => {}
-                None => only = false,
+                None => sure = false,
             }
         }
         let live = self.live(s);
-        if only || !live {
+        if sure || !live {
             return Some(live);
         }
         self.answered(s, f.filters)
@@ -2126,18 +2130,18 @@ mod tests {
                 json!({"key": key, "match": {"any": any}})
             };
             let f = Filter::parse(Some(&json!({ "must": [test] }))).unwrap().unwrap();
-            let (f, none) = ([&f], HashSet::new());
+            let (f, none, no) = ([&f], HashSet::new(), Indexes(HashMap::new(), HashMap::new()));
             let run = |way: &str| {
                 let (mut found, start) = (Vec::new(), Instant::now());
                 for q in 0..queries {
                     let q = Vector::Dense(vector(points + q * 7, size));
                     let total = c.slots.len();
                     let allowed = match way {
-                        "payload" => Allowed::Check(
-                            Some(Test { filters: &f, numbers: vec![], only: false, reads: true }),
-                            &none,
-                            None,
-                        ),
+                        "payload" => {
+                            let plans = vec![f[0].plan(&no, 0, &mut 0)];
+                            let test = Test { filters: &f, plans, only: false, reads: true };
+                            Allowed::Check(Some(test), &none, None)
+                        }
                         "now" => c.allowed(Some(&f), &none, None),
                         _ => Allowed::Few(c.narrow(&f, total).unwrap()),
                     };
