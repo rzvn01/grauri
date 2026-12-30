@@ -433,7 +433,12 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         return signin(app, who, req, what).await;
     }
     let refuse = |e: ApiError| {
+        // Looking for the point that a token depends on has the limits of a request.
+        if let Some(answer) = answer::limited(&e, start.elapsed().as_secs_f64()) {
+            return answer;
+        }
         let (code, m) = match e {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
@@ -449,8 +454,21 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let method = req.method().to_string();
     let parts = parts_of(&path);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let args: Vec<(String, String)> = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect();
+    let reads = only_reads(&method, &parts);
+    // Changes always run to the end, whatever `timeout` says.
+    let time = if reads { limits::asked(&args) } else { Ok(None) };
+    let most = time.as_ref().ok().copied().flatten().unwrap_or(limits::USUAL);
     // Without the body first: it is only read for those who may send it.
-    if let Err(e) = who.allow(&app.db, &method, &parts, &Value::Null) {
+    let allowed = || who.allow(&app.db, &method, &parts, &Value::Null).map(drop);
+    if let Err(e) = limits::run_for(most, allowed).0 {
         return refuse(e);
     }
     if app.keys.full.is_none() && from_a_website(&req) {
@@ -474,25 +492,14 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         return made
             .map_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response(), |m| m.into_response());
     }
-    let limit = if only_reads(&method, &parts) { app.limit.min(READ_LIMIT) } else { app.limit };
+    let limit = if reads { app.limit.min(READ_LIMIT) } else { app.limit };
     let file =
         path.contains("/snapshots/") && (method == "GET" || (method == "POST" && path.ends_with("/upload")));
     if file {
         return snapshot_file(app, req, &path, start).await;
     }
-    let args: Vec<(String, String)> = req
-        .uri()
-        .query()
-        .unwrap_or("")
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (decode(k), decode(v)))
-        .collect();
     let too_large = |m: String| reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": m}}));
     let headers = req.headers().clone();
-    let reads = only_reads(&method, &parts);
-    // Changes always run to the end, whatever `timeout` says.
-    let time = if reads { limits::asked(&args) } else { Ok(None) };
     let time = match time {
         Ok(time) => time,
         Err(why) => return reply(StatusCode::BAD_REQUEST, &json!({"status": {"error": why}})),
@@ -549,10 +556,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let (code, msg) = match result.await {
         Ok(Ok((v, held))) => {
             let time = start.elapsed().as_secs_f64();
-            return match answer::body(json!({"result": v, "status": "ok", "time": time}), held) {
-                Ok(b) => ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
-                Err(m) => limited(ApiError::Busy(m)),
-            };
+            match answer::body(json!({"result": v, "status": "ok", "time": time}), held) {
+                Ok(b) => return ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
+                Err(ApiError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m),
+                Err(e) => return limited(e),
+            }
         }
         Ok(Err(e @ (ApiError::Busy(_) | ApiError::Late(_)))) => return limited(e),
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
