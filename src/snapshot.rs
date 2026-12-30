@@ -68,14 +68,18 @@ pub fn detach(db: &Db, collection: &str) -> ApiResult<()> {
 }
 
 /// Removes what unfinished snapshots left behind, here and in the folders of the collections.
-/// Only for whoever leads, before it writes a snapshot itself.
-pub(crate) fn sweep(snapshots: &std::path::Path) {
+/// Only for whoever leads. With `age`, those that somebody changed more recently stay.
+pub(crate) fn sweep(snapshots: &std::path::Path, age: Option<std::time::Duration>) {
+    let old = |f: &std::path::Path| {
+        let since = || fs::metadata(f).ok()?.modified().ok()?.elapsed().ok();
+        age.is_none_or(|age| since().is_some_and(|s| s > age))
+    };
     let files = |dir: &std::path::Path| -> Vec<PathBuf> {
         fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
     };
     for p in files(snapshots) {
         for f in if p.is_dir() { files(&p) } else { vec![p] } {
-            if f.extension().is_some_and(|e| e == "partial") && f.is_file() {
+            if f.extension().is_some_and(|e| e == "partial") && f.is_file() && old(&f) {
                 let _ = fs::remove_file(f);
             }
         }

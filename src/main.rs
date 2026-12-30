@@ -795,6 +795,9 @@ async fn snapshot_file(
             }
             Ok(Err(ApiError::Standby)) => elsewhere("no"),
             Ok(Err(ApiError::Storage(Error::Fenced))) if app.db.ha.is_some() => elsewhere("maybe"),
+            Ok(Err(ApiError::Storage(e))) if app.db.ha.is_none() && app.db.found_damage() => {
+                error(StatusCode::INSUFFICIENT_STORAGE, format!("{e}. {}", app.db.what_now()))
+            }
             Ok(Err(ApiError::Storage(e))) => error(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
             Ok(Err(ApiError::Conflict(m))) => error(StatusCode::CONFLICT, m),
             Ok(Err(ApiError::Outside(m))) => error(StatusCode::BAD_GATEWAY, m),

@@ -837,6 +837,14 @@ pub fn answer(db: &Db, question: &[u8], reads: bool, told: &mut Told) -> Vec<u8>
             }
             _ => None,
         };
+        // The front passes only the text on, so that says what helps.
+        let done = done.map_err(|e| match e {
+            ApiError::Storage(Error::Full(_) | Error::Memory(..)) => e,
+            ApiError::Storage(e) if db.ha.is_none() && db.found_damage() => {
+                ApiError::Outside(format!("{e}. {}", db.what_now()))
+            }
+            e => e,
+        });
         reply(0, 0, done.map(|()| Vec::new()));
         return out;
     }
