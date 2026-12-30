@@ -88,6 +88,9 @@ if [ -z "$list" ]; then
   mkdir -p "$RESULTS" || exit 2
   work=$(mktemp -d) || exit 2
   trap 'rm -rf "$work"' EXIT
+  # The Rust tests and other work build programs again during the run, so copies are tested.
+  copy() { if [ -f "$1" ] && [ -x "$1" ]; then cp "$1" "$work/$2" && echo "$work/$2"; else echo "$1"; fi; }
+  GRAURI_BIN=$(copy "$GRAURI_BIN" grauri); OLD_BIN=$(copy "$OLD_BIN" older); TORTURE_BIN=$(copy "$TORTURE_BIN" torture)
 fi
 cd "$(dirname "$self")/.." || exit 2
 # With these settings a test would do something else, or only a part of its work.
