@@ -70,7 +70,9 @@ What is different:
 - A single request can see one part of a write a moment before the others.
 - While a part is busy with a change of its settings, for example with a new index, writes to this collection wait for up to a minute and then get an error. Build indexes before many programs write.
 - Settings, indexes and vector names are changed in all parts. If that is interrupted, the client gets an error, and the front brings all parts into line with its own settings within seconds. So a removal is finished, and an addition is taken back. Parts of deleted collections that are left are removed after 15 minutes.
-- Snapshots of divided collections are refused. `grauri copy` reads and writes them.
+- Snapshots are made at the front, of one collection or of everything. The file has the points of all parts and looks like that of any other collection, so a server without cells reads it as well. With cells, the collection is divided again if its `shard_number` is above 1. The other cells refuse a snapshot of everything, because they have only parts.
+- A snapshot reads the parts one after the other while others go on writing, so it is not from a single moment. It has every point that was there all the time, each one as it was at some moment of the call, and none that was deleted before. Of a write in between, it can have some points and lack others. Changes of the settings of this collection wait until the file is complete.
+- If a cell does not answer for 20 seconds, the snapshot fails, names the cell and leaves no file. Cells of version 0.16.0 cannot give or take points for snapshots, so update the other cells before the front.
 - Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.
 - New cells only get collections that are created after them.
 
@@ -364,6 +366,8 @@ Create a snapshot of a collection with `POST /collections/{name}/snapshots`. The
 
 Restore it with `PUT /collections/{name}/snapshots/recover` and `{"location": "file:///data/snapshots/{name}/{file}"}`, or upload a file to `POST /collections/{name}/snapshots/upload` as the form field `snapshot`. The collection is replaced only when the whole file has been checked and stored.
 
+A collection in several cells is read part by part, see [Collections over several machines](#collections-over-several-machines).
+
 A storage snapshot of the whole volume works as well. Copying the directory with `cp` while Grauri runs does not.
 
 ## Upgrades
@@ -392,7 +396,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/memory.py` | Servers in containers with little memory, alone and as a pair: loads until new data is refused, deletes, loads again, restarts and changes the leader. Nothing may be lost, and the system must never end the process (needs root) |
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/cells/faults.py` | Collections in several cells: leaders are killed or frozen, a cell is away, changes arrive late, collections are made and deleted meanwhile. No acknowledged write may be missing, and nothing that was deleted may come back |
-| `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, and a backup of all cells restored into new servers |
+| `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, snapshots of divided collections, also while clients write or a cell is away, and a backup of all cells restored into new servers |
 | `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
 | `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
 | `tests/compat/company.py` | Sign-in through a provider that also cheats |
