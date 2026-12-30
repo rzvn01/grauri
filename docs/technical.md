@@ -31,6 +31,7 @@ Several instances use the same directory. One leads, the others are standbys.
 - A standby sends writes to the leader and passes the answer on. Clients can use any instance.
 - The leader writes a sign of life to the file `LEADER` twice a second. After `GRAURI_TAKEOVER_SECONDS` without one, a standby takes over. It reads the rest of the log, so every acknowledged write is there.
 - A leader that is told to stop hands over at once.
+- A standby that finds something in the log that it cannot read, for example because the leader is of a newer version, loads its data again. As long as that fails too, it is not ready and does not take over.
 - The sign of life is only a hint. Who may write is decided by the manifest and `OWNER`, so a leader that was frozen or cut off cannot have a write acknowledged after it was replaced. It checks this before every answer to a write.
 
 Reads on a standby can be slightly behind. After a write, the instance that passed on its answer does not show older data: until its own copy has caught up, it sends reads to the leader. Add `consistency=all` to a REST request to have the leader answer.
@@ -384,7 +385,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 | Test | What it checks |
 | --- | --- |
-| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`). More writes than threads at a storage that stands still (`tests/waiting.rs`). The last two use the ports 8500 to 8505, or six others from `ORDER_PORT` on. Servers whose storage fails or whose files are damaged while they run, and what a crash leaves behind (`tests/aftermath.rs`), with ports from 8710 to 8753. What clients are told when the server has too much to do or a request takes too long (`tests/limits.rs`) |
+| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`). More writes than threads at a storage that stands still (`tests/waiting.rs`). The last two use the ports 8500 to 8511, or twelve others from `ORDER_PORT` on. Servers whose storage fails or whose files are damaged while they run, and what a crash leaves behind (`tests/aftermath.rs`), with ports from 8710 to 8753. What clients are told when the server has too much to do or a request takes too long (`tests/limits.rs`) |
 | `src/bin/writes` | Speed of writes through the server for several numbers of clients, points and collections, also while others search, with two versions in turns. `GRAURI_SYNC_DELAY_MS` makes each sync of a server so much slower, as on a remote storage |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |

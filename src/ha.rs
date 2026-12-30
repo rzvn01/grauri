@@ -235,7 +235,6 @@ impl Ha {
                     heard = Instant::now();
                 }
             }
-            let released = beat.as_ref().is_some_and(|b| b.released);
             let done = match f.poll(beat.as_ref().map_or(0, |b| b.version)) {
                 Ok(batches) => db.absorb(batches),
                 Err(e) => Err(e),
@@ -244,6 +243,9 @@ impl Ha {
             if done.is_err() {
                 return Next::Reload;
             }
+            // If the manifest is newer, another standby has reacted to it already. It has as much time
+            // until its first sign of life as a leader has between two of them.
+            let released = beat.as_ref().is_some_and(|b| b.released && b.version >= f.version());
             {
                 let mut s = self.state.lock();
                 s.at = f.position();
@@ -267,7 +269,7 @@ impl Ha {
                         println!("took over as leader after {:.1?} of silence", heard.elapsed());
                         return Next::Lead(engine);
                     }
-                    // Another standby was faster.
+                    // Another standby was faster. The next round goes on from its manifest.
                     Ok(Takeover::Lost) => heard = Instant::now(),
                     Err(e) => {
                         eprintln!("could not take over: {e}");

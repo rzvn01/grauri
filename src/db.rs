@@ -1720,7 +1720,8 @@ impl Db {
     }
 
     /// Applies changes that the leader has written. After an error, everything has to be
-    /// loaded again.
+    /// loaded again. An entry that is not understood is an error too: without it, answers would
+    /// be wrong, and as the next leader this instance would remove points that it does not know.
     pub(crate) fn absorb(&self, batches: Vec<Vec<Op>>) -> Result<(), Error> {
         for ops in batches {
             // Neighbouring changes of one collection become visible together.
@@ -1731,7 +1732,7 @@ impl Db {
                     Op::Delete(k) => (k, None),
                 };
                 if k.starts_with(b"p/") {
-                    let Ok(number) = number_of(&k) else { continue };
+                    let number = number_of(&k)?;
                     if group.as_ref().is_some_and(|g| g.0 != number) {
                         self.absorb_points(group.take());
                     }
@@ -1746,17 +1747,13 @@ impl Db {
                         continue;
                     };
                     let change = match v {
-                        Some(v) => c.point_of(&k, &v).ok().map(Change::Follow),
-                        None => PointId::from_key(&k[10..]).map(Change::Delete),
+                        Some(v) => Change::Follow(c.point_of(&k, &v)?),
+                        None => Change::Delete(PointId::from_key(&k[10..]).ok_or_else(|| damaged(&k))?),
                     };
-                    group.get_or_insert((number, Vec::new())).1.extend(change);
+                    group.get_or_insert((number, Vec::new())).1.push(change);
                 } else {
                     self.absorb_points(group.take());
-                    match self.absorb_settings(&k, v) {
-                        Err(e @ Error::Behind) => return Err(e),
-                        Err(e) => eprintln!("standby: {e}"),
-                        Ok(()) => {}
-                    }
+                    self.absorb_settings(&k, v)?;
                 }
             }
             self.absorb_points(group.take());
