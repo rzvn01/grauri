@@ -85,6 +85,21 @@ impl Access {
 }
 
 impl Access {
+    /// `allow` without a body, for the threads that also accept connections. A check that
+    /// looks for a point runs on a thread that may wait.
+    pub async fn admits(&self, db: &Arc<Db>, method: &str, path: &[String]) -> ApiResult<()> {
+        fn check(who: &Access, db: &Db, method: &str, path: &[String]) -> ApiResult<()> {
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            who.allow(db, method, &path, &serde_json::Value::Null).map(|_| ())
+        }
+        if !matches!(self, Access::Token(t) if t.searches()) {
+            return check(self, db, method, path);
+        }
+        let (who, db, method, path) = (self.clone(), db.clone(), method.to_string(), path.to_vec());
+        let done = tokio::task::spawn_blocking(move || check(&who, &db, &method, &path)).await;
+        done.unwrap_or_else(|_| Err(ApiError::Forbidden("the rights of this token were not checked".into())))
+    }
+
     /// Rules that show only some points.
     pub fn rules(&self) -> Option<Arc<crate::rights::Rules>> {
         match self {

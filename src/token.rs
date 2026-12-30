@@ -204,6 +204,11 @@ impl Token {
         }
     }
 
+    /// Whether a check looks for a point, which can take as long as a search.
+    pub fn searches(&self) -> bool {
+        self.exists.is_some()
+    }
+
     /// Checks a request. Lists of collections are cut to the names that are returned.
     pub fn allow(&self, db: &Db, method: &str, path: &[&str], body: &Value) -> ApiResult<Option<Vec<&str>>> {
         if let Some((collection, filter)) = &self.exists {
@@ -334,6 +339,45 @@ mod tests {
         assert!(Token::read(SAMPLE, "other").unwrap_err().contains("another key"));
         // Unsigned tokens.
         assert!(Token::read("eyJhbGciOiJub25lIn0.e30.", "other").is_err());
+    }
+
+    /// The check waits for the points of the collection, but not on the thread that answers
+    /// requests.
+    #[test]
+    fn a_token_that_depends_on_a_point_is_checked_on_another_thread() {
+        use crate::access::Access;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.create("c", json!({"vectors": {"v": {"size": 1, "distance": "Dot"}}})).unwrap();
+        let point = json!({"points": [{"id": 1, "vector": {}, "payload": {"k": 1}}]});
+        crate::api::handle(&db, &Access::Full, "PUT", &["collections", "c", "points"], &[], point).unwrap();
+        let depends = |v: u64| {
+            let exists = json!({"collection": "c", "matches": [{"key": "k", "value": v}]});
+            let claims = json!({"access": "r", "value_exists": exists});
+            Access::Token(Arc::new(Token::from_claims(&claims).unwrap()))
+        };
+        let path = ["collections".to_string(), "c".to_string()];
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            // A change holds the points for a while.
+            let (c, (begun, begins)) = (db.find("c").unwrap(), std::sync::mpsc::channel());
+            let change = std::thread::spawn(move || {
+                let _held = c.parts[0].write();
+                begun.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(1500));
+            });
+            begins.recv().unwrap();
+            let who = depends(1);
+            let check = who.admits(&db, "GET", &path);
+            tokio::pin!(check);
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut check).await;
+            assert!(early.is_err(), "the check kept the thread that answers requests");
+            assert!(check.await.is_ok());
+            change.join().unwrap();
+            let missing = depends(2).admits(&db, "GET", &path).await;
+            assert!(matches!(missing, Err(ApiError::Unauthorized(_))), "{missing:?}");
+        });
     }
 
     #[test]

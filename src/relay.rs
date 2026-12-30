@@ -1,5 +1,5 @@
 //! Sends writes to the leader. Runs in front of both interfaces.
-use crate::access::{only_reads, only_reads_grpc, Keys, READ_LIMIT};
+use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT};
 use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
@@ -82,18 +82,16 @@ impl Relay {
     }
 
     /// Refused requests are answered here, before their body is read.
-    fn refused(&self, r: &Request) -> bool {
-        let who = self.keys.check(&self.db, r.headers());
+    async fn refused(&self, who: Access, method: &str, path: &str) -> bool {
         if self.grpc {
-            return who.refused() || (!who.changes() && !only_reads_grpc(r.uri().path()));
+            return who.refused() || (!who.changes() && !only_reads_grpc(path));
         }
-        let parts = parts_of(r.uri().path());
-        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if matches!(parts[..], ["auth", ..]) {
+        let parts = parts_of(path);
+        if parts.first().is_some_and(|p| p == "auth") {
             // These check for themselves.
             return false;
         }
-        who.allow(&self.db, r.method().as_str(), &parts, &serde_json::Value::Null).is_err()
+        who.admits(&self.db, method, &parts).await.is_err()
     }
 
     fn reads(&self, r: &Request) -> bool {
@@ -149,7 +147,11 @@ impl Relay {
         local &= !ask;
         // The front must find what it has just written, so standbys do not answer it.
         local &= !path.starts_with("/part/");
-        if own || local || self.refused(&r) {
+        if own || local {
+            return next.run(r).await;
+        }
+        let who = self.keys.check(&self.db, r.headers());
+        if self.refused(who, r.method().as_str(), path).await {
             return next.run(r).await;
         }
         if !self.grpc && path == "/part/ask" && !r.headers().contains_key(NEWEST) {

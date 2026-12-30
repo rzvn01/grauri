@@ -448,11 +448,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     let method = req.method().to_string();
     let parts = parts_of(&path);
-    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     // Without the body first: it is only read for those who may send it.
-    if let Err(e) = who.allow(&app.db, &method, &parts, &Value::Null) {
+    if let Err(e) = who.admits(&app.db, &method, &parts).await {
         return refuse(e);
     }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     if app.keys.full.is_none() && from_a_website(&req) {
         let m = "requests of other websites are refused. Set an API key to use a browser under this name";
         return refuse(ApiError::Forbidden(m.into()));
