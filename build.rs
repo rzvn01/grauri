@@ -31,6 +31,7 @@ fn pages() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Names the commit of the sources: `GRAURI_COMMIT`, or what git says where a `.git` is, or "unknown".
+/// From git, sources with changes that no commit has get the ending "-dirty".
 fn commit() -> String {
     println!("cargo::rerun-if-env-changed=GRAURI_COMMIT");
     let given = std::env::var("GRAURI_COMMIT").unwrap_or_default();
@@ -41,7 +42,9 @@ fn commit() -> String {
         return "unknown".into();
     }
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).output().ok()?;
+        // The folder may belong to another user, as in a container.
+        let first = ["--no-optional-locks", "-c", "safe.directory=*"];
+        let out = std::process::Command::new("git").args(first).args(args).output().ok()?;
         let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
         (out.status.success() && !text.is_empty()).then_some(text)
     };
@@ -51,7 +54,13 @@ fn commit() -> String {
             println!("cargo::rerun-if-changed={path}");
         }
     }
-    git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into())
+    let mut changes = vec!["status", "--porcelain", "--"];
+    for part in ["src", "web", "proto", "build.rs", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo::rerun-if-changed={part}");
+        changes.push(part);
+    }
+    let Some(head) = git(&["rev-parse", "HEAD"]) else { return "unknown".into() };
+    head + if git(&changes).is_some() { "-dirty" } else { "" }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
