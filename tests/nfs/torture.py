@@ -23,6 +23,8 @@ POINTS = ["claimed", "owner-written", "manifest-before-link", "manifest-after-li
           "log-half-written", "log-before-sync", "log-after-sync", "segment-half-written",
           "files-before-commit", "committed-before-cleanup", "merged-before-commit"]
 failures, rounds, acked_total, lock, writers = [], 0, 0, threading.Lock(), []
+# Crash steps at which a writer ended as planned.
+reached = set()
 
 
 class Writer:
@@ -82,7 +84,9 @@ def crash_worker(i, end):
         node = random.choice((1, 2))
         crash = None
         if MODE == "points":
-            crash = f"{POINTS[(n + i) % len(POINTS)]}:{random.choice((1, 1, 2, 3, 5))}"
+            step = POINTS[(n + i) % len(POINTS)]
+            # The first hit of a step until a writer has ended there, so that a short run reaches every step.
+            crash = f"{step}:{random.choice((1, 1, 2, 3, 5)) if step in reached else 1}"
         w = Writer(f"{ROOTS[node - 1]}/{rel}", crash)
         if MODE == "kill":
             time.sleep(random.uniform(0.02, 1.2))
@@ -93,6 +97,10 @@ def crash_worker(i, end):
             except subprocess.TimeoutExpired:
                 w.p.kill()
         w.finish()
+        # At its step a writer aborts. One that was killed after five seconds or ended otherwise did not get there.
+        if crash and w.p.returncode == -signal.SIGABRT:
+            with lock:
+                reached.add(step)
         done(rel, state, w, recover(f"{ROOTS[-node]}/{rel}"), crash)
 
 
@@ -228,6 +236,12 @@ else:
 for p in writers:
     if p.poll() is None:
         p.kill()
+if MODE == "points":
+    # A step at which no writer ended was not tested.
+    missing = [step for step in POINTS if step not in reached]
+    print(f"points: a writer ended at {len(reached)} of {len(POINTS)} steps: {', '.join(sorted(reached))}")
+    if missing:
+        failures.append("no writer ended at: " + ", ".join(missing))
 print(f"{MODE}: {rounds} rounds, {acked_total} acknowledged batches, {len(failures)} failures")
 for f in failures[:5]:
     print("  " + f)
