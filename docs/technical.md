@@ -15,9 +15,9 @@ At start, an instance claims the directory with a new manifest version, writes i
 
 All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file. An entry of a kind that this version does not know was written by a newer one: it stops the start as well, and nothing is deleted.
 
-After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. `grauri_writes_stopped` is 1 from the failure on, and once the writes have been stopped for 60 seconds `/livez` answers 503 with the reason, so that Kubernetes restarts the pod. With several instances, one of them reads the data again and takes the lead without a restart. 
+After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. `grauri_writes_stopped` is 1 from the failure on, and once the writes have been stopped for 60 seconds `/livez` answers 503, so that Kubernetes restarts the pod, with the chart about three minutes after the failure. Before that, Grauri reads all files as a start does. As long as one of them is damaged, missing or cannot be read, `/livez` goes on answering 200, because the process may have the last complete copy. With several instances, one of them reads the data again and takes the lead without a restart. 
 
-A damaged file can also turn up while an instance runs: when files are merged, which stops the writes too, or when a snapshot is made. A single instance could not start again with that file, while every point is still complete in its memory. So `/livez` goes on answering 200, and the log and the refused requests say what helps: copy all collections to another server with `grauri copy` before any restart. Users and API keys that were made in the dashboard are not copied. A snapshot cannot be made in that state.
+A damaged file can also turn up while an instance runs: when files are merged, which stops the writes too, or when a snapshot is made. A single instance could not start again with that file, while every point is still complete in its memory. So the log and the refused requests say what helps: copy all collections to another server with `grauri copy` before any restart. Collections that are divided over several installations are copied from the front. Users and API keys that were made in the dashboard are not copied. A snapshot cannot be made in that state.
 
 New data is refused before the disk is full: when less than 5 % is free, at most 512 MB, and on small volumes 160 MB or a quarter. Refused requests get status 507 with the reason. Searches, deletions, restarts and a change of the leader go on, and writes start again as soon as there is room. Deleted and replaced data leaves the files when they are merged. If room gets short, Grauri merges all files while they still fit next to each other, and once more before it refuses anything. The merge itself needs room for what is left, so enlarge the volume if little was deleted.
 
@@ -496,7 +496,7 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. These 
 | Problem | Expression |
 | --- | --- |
 | No pod leads, so nothing can be written | `max(grauri_leader) < 1` for 2 minutes |
-| A single instance has stopped writing, see [Storage](#storage) | `max(grauri_writes_stopped) > 0` for 2 minutes |
+| A single instance has stopped writing, see [Storage](#storage) | `max(grauri_writes_stopped) > 0` for 30 seconds |
 | A pod is missing | `count(up{job="grauri"} == 1)` below the number of pods for 10 minutes |
 | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` |
 | Searches find less than 95 % | `sum by (collection) (increase(grauri_recall_found_total[1d])) < 0.95 * sum by (collection) (increase(grauri_recall_expected_total[1d]))` |

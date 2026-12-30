@@ -109,8 +109,8 @@ pub struct Options {
     pub alone: bool,
 }
 
-/// What helps once an instance without standbys finds a damaged file while it runs.
-pub const AFTER_DAMAGE: &str = "The contents in memory are complete, but a start would fail on the damaged file. Copy all collections to another server with `grauri copy` before any restart; a snapshot cannot be made in this state";
+/// What helps once an instance without standbys finds that a start would not find everything.
+pub const AFTER_DAMAGE: &str = "The contents in memory are complete, but a start would not find them all: a file is damaged, missing or cannot be read. Copy all collections to another server with `grauri copy` before any restart, those that are divided over cells from their front; a snapshot cannot be made in this state";
 
 impl Default for Options {
     fn default() -> Self {
@@ -239,8 +239,9 @@ enum Msg {
 pub struct Status {
     pub epoch: u64,
     version: AtomicU64,
-    /// When the writer failed, and whether it was because a file is damaged.
-    failed: OnceLock<(Instant, bool)>,
+    /// When the writer failed.
+    failed: OnceLock<Instant>,
+    files: Mutex<Files>,
     /// The engine is about to end.
     ending: AtomicBool,
     /// Somebody else keeps the changes until they are in a segment, so the log is not synced.
@@ -250,6 +251,15 @@ pub struct Status {
     at: Mutex<(String, u64)>,
     /// None unless logs are copied. Also None after they could not be held back any longer.
     trail: Mutex<Option<Trail>>,
+}
+
+/// What a single instance knows about the files since its writer failed.
+#[derive(Default)]
+struct Files {
+    /// One is damaged, missing or cannot be read.
+    lost: bool,
+    /// When a start would have found everything last.
+    whole: Option<Instant>,
 }
 
 impl Status {
@@ -263,12 +273,25 @@ impl Status {
 
     /// How long ago the writer failed.
     pub fn failed_for(&self) -> Option<Duration> {
-        self.failed.get().map(|f| f.0.elapsed())
+        self.failed.get().map(|f| f.elapsed())
     }
 
-    /// Whether the writer stopped because it found a damaged file.
+    /// Whether a start would not find everything that a single instance has in memory.
     pub fn found_damage(&self) -> bool {
-        self.failed.get().is_some_and(|f| f.1)
+        self.files.lock().unwrap().lost
+    }
+
+    /// Whether a start would find everything, as of a moment ago. Only known after a failure.
+    pub fn can_start(&self) -> bool {
+        self.files.lock().unwrap().whole.is_some_and(|at| at.elapsed() < 3 * AGAIN)
+    }
+
+    fn saw(&self, found: &Result<()>) {
+        let mut files = self.files.lock().unwrap();
+        if let (Err(e), false) = (found, files.lost) {
+            eprintln!("{e}. {AFTER_DAMAGE}");
+        }
+        *files = Files { lost: found.is_err(), whole: found.is_ok().then(Instant::now) };
     }
 
     /// Log and length after the last write.
@@ -353,8 +376,12 @@ impl Engine {
         let (tx, rx) = channel();
         let shared = state.clone();
         let (status, dir, token) = (writer.status.clone(), writer.dir.clone(), writer.manifest.token.clone());
-        let handle =
-            std::thread::Builder::new().name("log-writer".into()).spawn(move || writer.run(rx, shared))?;
+        let ended = Ended { status: status.clone(), dir: dir.clone(), alone: writer.options.alone };
+        let work = move || {
+            let _ended = ended;
+            writer.run(rx, shared)
+        };
+        let handle = std::thread::Builder::new().name("log-writer".into()).spawn(work)?;
         let way = RwLock::new(Way::Own);
         Ok(Engine { way, state, tx: Some(tx), writer: Some(handle), status, dir, token })
     }
@@ -518,6 +545,70 @@ impl Drop for Engine {
     }
 }
 
+/// Notes that the log-writer ended by a panic, after which nothing is written either.
+struct Ended {
+    status: Arc<Status>,
+    dir: PathBuf,
+    alone: bool,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.status.failed.set(Instant::now()).is_ok() && self.alone {
+            watch_files(&self.dir, &self.status);
+        }
+    }
+}
+
+/// Fails if a start would not find what this process has: a manifest that is not older, and all
+/// files that it names. With `whole`, they are read to the end as well, like at a start.
+fn find_files(dir: &Path, version: u64, whole: bool) -> Result<()> {
+    let latest = read_manifest(dir, None)?.filter(|m| m.version >= version);
+    let m = latest.ok_or_else(|| Error::Io("the manifest is missing".into()))?;
+    for name in m.segments.iter().chain(&m.log) {
+        File::open(dir.join(name)).map_err(|e| unread(name, e))?;
+    }
+    if whole {
+        if let Some(log) = &m.log {
+            frame::read_log(&fsio::read_fresh(&dir.join(log)).map_err(|e| unread(log, e))?, log)?;
+        }
+        merged(dir, &m.segments, &Delta::new(), &mut |_, _| Ok(()))?;
+        memory::give_back();
+    }
+    Ok(())
+}
+
+fn unread(name: &str, e: io::Error) -> Error {
+    Error::Io(format!("{name}: {e}"))
+}
+
+/// Looks again and again whether a start would find everything, after the writer of a single
+/// instance has failed. Until it would, this process may have the last complete copy. All files
+/// are read once. The storage can hang, so nobody waits for this.
+fn watch_files(dir: &Path, status: &Arc<Status>) {
+    let (dir, version, status) = (dir.to_path_buf(), status.version(), Arc::downgrade(status));
+    let work = move || {
+        let mut read = false;
+        loop {
+            let began = Instant::now();
+            let found = find_files(&dir, version, !read);
+            let Some(status) = status.upgrade() else { return };
+            status.saw(&found);
+            drop(status);
+            let pause = match found {
+                Ok(()) => AGAIN,
+                // That does not get better.
+                Err(Error::Corrupt(_)) => return,
+                Err(_) => AGAIN.max(5 * began.elapsed()),
+            };
+            read |= found.is_ok();
+            std::thread::sleep(pause);
+        }
+    };
+    // Without the thread nothing asks for a restart.
+    let _ = std::thread::Builder::new().name("files".into()).spawn(work);
+}
+
 /// Smallest log that is written as a segment when memory is short.
 const EARLY: u64 = 8 << 20;
 /// Finished logs that stay available for standbys.
@@ -614,6 +705,7 @@ impl Writer {
             epoch: claimed.epoch,
             version: AtomicU64::new(claimed.version),
             failed: OnceLock::new(),
+            files: Mutex::default(),
             ending: AtomicBool::new(false),
             kept_elsewhere: AtomicBool::new(false),
             pins: AtomicU64::new(0),
@@ -770,8 +862,12 @@ impl Writer {
         if self.failed.is_none() && self.merge.is_none() && self.look.is_some_and(|at| at <= Instant::now()) {
             self.look = match self.begin_merge() {
                 Ok(true) => None,
-                // There is no room, or the files cannot be looked at.
-                Ok(false) | Err(_) => Some(Instant::now() + AGAIN),
+                // There is no room.
+                Ok(false) => Some(Instant::now() + AGAIN),
+                Err(e) => {
+                    eprintln!("merging files: {e}; trying again later");
+                    Some(Instant::now() + AGAIN)
+                }
             };
         }
     }
@@ -782,7 +878,7 @@ impl Writer {
         let all = &self.manifest.segments;
         let mut sizes = Vec::new();
         for name in all {
-            sizes.push(fs::metadata(self.dir.join(name))?.len());
+            sizes.push(fs::metadata(self.dir.join(name)).map_err(|e| unread(name, e))?.len());
         }
         // Old and new files exist side by side until the end, and writes go on meanwhile. With
         // less than twice the reserve, logs are no longer held for the backup storage.
@@ -874,9 +970,10 @@ impl Writer {
             });
         }
         let mut r = f(self);
-        // A new owner removes the old log, which can surface here as a stale
+        // A new owner removes the old files, which can surface here as a stale
         // file handle. Report the reason instead of the symptom.
-        if matches!(r, Err(Error::Io(_))) && matches!(self.check_owner(), Err(Error::Fenced)) {
+        let missing = self.options.alone && matches!(r, Err(Error::Corrupt(_)));
+        if (missing || matches!(r, Err(Error::Io(_)))) && matches!(self.check_owner(), Err(Error::Fenced)) {
             r = Err(Error::Fenced);
         }
         if let Err(e) = &r {
@@ -884,11 +981,19 @@ impl Writer {
             if !matches!(e, Error::Fenced) {
                 eprintln!("writing has ended: {e}");
             }
-            if self.options.alone && matches!(e, Error::Corrupt(_)) {
-                eprintln!("{AFTER_DAMAGE}");
-            }
             self.failed = Some(e.clone());
-            let _ = self.status.failed.set((Instant::now(), matches!(e, Error::Corrupt(_))));
+            let _ = self.status.failed.set(Instant::now());
+            if self.options.alone && !matches!(e, Error::Fenced) {
+                // The first answer already says what helps.
+                let found = match e {
+                    Error::Corrupt(_) => Err(e.clone()),
+                    _ => find_files(&self.dir, self.manifest.version, false),
+                };
+                if found.is_err() {
+                    self.status.saw(&found);
+                }
+                watch_files(&self.dir, &self.status);
+            }
         }
         r
     }
@@ -995,9 +1100,14 @@ impl Writer {
     fn tidy(&mut self) -> Result<()> {
         self.end_merge(true);
         let mut need = 0;
-        merged(&self.dir, &self.manifest.segments, &self.delta, &mut |k, v| {
+        let read = merged(&self.dir, &self.manifest.segments, &self.delta, &mut |k, v| {
             need += v.map_or(0, |v| k.len() + v.len() + 64) as u64;
             Ok(())
+        });
+        // Nothing was written, so it is a file that a start could not read either.
+        read.map_err(|e| match e {
+            Error::Io(e) if self.options.alone => Error::Corrupt(e),
+            e => e,
         })?;
         if self.manifest.segments.is_empty() || need + need / 8 > fsio::room(&self.dir)?.0 {
             return self.flush();
@@ -1413,7 +1523,7 @@ struct SegmentReader {
 impl SegmentReader {
     /// `many` are read at the same time.
     fn open(dir: &Path, name: &str, many: usize) -> Result<SegmentReader> {
-        let file = File::open(dir.join(name))?;
+        let file = File::open(dir.join(name)).map_err(|e| unread(name, e))?;
         let left = file.metadata()?.len();
         let ahead = if memory::pressed() || many > 12 { 128 << 10 } else { 1 << 20 };
         let file = io::BufReader::with_capacity(ahead, file);
@@ -1438,10 +1548,11 @@ impl SegmentReader {
             let damaged = || Error::Corrupt(self.name.clone());
             let mut buf = vec![0; frame::HEADER];
             let rest = self.left.checked_sub(buf.len() as u64).ok_or_else(damaged)?;
-            io::Read::read_exact(&mut self.file, &mut buf)?;
+            io::Read::read_exact(&mut self.file, &mut buf).map_err(|e| unread(&self.name, e))?;
             let len = frame::payload_len(&buf).filter(|n| *n as u64 <= rest).ok_or_else(damaged)?;
             buf.resize(frame::HEADER + len, 0);
-            io::Read::read_exact(&mut self.file, &mut buf[frame::HEADER..])?;
+            io::Read::read_exact(&mut self.file, &mut buf[frame::HEADER..])
+                .map_err(|e| unread(&self.name, e))?;
             let (count, payload, _) = frame::decode(&buf, 0).ok_or_else(damaged)?;
             self.left = rest - len as u64;
             if self.left == 0 {
