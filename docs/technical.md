@@ -72,7 +72,28 @@ What is different:
 - Settings, indexes and vector names are changed in all parts. If that is interrupted, the client gets an error, and the front brings all parts into line with its own settings within seconds. So a removal is finished, and an addition is taken back. Parts of deleted collections that are left are removed after 15 minutes.
 - Snapshots of divided collections are refused. `grauri copy` reads and writes them.
 - Every cell makes its own backups, in a folder of its own, so the parts are from slightly different moments. To restore, start new servers and restore all backups completely: the front first, then the other cells.
-- New cells only get collections that are created after them.
+- New collections use all cells. Those that exist stay where they are until you move their parts, see below.
+
+#### Adding a cell and moving parts to it
+
+1. Start the new cell like the others: with the same API key and certificate, and empty.
+2. Add it at the end of `GRAURI_CELLS` in the front, and restart the front. The order of the others must stay as it is.
+3. Look where the parts are: `GET /collections/<name>/cluster`. The peer 0 is the front, 1 the first cell in `GRAURI_CELLS`, and so on.
+4. Move one part after the other. The answer comes when the part is there:
+
+```
+POST /collections/<name>/cluster
+{"move_shard": {"shard_id": 4, "from_peer_id": 1, "to_peer_id": 3}}
+```
+
+- Searches go on all the time. Writes to this collection wait while the points are copied, and go on by themselves. If they would have to wait for more than 60 seconds (`GRAURI_MOVE_SECONDS`), the move is given up, not the writes: the part stays where it was, and the answer says so.
+- The new cell is checked as for a new collection: its leader answers, it belongs to this front or to none, and it has this place in the list. It also needs room for the part in memory and on the volume.
+- Settings and indexes of the collection can be changed when the move is over. One part of a collection is moved at a time.
+- Whatever fails on the way, one cell has the complete part and all requests go there. If the front, or one of the two cells, changes its leader during a move, look at step 3 where the part is, and ask for the move again if it is still in the old cell. A copy that is not needed is removed after 15 minutes, but only while the right one is there.
+- `GET /collections/<name>/cluster` shows a running move under `shard_transfers`, with what is done right now in `comment`.
+- The index for searches is built anew in the new cell. Until it is ready, searches there compare all points.
+- Version 0.16.0 cannot move parts. Update all pods of the front and all cells before the first move: a pod of the front with that version would go on with the old place.
+- The backups of all cells fit together only if no part was moved between the first and the last of them. Make a backup in every cell after a move.
 
 ### A volume for each pod
 
@@ -110,7 +131,7 @@ A pod that was away for so long that the common log does not reach back gets eve
 ## Running it
 
 - With `GRAURI_ADVERTISE` unset, run one instance per data directory. A second one takes over, and the first one stops with exit code 4 at its next write.
-- Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead. 5 means that the part that follows the leader and takes over had a fault: such an instance ends, so that it is started again, instead of answering with old data.
+- Exit code 2 means that a setting is wrong or an address cannot be used, 3 that the data could not be opened. With high availability, an instance that cannot open the data tries again instead. 5 means that the part that follows the leader and takes over had a fault, or that the storage failed at the end of a move, so that only a new start can tell where the part is: such an instance ends, so that it is started again, instead of answering with old data.
 - `/readyz` answers when all data is loaded. Searches are complete from the first moment. The search index is read from the folder `index` in the data directory; only what is missing there is built, and until then searches take longer.
 - On SIGTERM, open requests are finished first. Nothing is lost if the process is killed instead.
 - `/metrics` has `grauri_requests_total`, `grauri_request_failures_total`, `process_resident_memory_bytes`, `grauri_disk_free_bytes`, `grauri_disk_size_bytes` and `grauri_disk_reserve_bytes` (below that, new data is refused), the same for memory as `grauri_memory_used_bytes`, `grauri_memory_limit_bytes` and `grauri_memory_reserve_bytes`, `grauri_leader` (1 on the leader), on the leader `grauri_backup_last_success_timestamp_seconds`, `grauri_backup_failures_total`, `grauri_backup_size_bytes`, `grauri_backup_uploaded_bytes`, `grauri_backup_check_last_success_timestamp_seconds` and `grauri_backup_check_failures_total`, with copied logs also `grauri_backup_log_last_success_timestamp_seconds` and `grauri_backup_log_failures_total`, and per collection `grauri_points`, `grauri_indexed_vectors`, `grauri_recall_checks_total`, `grauri_recall_expected_total` and `grauri_recall_found_total` (see [Accuracy](#accuracy)).

@@ -35,7 +35,7 @@ These have no counterpart in Qdrant, and none of them changes an answer that Qdr
 
 These requests get an error that names the feature:
 
-- Splitting a collection across nodes, shard keys and moving shards
+- Shard keys, replicas, and changing the number of shards. Collections can be divided over several installations and their parts moved, see [Collections over several machines](technical.md#collections-over-several-machines)
 - Computing vectors from other objects than texts and pictures
 
 ## Differences
