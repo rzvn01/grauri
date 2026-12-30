@@ -95,6 +95,8 @@ while time.time() < end:
         assert not missing, f"points disappeared: {missing}, last {n}"
         sent[t] = acked[t] = n
     rounds += 1
+# Only acknowledged changes are in gone: a server that refuses every change must not pass.
+assert all(gone), f"a thread had no acknowledged change in {rounds} rounds: {[len(g) for g in gone]}"
 c.delete_collection("crash")
 p.kill()
 print(f"api crash: {rounds} rounds, {sum(acked)} acknowledged rounds of changes, 0 lost")
