@@ -893,8 +893,9 @@ impl Backup {
                 wait = Duration::from_secs(20);
                 if !db.still_leads() {
                     // Both are read from the bucket again, with what the next leader has proven.
-                    me.checked.store(0, Ordering::Relaxed);
+                    // `checked` comes last: 0 there means that the bucket has to be asked.
                     me.proven.store(0, Ordering::Relaxed);
+                    me.checked.store(0, Ordering::Relaxed);
                     continue;
                 }
                 let made = me.last.load(Ordering::Relaxed);
