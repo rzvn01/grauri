@@ -239,8 +239,9 @@ fn contents_of(dir: &Path, files: &[String], step: Step) -> std::result::Result<
     Ok(Contents { collections, other: other.sum() })
 }
 
-/// Lets a check stop before it takes the room or the time that the running data needs.
+/// Lets a check or a restore stop before it takes the room or the time that the running data needs.
 struct Care<'a> {
+    what: &'static str,
     db: &'a Db,
     dir: &'a Path,
     bytes: usize,
@@ -253,7 +254,8 @@ impl Care<'_> {
         if free < need.saturating_add(crate::fsio::reserve(total)) {
             let (need, reserve) = (need >> 20, crate::fsio::reserve(total) >> 20);
             return Err(Bad::Other(format!(
-                "not enough free space for the check: it needs {need} MB, {reserve} MB are the reserve, and {} MB are free",
+                "not enough free space for the {}: it needs {need} MB, {reserve} MB are the reserve, and {} MB are free",
+                self.what,
                 free >> 20
             )));
         }
@@ -692,7 +694,7 @@ impl Backup {
         // SAFETY: changes only the priority of this thread.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
         let dir = db.scratch("check").map_err(|e| format!("{e:?}"))?;
-        let mut care = Care { db, dir: dir.path(), bytes: 0, asked: Instant::now() };
+        let mut care = Care { what: "check", db, dir: dir.path(), bytes: 0, asked: Instant::now() };
         let (index, files) = self.runtime.block_on(async {
             let index = self.index(name).await?;
             care.room(index.files.iter().map(|f| f.size).sum())?;
@@ -835,12 +837,14 @@ impl Backup {
             self.restoring.try_lock().ok_or_else(|| ApiError::Conflict("a restore is running".into()))?;
         let dir = db.scratch("restore")?;
         let mut hold = None;
+        let mut care = Care { what: "restore", db, dir: dir.path(), bytes: 0, asked: Instant::now() };
         let work = async {
             let Some((held, name, index)) = self.choose(name, time).await? else { return Ok(None) };
             hold = Some(held);
             if time.is_none() && only.is_some_and(|c| !index.collections.contains_key(c)) {
                 return Ok(None);
             }
+            care.room(index.files.iter().map(|f| f.size).sum())?;
             // The logs come first: without them, the large files are not needed.
             let mut later =
                 Later { dir: dir.path(), files: Vec::new(), delta: Delta::new(), size: 0, count: 0 };
@@ -850,7 +854,7 @@ impl Backup {
                     later.save()?;
                 }
             }
-            let mut files = self.download(&index, &dir, &mut |_| Ok(())).await?;
+            let mut files = self.download(&index, &dir, &mut |n| care.step(n)).await?;
             files.append(&mut later.files);
             Ok::<_, Bad>(Some((name, files, index.collections.is_empty())))
         };
@@ -875,7 +879,8 @@ impl Backup {
             done["time"] = json!(time_text(t));
             at = format!(" and the logs up to {}", time_text(t));
         }
-        println!("restored {restored:?} from backup {name}{at}");
+        let people = if accounts { ", with its users and API keys" } else { "" };
+        println!("restored {restored:?} from backup {name}{at}{people}");
         Ok(done)
     }
 
@@ -916,6 +921,10 @@ impl Backup {
                 }
                 let age = chrono::Utc::now().timestamp() - me.last.load(Ordering::Relaxed);
                 let due = age >= me.plan.every.as_secs() as i64 || me.wanted.load(Ordering::SeqCst);
+                if due && me.restoring.is_locked() {
+                    // Collections come back one by one, so a backup would hold only some of them.
+                    continue;
+                }
                 if due && !spared && db.is_empty() {
                     // A new installation would put an empty backup in front of the real ones.
                     match me.runtime.block_on(async { me.real(&me.names().await?).await }) {

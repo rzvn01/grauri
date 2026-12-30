@@ -124,11 +124,14 @@ impl Restore {
         }
     }
 
-    fn finish(self, db: &Db) -> ApiResult<()> {
-        let Restore { name, collection: c, ops, .. } = self;
-        if !ops.is_empty() {
-            drop(db.write(ops)?);
+    fn finish(mut self, db: &Db) -> ApiResult<()> {
+        let ops = std::mem::take(&mut self.ops);
+        let written = if ops.is_empty() { Ok(()) } else { db.write(ops).map(drop) };
+        if written.is_err() {
+            self.abort(db);
+            return written;
         }
+        let Restore { name, collection: c, .. } = self;
         let _admin = db.admin.lock();
         let old = db.collections.read().get(&name).cloned();
         let quiet = old.as_ref().map(|o| o.gate.quiet());
@@ -1302,7 +1305,35 @@ impl Db {
             )));
         }
         // Second pass: points, collection by collection.
-        let mut open: Option<(u64, Restore)> = None;
+        let mut open = None;
+        let filled = self.restore_points(dir, files, &found, &mut open);
+        if let (Err(_), Some((_, r))) = (&filled, open) {
+            r.abort(self);
+        }
+        filled?;
+        if only.is_none() {
+            let actions: Vec<Value> = aliases
+                .iter()
+                .filter(|(a, _)| !self.collections.read().contains_key(*a))
+                .map(|(a, c)| json!({"create_alias": {"alias_name": a, "collection_name": c}}))
+                .collect();
+            self.change_aliases(&Value::Array(actions))?;
+        }
+        if people {
+            // Asked again with the lock: somebody may have created an account meanwhile.
+            self.change_accounts(|a| without_accounts(a).map(|_| ((), known)))?;
+        }
+        Ok(found.into_values().map(|f| f.0).collect())
+    }
+
+    /// Each collection becomes visible when it is complete. If this fails, `open` is the one that is not.
+    fn restore_points(
+        &self,
+        dir: &Path,
+        files: &[String],
+        found: &BTreeMap<u64, (String, Value)>,
+        open: &mut Option<(u64, Restore)>,
+    ) -> ApiResult<()> {
         let mut failed = None;
         let mut seen = std::collections::HashSet::new();
         let mut step = |k: Vec<u8>, v: Vec<u8>| -> ApiResult<()> {
@@ -1313,7 +1344,7 @@ impl Db {
                     r.finish(self)?;
                 }
                 seen.insert(number);
-                open = Some((number, self.begin(name, meta.clone(), true)?));
+                *open = Some((number, self.begin(name, meta.clone(), true)?));
             }
             let (_, r) = open.as_mut().expect("just opened");
             let p = r.collection.point_of(&k, &v)?;
@@ -1337,19 +1368,7 @@ impl Db {
         for (_, (name, meta)) in found.iter().filter(|(number, _)| !seen.contains(number)) {
             self.begin(name, meta.clone(), true)?.finish(self)?;
         }
-        if only.is_none() {
-            let actions: Vec<Value> = aliases
-                .iter()
-                .filter(|(a, _)| !self.collections.read().contains_key(*a))
-                .map(|(a, c)| json!({"create_alias": {"alias_name": a, "collection_name": c}}))
-                .collect();
-            self.change_aliases(&Value::Array(actions))?;
-        }
-        if people {
-            // Asked again with the lock: somebody may have created an account meanwhile.
-            self.change_accounts(|a| without_accounts(a).map(|_| ((), known)))?;
-        }
-        Ok(found.into_values().map(|f| f.0).collect())
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -3047,6 +3066,30 @@ mod tests {
         let gone = &written[..written.len() / 10 * 9];
         send(&db, "POST", "collections/c/points/delete", json!({"points": gone})).unwrap();
         until("there is no room again", || write(&db, 1 << 40).is_ok());
+    }
+
+    /// The disk is full in the middle of a collection. What was written of it goes again.
+    #[test]
+    fn a_restore_that_fails_leaves_no_points_behind() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = opened(from.path());
+        let point = |id: u64| json!({"id": id, "vector": {}, "payload": {"t": "x".repeat(2000)}});
+        let points: Vec<Value> = (0..3000).map(point).collect();
+        send(&source, "PUT", "collections/c/points", json!({"points": points})).unwrap();
+        let backup = source.freeze().unwrap();
+        let db = Db::open(to.path()).unwrap();
+        let total = 10 << 30;
+        let most = fsio::reserve(total) + (3 << 20);
+        fsio::tests::pretend_room(to.path(), move |dir| (most - fsio::tests::size(dir).min(most), total));
+        let r = db.restore(source.dir(), &backup.segments, None, None, false, false);
+        assert!(matches!(r, Err(ApiError::Storage(Error::Full(_)))), "{r:?}");
+        let (now, mut left) = (db.freeze().unwrap(), 0);
+        let mut count = |k: Vec<u8>, v: Option<Vec<u8>>| {
+            left += usize::from(k.starts_with(b"p/") && v.is_some());
+            Ok(())
+        };
+        merged(db.dir(), &now.segments, &Default::default(), &mut count).unwrap();
+        assert_eq!((left, db.is_empty()), (0, true));
     }
 
     /// Two collections share what is left of the memory. Each write fits, but not both.

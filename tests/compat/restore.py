@@ -171,6 +171,27 @@ def index(name, b):
     return json.loads(read(f"restore-test/{name}/backups/{b}.json"))
 
 
+def stored(name):
+    return sorted(k.rsplit("/", 1)[1][:-5] for k in folder(name, "backups/"))
+
+
+def aged(name, b, days):
+    """Gives a backup the name of an earlier day."""
+    old = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - days * 86400))
+    write(f"restore-test/{name}/backups/{old}.json", read(f"restore-test/{name}/backups/{b}.json"))
+    s3.delete_object(Bucket=bucket, Key=f"restore-test/{name}/backups/{b}.json")
+    return old
+
+
+def on_time(name, known, seconds=60):
+    """Waits for a backup that nobody asked for."""
+    end = time.time() + seconds
+    while not set(stored(name)) - set(known):
+        assert time.time() < end, "no backup was made on time"
+        time.sleep(0.5)
+    return stored(name)[-1]
+
+
 def hurt(key):
     was = read(key)
     now = bytearray(was)
@@ -726,8 +747,6 @@ def schedule():
 
 def newcomer():
     """A new, empty installation beside real backups makes none on time and does not push them out."""
-    [s3.delete_object(Bucket=bucket, Key=k) for k in folder("newcomer")]
-    names = lambda: sorted(k.rsplit("/", 1)[1][:-5] for k in folder("newcomer", "backups/"))
     server(0, "newcomer")
     create(0, "docs")
     put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(50)])
@@ -736,13 +755,9 @@ def newcomer():
     backup(0)
     want = rows(0, "docs")
     stop(0)
-    # The real ones get names of weeks ago: older than the interval and than the days to keep.
-    real = []
-    for i, n in enumerate(names()):
-        real.append(time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - (40 - i) * 86400)))
-        write(f"restore-test/newcomer/backups/{real[-1]}.json", read(f"restore-test/newcomer/backups/{n}.json"))
-        s3.delete_object(Bucket=bucket, Key=f"restore-test/newcomer/backups/{n}.json")
-    assert len(real) >= 2 and names() == real
+    # The real ones are weeks old: older than the interval and than the days to keep.
+    real = [aged("newcomer", b, 40 - i) for i, b in enumerate(stored("newcomer"))]
+    assert len(real) >= 2 and stored("newcomer") == real
     server(1, "newcomer")
     end = time.time() + 60
     while not metric(1, "backup_last_success_timestamp_seconds"):
@@ -751,10 +766,10 @@ def newcomer():
     time.sleep(3)
     while call(1, "GET", "/backups/running")["backup"]:
         time.sleep(0.5)
-    assert names() == real, "an empty installation made a backup on time"
+    assert stored("newcomer") == real, "an empty installation made a backup on time"
     # Asked for, empty ones are made. They are not the latest, and the real ones stay.
     empty = [backup(1) for _ in range(3)]
-    assert names() == real + empty, "empty backups pushed the real ones out"
+    assert stored("newcomer") == real + empty, "empty backups pushed the real ones out"
     assert call(1, "POST", "/backups/restore/preview", {"backup": "latest"})["backup"] == real[-1]
     r = call(1, "POST", "/backups/restore", {"backup": empty[-1]})
     assert r["collections"] == [] and "no collections" in r["note"], r
@@ -763,7 +778,8 @@ def newcomer():
     assert rows(1, "docs") == want and len(want) == 51
     # Three newer ones with data, and the old ones go.
     new = [backup(1) for _ in range(3)]
-    assert not set(real) & set(names()) and set(empty + new) <= set(names()), names()
+    now = stored("newcomer")
+    assert not set(real) & set(now) and set(empty + new) <= set(now), now
     stop(1)
     print("newcomer: an empty installation leaves the real backups alone, and latest is the newest with data")
 
@@ -772,7 +788,6 @@ def cell():
     """A cell that holds only parts of a collection of another cell is not empty: it makes backups on time."""
     KEY = "the-key-of-all-cells"
     send = lambda n, method, path, body=None: requests.request(method, f"http://127.0.0.1:{PORT + 2 * n}{path}", json=body, headers={"api-key": KEY})
-    names = lambda: sorted(k.rsplit("/", 1)[1][:-5] for k in folder("cell", "backups/"))
     data = server(0, "cell", GRAURI_API_KEY=KEY)
     server(1, "front", GRAURI_API_KEY=KEY, GRAURI_CELLS=f"127.0.0.1:{PORT}")
     assert send(1, "PUT", "/collections/far", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 2}).ok
@@ -783,21 +798,44 @@ def cell():
     first = r.json()["result"]
     assert [n[:5] for n in first["collections"]] == ["part/"], first
     stop(0)
-    old = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - 2 * 86400))
-    write(f"restore-test/cell/backups/{old}.json", read(f"restore-test/cell/backups/{first['name']}.json"))
-    [s3.delete_object(Bucket=bucket, Key=f"restore-test/cell/backups/{n}.json") for n in names() if n != old]
+    old = [aged("cell", b, 9 - i) for i, b in enumerate(stored("cell"))]
     server(0, "cell", data, GRAURI_API_KEY=KEY)
-    end = time.time() + 60
-    while names() == [old]:
-        assert time.time() < end, "a cell with parts made no backup on time"
-        time.sleep(0.5)
+    on_time("cell", old)
     stop(0), stop(1)
     print("cell: parts of collections of another cell count, so backups go on")
 
 
+def halfway():
+    """A restore brings back one collection after the other. Meanwhile no backup is made on time."""
+    server(0, "halfway")
+    create(0, "docs")
+    put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"big": os.urandom(1 << 19).hex()}} for i in range(12)])
+    backup(0)
+    stop(0)
+    old = [aged("halfway", b, 9 - i) for i, b in enumerate(stored("halfway"))]
+    Between.slow = 3
+    server(1, "halfway", between=True)
+    create(1, "own")
+    begin = time.time()
+    call(1, "POST", "/backups/restore", {"backup": "latest"})
+    took = time.time() - begin
+    assert took > 25, f"the restore was over before a backup was due: {took:.1f} s"
+    assert stored("halfway") == old, "a backup was made in the middle of a restore"
+    Between.slow = 0
+    assert set(index("halfway", on_time("halfway", old))["collections"]) == {"docs", "own"}
+    # One that needs more room than there is, is refused before the download.
+    large = index("halfway", stored("halfway")[-1])
+    large["files"][0]["size"] = 1 << 50
+    write("restore-test/halfway/backups/20200101T000000Z.json", json.dumps(large).encode())
+    code, why = call(1, "POST", "/backups/restore", {"backup": "20200101T000000Z", "replace": True}, fine=False)
+    assert code == 502 and "not enough free space for the restore" in why, why
+    assert len(rows(1, "docs")) == 12
+    stop(1)
+    print(f"halfway: no backup on time during a restore of {took:.0f} s, and one after it")
+
+
 def accounts():
     """Users and API keys come back when the main key asks for them, and only beside none."""
-    [s3.delete_object(Bucket=bucket, Key=k) for k in folder("accounts")]
     MAIN, WORD = "the-main-api-key", "the long password of ana"
 
     def send(n, method, path, body=None, key=MAIN, cookie=None):
@@ -873,7 +911,7 @@ def accounts():
 
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, accounts]:
+for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, halfway, accounts]:
     if part.__name__ in os.environ.get("ONLY", part.__name__).split(","):
         part()
 print("restore ok")
