@@ -14,6 +14,8 @@ env = dict(os.environ, GRAURI_DATA=DIR, GRAURI_ADDRESS=f"127.0.0.1:{PORT}", GRAU
 acked, sent, rounds, end = [0] * T, [0] * T, 0, time.time() + SECONDS
 # Deletes that were sent, and those that were also acknowledged.
 tried, gone = [set() for _ in range(T)], [set() for _ in range(T)]
+# Rounds that were acknowledged, answers with an error, and acknowledged changes that were not found again.
+done, refused, lost = [0] * T, [], 0
 
 
 def forward():
@@ -68,8 +70,11 @@ def write(c, t):
             c.delete("crash", [10**6 * (t + 1) + i for i in old], wait=True)
             gone[t] |= old
             acked[t] = n
-    except Exception:
-        pass
+            done[t] += 1
+    except Exception as e:
+        # A killed server answers nothing. An answer with an error is a refusal.
+        if getattr(e, "status_code", None):
+            refused.append(str(e)[:200])
 
 
 p, c = start()
@@ -87,14 +92,26 @@ while time.time() < end:
         values = {r.payload["n"] for r in rows} or {0}
         assert len(values) == 1, f"batch is not atomic: {values}"
         n = values.pop()
-        assert acked[t] <= n <= sent[t], f"acknowledged {acked[t]}, sent {sent[t]}, found {n}"
+        assert n <= sent[t], f"acknowledged {acked[t]}, sent {sent[t]}, found {n}"
         assert all(r.vector == [float(n), r.id, 1, 0] for r in rows), "vector and payload differ"
         tail = {r.id - 10**6 * (t + 1) for r in c.scroll("crash", limit=100000, scroll_filter=m.Filter(must=[m.FieldCondition(key="n", range=m.Range(gte=0))]))[0] if r.id // 10**6 == t + 1}
-        assert not tail & gone[t], f"deleted points came back: {tail & gone[t]}, last {n}"
-        missing = set(range(1, n + 1)) - tried[t] - tail
-        assert not missing, f"points disappeared: {missing}, last {n}"
+        back, missing = tail & gone[t], set(range(1, n + 1)) - tried[t] - tail
+        for k, what in ((acked[t] - n, f"acknowledged {acked[t]}, sent {sent[t]}, found {n}"), (len(back), f"deleted points came back: {back}, last {n}"), (len(missing), f"points disappeared: {missing}, last {n}")):
+            if k > 0:
+                lost += k
+                print(f"LOST by writer {t}: {what}", flush=True)
         sent[t] = acked[t] = n
     rounds += 1
-c.delete_collection("crash")
+    # What was lost stays in the collection, and nothing more is written to it.
+    if lost:
+        break
+if not lost:
+    c.delete_collection("crash")
 p.kill()
-print(f"api crash: {rounds} rounds, {sum(acked)} acknowledged rounds of changes, 0 lost")
+# Every writer has to get at least one round acknowledged for each kill, on average.
+least = T * max(rounds, 1)
+print(f"api crash: {rounds} rounds, {sum(done)} acknowledged rounds of changes, {len(refused)} refused, {lost} lost", flush=True)
+if lost:
+    raise SystemExit(f"{lost} acknowledged changes were lost")
+if sum(done) < least:
+    raise SystemExit(f"only {sum(done)} acknowledged rounds of changes, {least} are the least that prove something; refused: {refused[:2]}")
