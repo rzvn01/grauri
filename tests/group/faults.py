@@ -15,24 +15,34 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
             time of leading, with changes that nobody got an answer for
   two       kill two at once: nobody may acknowledge anything until one is back
   all       kill all at once and start them with another API key
-  crash     let one end by itself in the middle of writing a file
+  crash     let one end by itself in the middle of writing a file, each time at the next step; a step
+            that was tried and never came up is a failure at the end
   stranger  kill the leader, and somebody else has its address at once and says yes to everything;
             sometimes a standby starts just then and finds nobody else
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
-that acknowledged it, and values never go backwards. A write is all or nothing."""
+that acknowledged it, and values never go backwards. A write is all or nothing. Every request
+also brings a point with an id that is never used again: such a point must stay on all servers once
+its request was acknowledged, and be gone for good once its deleting was acknowledged.
+
+SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point behind the back of
+the writers in the middle of the run, which must end with a failure that names the point."""
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
 FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash", "stranger"]
-NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(int(os.environ.get("SEED", time.time_ns())))
+SEED = int(os.environ.get("SEED", time.time_ns()))
+NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(SEED)
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
 SPACE = {n: f"g{BASE}{n}" for n in NODES}
 procs, wrong, removed = {}, [], set()
 acked, sent = [0] * WRITERS, [0] * WRITERS
-stats = {"writes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
+# Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
+# those whose deleting was acknowledged. A request without an answer leaves its point in neither.
+there, gone, FIRST = set(), set(), 10**6
+stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
 finished, gap, kept = threading.Event(), {"longest": 0.0}, threading.local()
 run = lambda *a: subprocess.run(a, check=True, stdout=subprocess.DEVNULL)
 
@@ -66,7 +76,12 @@ def clean():
 
 POINTS = ("group-file-written", "group-file-removed", "group-log-made", "group-log-half-written", "group-log-before-sync", "group-log-after-sync", "adopt-before-commit", "contents-received",
           "log-half-written", "log-before-sync", "log-after-sync", "files-before-commit", "committed-before-cleanup", "segment-half-written", "written-before-visible", "visible-before-answer")
-reached = {}
+# The crashes are tried in turn, and the seed says where the turn begins. Only a leader comes to the
+# steps of LEADS. A step of every write comes up all the time, so any of its first thirty times can
+# be the one. The others are rare.
+LEADS = ("written-before-visible", "visible-before-answer")
+OFTEN = ("group-log-half-written", "group-log-before-sync", "group-log-after-sync", "log-half-written", "log-before-sync", "log-after-sync", *LEADS)
+reached, tried, TURN = {}, {}, R.randrange(len(POINTS))
 
 
 def start(n, **more):
@@ -132,14 +147,17 @@ C = "/collections/f"
 
 
 def write(t):
-    r, n = random.Random(R.random()), 0
+    """Ten points get a new value again and again. Every request also brings a point of its own,
+    and every eighth of those is deleted later."""
+    r, n, k, short = random.Random(R.random()), 0, 0, []
     while not finished.is_set():
         n += 1
         sent[t] = n
         begin = time.time()
         while not finished.is_set():
-            on = r.choice(NODES)
-            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)]
+            on, k = r.choice(NODES), k + 1
+            new = FIRST * (t + 1) + k
+            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)] + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]
             try:
                 call(on, "PUT", C + "/points?wait=true", {"points": points}, timeout=8)
             except (OSError, http.client.HTTPException):
@@ -147,6 +165,9 @@ def write(t):
                 time.sleep(0.05)
                 continue
             acked[t] = n
+            there.add(new)
+            if k % 8 == 0:
+                short.append(new)
             stats["writes"] += 1
             gap["longest"] = max(gap["longest"], time.time() - begin)
             try:
@@ -156,6 +177,20 @@ def write(t):
             except (OSError, http.client.HTTPException):
                 pass
             break
+        if short and r.random() < 0.1:
+            # From now on nobody may count on it, and after the answer it must be gone.
+            old = short.pop(r.randrange(len(short)))
+            there.discard(old)
+            while not finished.is_set():
+                try:
+                    call(r.choice(NODES), "POST", C + "/points/delete?wait=true", {"points": [old]}, timeout=8)
+                except (OSError, http.client.HTTPException):
+                    stats["unanswered"] += 1
+                    time.sleep(0.05)
+                    continue
+                gone.add(old)
+                stats["deletes"] += 1
+                break
         time.sleep(0.005)
 
 
@@ -191,19 +226,48 @@ def end(n, how):
     assert how == signal.SIGKILL or code == 0, f"server {n} did not stop cleanly: {code}"
 
 
+def scroll(n, **more):
+    """All points of a server, page by page."""
+    found, at = [], None
+    while True:
+        page = call(n, "POST", C + "/points/scroll", {"limit": 20000, "offset": at, **more})
+        found, at = found + page["points"], page["next_page_offset"]
+        if at is None:
+            return found
+
+
 def compare(patience=60):
-    """All servers must agree and hold every acknowledged write."""
-    floor, until = list(acked), time.time() + patience
+    """All servers must agree and hold every acknowledged write, every acknowledged point with an
+    id of its own, and none that was deleted. Returns how many of these points it looked for."""
+    floor, must, never, until = list(acked), set(there), set(gone), time.time() + patience
     while True:
         try:
             dumps = [{p["id"]: p["payload"]["n"] for p in call(n, "POST", C + "/points/scroll", {"limit": 1000})["points"] if p["id"] < 100 * WRITERS} for n in NODES]
-            behind = [(n, t, d.get(t * 100, 0), floor[t]) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]]
+            have = [{p["id"] for p in scroll(n, with_payload=False)} for n in NODES]
+            # What a writer asked to delete meanwhile may be gone.
+            must &= there
+            found = {"acknowledged writes are missing (server, writer, has, acknowledged)": [(n, t, d.get(t * 100, 0), floor[t]) for n, d in zip(NODES, dumps) for t in range(WRITERS) if floor[t] and d.get(t * 100, 0) < floor[t]],
+                     "acknowledged points are missing (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(must - h)],
+                     "deleted points are back (server, point)": [(n, i) for n, h in zip(NODES, have) for i in sorted(never & h)]}
+            behind = "; ".join(f"{what}: {rows[:12]}" for what, rows in found.items() if rows)
         except OSError as e:
             behind = repr(e)
         if not behind:
-            return
-        assert time.time() < until, f"acknowledged writes are missing (server, writer, has, acknowledged): {behind}"
+            return len(must), len(never)
+        assert time.time() < until, behind
         time.sleep(0.1)
+
+
+def lose():
+    """Deletes an acknowledged point that no writer will ask for: they delete only every eighth."""
+    lost = R.choice(sorted(i for i in set(there) if i % 8))
+    while True:
+        try:
+            call(leader(), "POST", C + "/points/delete?wait=true", {"points": [lost]})
+            break
+        except OSError:
+            time.sleep(0.1)
+    print(f"  sabotage: point {lost} was acknowledged and is now deleted behind the back of the writers", flush=True)
 
 
 def number(n):
@@ -212,10 +276,10 @@ def number(n):
 
 def silence():
     """With two of three away, nothing may be acknowledged."""
-    before = list(acked)
+    before, deleted = list(acked), len(gone)
     time.sleep(3)
     late = [t for t in range(WRITERS) if acked[t] > before[t]]
-    assert not late, f"writers {late} got an answer without a majority"
+    assert not late and len(gone) == deleted, f"writers {late} got an answer without a majority, and so did {len(gone) - deleted} that deleted"
 
 
 STRANGER = r'''
@@ -333,21 +397,40 @@ def carry_out(fault):
         # Somebody has to finish the change, or the lost volume counts for ever.
         members(3)
     elif kind == "crash":
-        point = R.choice(POINTS)
-        end(victim, signal.SIGKILL)
-        if point in ("contents-received", "adopt-before-commit"):
+        point = POINTS[(TURN + sum(tried.values())) % len(POINTS)]
+        tried[point] = tried.get(point, 0) + 1
+        # With small files, new ones are made and old ones go all the time.
+        small, empty = {"GRAURI_FLUSH_BYTES": "100000", "GRAURI_GROUP_FILE_BYTES": "20000"}, point in ("contents-received", "adopt-before-commit")
+        if empty:
+            # An empty volume only gets everything if the others no longer have the whole log.
+            for n in others:
+                end(n, signal.SIGTERM)
+                start(n, **small)
+                ready(n)
+            until = time.time() + 60
+            while any(os.path.exists(f"{ROOT}/{n}/group/log-{0:020}") for n in others):
+                assert time.time() < until, "the others keep the whole log"
+                time.sleep(0.05)
+        # While one of three is away, one of the two others has to lead.
+        armed, away = (others, [victim]) if point in LEADS else ([victim], [])
+        [end(n, signal.SIGKILL) for n in away + armed]
+        if empty:
             shutil.rmtree(f"{ROOT}/{victim}")
-        start(victim, GRAURI_CRASH_AT=f"{point}:{1 if 'adopt' in point or 'contents' in point else R.randint(1, 30)}")
-        until = time.time() + 10
-        while procs[victim].poll() is None and time.time() < until:
+        for n in armed:
+            start(n, GRAURI_CRASH_AT=f"{point}:{R.randint(1, 30) if point in OFTEN else 1}", **small)
+        until = time.time() + 30
+        while all(procs[n].poll() is None for n in armed) and time.time() < until:
             time.sleep(0.05)
-        code = procs[victim].poll()
-        assert code in (None, -signal.SIGABRT), f"server {victim} ended with {code} at {point}"
-        reached[point] = reached.get(point, 0) + (code is not None)
+        codes = {n: procs[n].poll() for n in armed}
+        assert set(codes.values()) <= {None, -signal.SIGABRT}, f"servers ended with {codes} at {point}"
+        reached[point] = reached.get(point, 0) + any(codes.values())
         # Without the crash point, which could still be reached later.
-        if code is None:
-            end(victim, signal.SIGKILL)
-        start(victim)
+        [end(n, signal.SIGKILL) for n in armed if codes[n] is None]
+        [start(n) for n in away + armed]
+        if empty:
+            # From now on it counts: another one may go.
+            ready(victim)
+            members(3)
     elif kind == "again":
         # Signs of life arrive before changes that were sent earlier.
         for n in NODES:
@@ -449,9 +532,13 @@ except Exception as e:
 threads = [threading.Thread(target=write, args=(t,)) for t in range(WRITERS)] + [threading.Thread(target=read) for _ in range(3)]
 [t.start() for t in threads if not error]
 rounds, pauses, until, fault = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS, "start"
+sabotage, checked = os.environ.get("SABOTAGE") == "lose", None
 try:
     while time.time() < until and not wrong and not error:
         fault = min(FAULTS, key=lambda f: rounds[f] + R.random())
+        if sabotage and time.time() > until - SECONDS / 2:
+            lose()
+            sabotage = False
         gap["longest"] = 0.0
         carry_out(fault)
         [ready(n) for n in NODES]
@@ -469,8 +556,11 @@ finished.set()
 try:
     if not error and not wrong:
         [ready(n) for n in NODES]
-        compare()
-        dumps = [json.dumps(call(n, "POST", C + "/points/scroll", {"limit": 5000, "with_vector": True}), sort_keys=True) for n in NODES]
+        # A short run can be over before a round begins in its second half.
+        if sabotage:
+            lose()
+        checked = compare()
+        dumps = [json.dumps(scroll(n, with_vector=True), sort_keys=True) for n in NODES]
         if len(set(dumps)) > 1:
             wrong.append("the servers have different contents at the end")
 except Exception as e:
@@ -481,12 +571,16 @@ for f in FAULTS:
         print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
 text = "".join(open(f"{ROOT}/{n}.log", errors="replace").read() for n in NODES)
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
-print(f"  everything was sent anew {text.count('received all contents')} times; crashes: {reached}")
-print(f"group: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
+wrong += [f"the crash at {p} was tried {n} times and never happened" for p, n in tried.items() if not reached.get(p)]
+print(f"  everything was sent anew {text.count('received all contents')} times; crashes that happened, of those tried: { {p: f'{reached.get(p, 0)} of {n}' for p, n in tried.items()} }")
+if checked:
+    print(f"  at the end every server had all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
+print(f"group: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {SEED}")
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
 if error or wrong:
     print("  logs: " + ROOT)
     for n in NODES:
         print(f"--- {n}\n" + "".join(open(f"{ROOT}/{n}.log", errors="replace").readlines()[-12:]))
+    print(f"group: failed with SEED={SEED}")
 sys.exit(bool(error or wrong))
