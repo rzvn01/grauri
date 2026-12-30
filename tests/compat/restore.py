@@ -4,7 +4,7 @@
 usage: restore.py <grauri binary> <https://server/bucket> <access key> <secret key> <CA file> [older binary]
 The bucket must exist; the folder restore-test in it is used. Needs root for a small file system in memory.
 PORT sets the first of 40 ports, ONLY runs single parts (comma separated), LOG keeps what the servers print."""
-import atexit, http.server, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import atexit, base64, hashlib, hmac, http.server, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 import boto3, requests
@@ -169,6 +169,27 @@ def write(key, body):
 
 def index(name, b):
     return json.loads(read(f"restore-test/{name}/backups/{b}.json"))
+
+
+def stored(name):
+    return sorted(k.rsplit("/", 1)[1][:-5] for k in folder(name, "backups/"))
+
+
+def aged(name, b, days):
+    """Gives a backup the name of an earlier day."""
+    old = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - days * 86400))
+    write(f"restore-test/{name}/backups/{old}.json", read(f"restore-test/{name}/backups/{b}.json"))
+    s3.delete_object(Bucket=bucket, Key=f"restore-test/{name}/backups/{b}.json")
+    return old
+
+
+def on_time(name, known, seconds=60):
+    """Waits for a backup that nobody asked for."""
+    end = time.time() + seconds
+    while not set(stored(name)) - set(known):
+        assert time.time() < end, "no backup was made on time"
+        time.sleep(0.5)
+    return stored(name)[-1]
 
 
 def hurt(key):
@@ -728,9 +749,173 @@ def schedule():
     print("schedule: checks run by themselves")
 
 
+def newcomer():
+    """A new, empty installation beside real backups makes none on time and does not push them out."""
+    server(0, "newcomer")
+    create(0, "docs")
+    put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(50)])
+    backup(0)
+    put(0, "docs", [{"id": 50, "vector": [5, 0], "payload": {"n": 50}}])
+    backup(0)
+    want = rows(0, "docs")
+    stop(0)
+    # The real ones are weeks old: older than the interval and than the days to keep.
+    real = [aged("newcomer", b, 40 - i) for i, b in enumerate(stored("newcomer"))]
+    assert len(real) >= 2 and stored("newcomer") == real
+    server(1, "newcomer")
+    end = time.time() + 60
+    while not metric(1, "backup_last_success_timestamp_seconds"):
+        assert time.time() < end, "the schedule never asked the storage"
+        time.sleep(0.5)
+    time.sleep(3)
+    while call(1, "GET", "/backups/running")["backup"]:
+        time.sleep(0.5)
+    assert stored("newcomer") == real, "an empty installation made a backup on time"
+    # Asked for, empty ones are made. They are not the latest, and the real ones stay.
+    empty = [backup(1) for _ in range(3)]
+    assert stored("newcomer") == real + empty, "empty backups pushed the real ones out"
+    assert call(1, "POST", "/backups/restore/preview", {"backup": "latest"})["backup"] == real[-1]
+    r = call(1, "POST", "/backups/restore", {"backup": empty[-1]})
+    assert r["collections"] == [] and "no collections" in r["note"], r
+    r = call(1, "POST", "/backups/restore", {"backup": "latest"})
+    assert r["backup"] == real[-1] and r["collections"] == ["docs"] and "note" not in r, r
+    assert rows(1, "docs") == want and len(want) == 51
+    # Three newer ones with data, and the old ones go.
+    new = [backup(1) for _ in range(3)]
+    now = stored("newcomer")
+    assert not set(real) & set(now) and set(empty + new) <= set(now), now
+    stop(1)
+    print("newcomer: an empty installation leaves the real backups alone, and latest is the newest with data")
+
+
+def cell():
+    """A cell that holds only parts of a collection of another cell is not empty: it makes backups on time."""
+    KEY = "the-key-of-all-cells"
+    send = lambda n, method, path, body=None: requests.request(method, f"http://127.0.0.1:{PORT + 2 * n}{path}", json=body, headers={"api-key": KEY})
+    data = server(0, "cell", GRAURI_API_KEY=KEY)
+    server(1, "front", GRAURI_API_KEY=KEY, GRAURI_CELLS=f"127.0.0.1:{PORT}")
+    assert send(1, "PUT", "/collections/far", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 2}).ok
+    assert send(1, "PUT", "/collections/far/points?wait=true", {"points": [{"id": i, "vector": [i, 1]} for i in range(50)]}).ok
+    assert send(0, "GET", "/collections").json()["result"]["collections"] == []
+    while (r := send(0, "POST", "/backups")).status_code == 409:
+        time.sleep(0.5)
+    first = r.json()["result"]
+    assert [n[:5] for n in first["collections"]] == ["part/"], first
+    stop(0)
+    old = [aged("cell", b, 9 - i) for i, b in enumerate(stored("cell"))]
+    server(0, "cell", data, GRAURI_API_KEY=KEY)
+    on_time("cell", old)
+    stop(0), stop(1)
+    print("cell: parts of collections of another cell count, so backups go on")
+
+
+def halfway():
+    """A restore brings back one collection after the other. Meanwhile no backup is made on time."""
+    server(0, "halfway")
+    create(0, "docs")
+    put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"big": os.urandom(1 << 19).hex()}} for i in range(12)])
+    backup(0)
+    stop(0)
+    old = [aged("halfway", b, 9 - i) for i, b in enumerate(stored("halfway"))]
+    Between.slow = 3
+    server(1, "halfway", between=True)
+    create(1, "own")
+    begin = time.time()
+    call(1, "POST", "/backups/restore", {"backup": "latest"})
+    took = time.time() - begin
+    assert took > 25, f"the restore was over before a backup was due: {took:.1f} s"
+    assert stored("halfway") == old, "a backup was made in the middle of a restore"
+    Between.slow = 0
+    assert set(index("halfway", on_time("halfway", old))["collections"]) == {"docs", "own"}
+    # One that needs more room than there is, is refused before the download.
+    large = index("halfway", stored("halfway")[-1])
+    large["files"][0]["size"] = 1 << 50
+    write("restore-test/halfway/backups/20200101T000000Z.json", json.dumps(large).encode())
+    code, why = call(1, "POST", "/backups/restore", {"backup": "20200101T000000Z", "replace": True}, fine=False)
+    assert code == 502 and "not enough free space for the restore" in why, why
+    assert len(rows(1, "docs")) == 12
+    stop(1)
+    print(f"halfway: no backup on time during a restore of {took:.0f} s, and one after it")
+
+
+def accounts():
+    """Users and API keys come back when the main key asks for them, and only beside none."""
+    MAIN, WORD = "the-main-api-key", "the long password of ana"
+
+    def send(n, method, path, body=None, key=MAIN, cookie=None):
+        head = {"x-grauri-page": "1", **({"api-key": key} if key else {}), **({"cookie": cookie} if cookie else {})}
+        r = requests.request(method, f"http://127.0.0.1:{PORT + 2 * n}{path}", json=body, headers=head)
+        try:
+            out = r.json()
+        except ValueError:
+            out = {}
+        return r.status_code, out["result"] if "result" in out else out.get("status"), r.headers.get("set-cookie", "").split(";")[0]
+
+    def sign_in(n, password):
+        return send(n, "POST", "/auth/login", {"username": "ana", "password": password}, key=None)
+
+    def token(claims):
+        b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+        signed = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + "." + b64(json.dumps(claims).encode())
+        return signed + "." + b64(hmac.new(MAIN.encode(), signed.encode(), hashlib.sha256).digest())
+
+    server(0, "accounts", GRAURI_API_KEY=MAIN)
+    assert send(0, "PUT", "/collections/docs", {"vectors": {"size": 2, "distance": "Dot"}})[0] == 200
+    assert send(0, "PUT", "/collections/docs/points?wait=true", {"points": [{"id": 1, "vector": [1, 2]}]})[0] == 200
+    first = send(0, "POST", "/users", {"action": "create", "username": "ana", "role": "admin"})[1]["password"]
+    code, _, session = send(0, "POST", "/auth/password", {"password": first, "new": WORD}, key=None, cookie=sign_in(0, first)[2])
+    assert code == 200 and send(0, "GET", "/users", key=None, cookie=session)[0] == 200
+    key = send(0, "POST", "/keys", {"name": "app", "role": "reader"})[1]["key"]
+    assert send(0, "GET", "/collections", key=key)[0] == 200
+    time.sleep(1.1)
+    while (r := send(0, "POST", "/backups"))[0] == 409:
+        time.sleep(0.5)
+    assert r[0] == 200, r
+    stop(0)
+
+    # Without the option, the data comes back and nobody else gets in.
+    server(1, "accounts", GRAURI_API_KEY=MAIN, GRAURI_READ_ONLY_API_KEY="read-only", GRAURI_TOKENS="true")
+    code, r, _ = send(1, "POST", "/backups/restore", {"backup": "latest"})
+    assert code == 200 and r["collections"] == ["docs"] and "accounts" not in r, r
+    assert send(1, "GET", "/collections", key=key)[0] == 401 and sign_in(1, WORD)[0] == 401
+    assert send(1, "GET", "/users")[1] == {"users": []} and send(1, "GET", "/keys")[1] == {"keys": []}
+    # A token that may restore everything is still not the main key.
+    all = {"backup": "latest", "replace": True, "accounts": True}
+    manage = token({"access": "m"})
+    assert send(1, "POST", "/backups/restore/preview", {"backup": "latest"}, key=manage)[0] == 200
+    code, r, _ = send(1, "POST", "/backups/restore", all, key=manage)
+    assert code == 403 and "main API key" in r["error"], r
+    assert send(1, "POST", "/backups/restore", {**all, "collection": "docs"})[0] == 400
+    assert send(1, "POST", "/backups/restore", {**all, "accounts": "yes"})[0] == 400
+    assert send(1, "GET", "/users")[1] == {"users": []} and send(1, "GET", "/keys")[1] == {"keys": []}
+    code, r, _ = send(1, "POST", "/backups/restore", all)
+    assert code == 200 and r["accounts"] == {"users": 1, "keys": 1} and r["collections"] == ["docs"], r
+    assert send(1, "GET", "/collections", key=key)[0] == 200, "the old key"
+    code, _, cookie = sign_in(1, WORD)
+    assert code == 200 and send(1, "GET", "/users", key=None, cookie=cookie)[0] == 200, "the old password"
+    assert send(1, "GET", "/users", key=None, cookie=session)[0] == 401, "a session of the old installation"
+    # An administrator may restore everything, but not accounts. Limited keys may restore nothing.
+    code, r, _ = send(1, "POST", "/backups/restore", all, key=None, cookie=cookie)
+    assert code == 403 and "main API key" in r["error"], r
+    editor = send(1, "POST", "/keys", {"name": "writes", "role": "editor"})[1]["key"]
+    assert [send(1, "POST", "/backups/restore", all, key=k)[0] for k in (key, editor, "read-only", "wrong", None)] == [403, 403, 403, 401, 401]
+    # Beside users or keys of its own, nothing of it is restored.
+    code, r, _ = send(1, "POST", "/backups/restore", all)
+    assert code == 409 and "of its own" in r["error"], r
+    stop(1)
+    for n, path, body in ((2, "/users", {"action": "create", "username": "bob", "role": "reader"}), (3, "/keys", {"name": "own", "role": "reader"})):
+        server(n, "accounts", GRAURI_API_KEY=MAIN)
+        assert send(n, "POST", path, body)[0] == 200
+        code, r, _ = send(n, "POST", "/backups/restore", {"backup": "latest", "accounts": True})
+        assert code == 409 and "of its own" in r["error"], r
+        assert send(n, "GET", "/collections")[1]["collections"] == [] and len(send(n, "GET", "/users")[1]["users"]) + len(send(n, "GET", "/keys")[1]["keys"]) == 1
+        stop(n)
+    print("accounts: users and keys come back for the main key, into an installation without any")
+
+
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule]:
+for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, halfway, accounts]:
     if part.__name__ in os.environ.get("ONLY", part.__name__).split(","):
         part()
 print("restore ok")

@@ -320,13 +320,18 @@ Segments never change, so only those that the bucket does not have are uploaded.
 | `{"time": "2026-01-31T10:00:00Z"}` instead of `backup` | Restores that time, see [below](#restoring-a-chosen-time) |
 | `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
 | `"replace": true` | Replaces collections that exist. Without it, the request is refused |
+| `"accounts": true` with a restore of everything | Also brings back the users and API keys of the backup, see below |
 | `POST /backups/restore/preview` with `backup` or `time` | Changes nothing. Names the backup that would be used and the `collections` it would bring back, or says why it cannot be done, with the nearest possible times |
 
-Instead of `latest`, use a name from the list. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. A restore needs free space in the cache directory for the whole backup. Only one runs at a time.
+`latest` is the newest backup that holds a collection, or the newest of all if none does. Instead of it, use a name from the list. A backup without collections can be restored by its name, and the answer says in `note` that it is empty. A restore needs free space in the cache directory for the whole backup, and is refused before the download if there is too little. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. If the data directory gets full in the middle, the collections that are complete stay, and what was written of the next one is removed. Only one restore runs at a time, and no backup is made on time meanwhile.
+
+Users and API keys are in every backup, but a restore leaves them out unless it is sent with `"accounts": true`. Then they come back as they were in the backup, with their passwords, keys, roles and end dates, and the answer counts them under `accounts`. This works only for a restore of everything, only with `GRAURI_API_KEY` and not with any other key, token or session, and only while this installation has no users and no keys of its own; otherwise the request is refused before anything is changed. Sessions of the old installation are not valid in the new one, so everybody signs in again. See [Security](../SECURITY.md#users-and-api-keys) for what this means.
 
 The dashboard does the same under **Backups**: it lists the backups with the result of their last check, makes and checks backups, and shows which times can be restored. A restore takes a backup or a time and then shows which collections it has and which of them exist now. Those are kept, and a copy with another name is restored next to them, unless you choose to replace them. Then a second step names what will be deleted and has to be confirmed. Aliases come back only with a restore of all collections under their own names. Editors can make and check backups there, administrators can restore.
 
 To move to a new installation, start it with the same `GRAURI_BACKUP_*` settings, restore, and stop the old one. Two installations must not keep using the same folder.
+
+An installation without collections makes no backup on time while the bucket has a backup with collections, so a new one puts nothing in front of the real backups before the restore. `POST /backups` still makes one. Backups without collections do not count among the three that are kept regardless of their age.
 
 Watch `grauri_backup_last_success_timestamp_seconds` on the leader. [Alerts](#alerts) has the rules for it.
 
