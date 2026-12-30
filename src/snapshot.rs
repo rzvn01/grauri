@@ -67,6 +67,21 @@ pub fn detach(db: &Db, collection: &str) -> ApiResult<()> {
     write().map_err(io)
 }
 
+/// Removes what unfinished snapshots left behind, here and in the folders of the collections.
+/// Only for whoever leads, before it writes a snapshot itself.
+pub(crate) fn sweep(snapshots: &std::path::Path) {
+    let files = |dir: &std::path::Path| -> Vec<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    };
+    for p in files(snapshots) {
+        for f in if p.is_dir() { files(&p) } else { vec![p] } {
+            if f.extension().is_some_and(|e| e == "partial") && f.is_file() {
+                let _ = fs::remove_file(f);
+            }
+        }
+    }
+}
+
 /// Snapshots under this name that belong to a deleted collection.
 pub fn earlier(db: &Db, collection: &str) -> ApiResult<Vec<String>> {
     match fs::read(folder(db, Some(collection))?.join(EARLIER)) {

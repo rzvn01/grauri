@@ -372,6 +372,7 @@ impl Ha {
             }
         };
         let status = engine.status();
+        let _ = db.member.set(status.clone());
         // Before the group writes into it.
         let mut follower = Follower::beside(db.dir(), &status).ok();
         let at = db.at.lock().clone();

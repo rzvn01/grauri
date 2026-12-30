@@ -412,12 +412,20 @@ fn decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
+/// A single instance whose writer failed goes on answering searches for this long. Then
+/// `/livez` asks for a restart, because nobody else can take over.
+const STOPPED_TOO_LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let start = Instant::now();
     let path = req.uri().path().to_string();
     match path.as_str() {
         "/readyz" if app.db.ha.as_ref().is_some_and(|h| !h.state().ready) => {
             return (StatusCode::SERVICE_UNAVAILABLE, "loading").into_response();
+        }
+        "/livez" if app.db.needs_restart(STOPPED_TOO_LONG) => {
+            let why = "writes stopped after an earlier failure; only a restart starts them again";
+            return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
         }
         "/healthz" | "/livez" | "/readyz" => return "ok".into_response(),
         "/" => {
@@ -564,11 +572,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         }
         Ok(Err(ApiError::Storage(e))) => {
             eprintln!("write failed: {e}");
-            let what_now = match app.db.ha {
-                Some(_) => "It is unknown whether the request was carried out",
-                None => "Reads still work; restart after fixing the storage",
-            };
-            (StatusCode::INSUFFICIENT_STORAGE, format!("{e}. {what_now}"))
+            (StatusCode::INSUFFICIENT_STORAGE, format!("{e}. {}", app.db.what_now()))
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),
     };
@@ -772,6 +776,8 @@ fn metrics(app: &App) -> String {
             "# TYPE grauri_disk_free_bytes gauge\ngrauri_disk_free_bytes {free}\n# TYPE grauri_disk_size_bytes gauge\ngrauri_disk_size_bytes {total}\n# TYPE grauri_disk_reserve_bytes gauge\ngrauri_disk_reserve_bytes {reserve}\n"
         );
     }
+    let stopped = app.db.writes_stopped().is_some() as u8;
+    out += &format!("# TYPE grauri_writes_stopped gauge\ngrauri_writes_stopped {stopped}\n");
     if let Some(ha) = &app.db.ha {
         out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", ha.state().leading as u8);
         if let Some(m) = ha.group().and_then(|g| g.metrics()) {
@@ -1052,7 +1058,10 @@ async fn run() {
         }
         None => Db::open(dir.as_ref()),
     };
-    let db = opened.unwrap_or_else(|e| fail(format!("cannot open {dir}: {e}"), 3));
+    let db = opened.unwrap_or_else(|e| {
+        let code = if matches!(e, Error::Setting(_)) { 2 } else { 3 };
+        fail(format!("cannot open {dir}: {e}"), code)
+    });
     let ha = ha.map(|h| h.0);
     if let Some(b) = backup {
         let b = Arc::new(b);

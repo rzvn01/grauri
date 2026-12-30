@@ -181,6 +181,13 @@ pub struct Db {
     restoring: AtomicUsize,
     restores: AtomicUsize,
     pub snapshots: PathBuf,
+    /// Unfinished snapshots of earlier runs are removed once, before this process writes one
+    /// itself.
+    swept: std::sync::Once,
+    /// A snapshot found damage in the files of the data, which the writer has not seen.
+    damage: AtomicBool,
+    /// In a group: the writer of this member, also while another one leads.
+    pub(crate) member: OnceLock<Arc<crate::engine::Status>>,
     cache: PathBuf,
     collections: RwLock<BTreeMap<String, Arc<Collection>>>,
     aliases: RwLock<BTreeMap<String, String>>,
@@ -1062,11 +1069,34 @@ impl Update {
     }
 }
 
+/// The cache is emptied at every start, so it must not be a place where data is.
+fn check_cache(dir: &Path, cache: &Path) -> Result<(), Error> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let of_data = |name: &str| name == "OWNER" || name.starts_with("manifest-");
+    let mut names = std::fs::read_dir(cache).into_iter().flatten().flatten().map(|f| f.file_name());
+    let why = if real(dir) == real(cache) {
+        "is the data directory"
+    } else if names.any(|n| n.to_str().is_some_and(of_data)) {
+        "holds the files of a data directory"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Setting(format!(
+        "the cache directory {} {why}, and a start removes every file of the cache; set GRAURI_CACHE to a directory of its own",
+        cache.display()
+    )))
+}
+
 impl Db {
-    fn new(dir: &Path, ha: Option<Arc<Ha>>, own: &str) -> Arc<Db> {
+    fn new(dir: &Path, ha: Option<Arc<Ha>>, own: &str) -> Result<Arc<Db>, Error> {
         let cache = std::env::var_os("GRAURI_CACHE").map_or_else(|| dir.join("cache"), PathBuf::from);
+        Db::with_cache(dir, ha, own, cache)
+    }
+
+    fn with_cache(dir: &Path, ha: Option<Arc<Ha>>, own: &str, cache: PathBuf) -> Result<Arc<Db>, Error> {
         // Instances that share the directory must not touch each other's files.
         let cache = if own.is_empty() { cache } else { cache.join(own.replace(['/', ':', '.'], "-")) };
+        check_cache(dir, &cache)?;
         // Left behind by the last run.
         for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
             let name = old.file_name().to_string_lossy().into_owned();
@@ -1074,7 +1104,7 @@ impl Db {
             let _ =
                 if scratch { std::fs::remove_dir_all(old.path()) } else { std::fs::remove_file(old.path()) };
         }
-        Arc::new(Db {
+        Ok(Arc::new(Db {
             engine: RwLock::new(None),
             dir: dir.to_path_buf(),
             checked: Mutex::default(),
@@ -1097,13 +1127,16 @@ impl Db {
             restores: AtomicUsize::new(0),
             restoring: AtomicUsize::new(0),
             snapshots: dir.join("snapshots"),
+            swept: std::sync::Once::new(),
+            damage: AtomicBool::new(false),
+            member: OnceLock::new(),
             cache,
             collections: RwLock::default(),
             aliases: RwLock::default(),
             admin: Mutex::new(0),
             accounts: RwLock::default(),
             at: Mutex::default(),
-        })
+        }))
     }
 
     fn start_indexing(self: &Arc<Db>) -> Result<(), Error> {
@@ -1121,7 +1154,8 @@ impl Db {
 
     /// Opens the directory for this process alone.
     pub fn open(dir: &Path) -> Result<Arc<Db>, Error> {
-        let db = Db::new(dir, None, "");
+        std::fs::create_dir_all(dir)?;
+        let db = Db::new(dir, None, "")?;
         let engine = db.load_as_leader(false)?;
         db.start_leading(Arc::new(engine))?;
         db.start_indexing()?;
@@ -1131,7 +1165,7 @@ impl Db {
     /// Joins the instances that share the directory. Returns when all data is loaded.
     pub fn join(dir: &Path, ha: Arc<Ha>, own: &str) -> Result<Arc<Db>, Error> {
         std::fs::create_dir_all(dir)?;
-        let db = Db::new(dir, Some(ha.clone()), own);
+        let db = Db::new(dir, Some(ha.clone()), own)?;
         let (tx, ready) = std::sync::mpsc::sync_channel(1);
         let shared = db.clone();
         // Without this thread, the instance would answer with old data for ever and never lead.
@@ -1168,6 +1202,40 @@ impl Db {
 
     pub(crate) fn status(&self) -> Option<Arc<crate::engine::Status>> {
         self.engine.read().as_ref().map(|e| e.status())
+    }
+
+    /// How long ago the writer of this process failed. None while it works, and once an instance
+    /// with standbys has reacted to the failure.
+    pub fn writes_stopped(&self) -> Option<Duration> {
+        self.status().or_else(|| self.member.get().cloned())?.failed_for()
+    }
+
+    /// Whether a file of the data turned out damaged while this process ran.
+    pub fn found_damage(&self) -> bool {
+        self.damage.load(Ordering::SeqCst) || self.status().is_some_and(|s| s.found_damage())
+    }
+
+    /// Notes damage that a snapshot found. A start would fail on it as well.
+    fn note_damage(&self, e: &Error) {
+        if self.ha.is_none() && matches!(e, Error::Corrupt(_)) && !self.damage.swap(true, Ordering::SeqCst) {
+            eprintln!("{e}. {}", crate::engine::AFTER_DAMAGE);
+        }
+    }
+
+    /// Whether only a restart brings the writes back: a single instance whose writer failed
+    /// longer ago than `patience`. With standbys or a group the instance reacts by itself. After
+    /// damage a start would fail, and the contents in memory would be lost.
+    pub fn needs_restart(&self, patience: Duration) -> bool {
+        self.ha.is_none() && !self.found_damage() && self.writes_stopped().is_some_and(|t| t > patience)
+    }
+
+    /// What a client is told to do after a write failed for a reason that stays.
+    pub fn what_now(&self) -> &'static str {
+        match &self.ha {
+            Some(_) => "It is unknown whether the request was carried out",
+            None if self.found_damage() => crate::engine::AFTER_DAMAGE,
+            None => "Reads still work; restart after fixing the storage",
+        }
     }
 
     /// Holds the logs back from now on if they go to the backup storage.
@@ -1352,10 +1420,8 @@ impl Db {
     pub(crate) fn load_as_leader(&self, only_new: bool) -> Result<Engine, Error> {
         self.clear();
         let mut new = Contents::default();
-        let engine =
-            Engine::open_with(&self.dir, Options { only_new, ..Options::default() }, &mut |k, v| {
-                new.add(&self.cache, k, v)
-            })?;
+        let options = Options { only_new, alone: self.ha.is_none(), ..Options::default() };
+        let engine = Engine::open_with(&self.dir, options, &mut |k, v| new.add(&self.cache, k, v))?;
         self.fill(new);
         Ok(engine)
     }
@@ -1389,8 +1455,10 @@ impl Db {
         Ok(())
     }
 
-    /// Removes index files of collections that do not exist any more.
+    /// Removes index files of collections that do not exist any more, and what unfinished
+    /// snapshots of earlier runs left behind. Only for whoever leads, or has the directory alone.
     pub(crate) fn clean_files(&self) {
+        self.swept.call_once(|| crate::snapshot::sweep(&self.snapshots));
         let all: Vec<_> = self.collections.read().values().cloned().collect();
         let owners = all.iter().flat_map(|c| (0..c.parts.len()).map(|i| c.owner(i)));
         let known: HashSet<String> = owners.collect();
@@ -2390,7 +2458,8 @@ impl Db {
                 open = open.map(|(c, n)| (c, n + 1));
             }
             Ok(())
-        })?;
+        })
+        .inspect_err(|e| self.note_damage(e))?;
         if let Some((_, n)) = open {
             put(SNAPSHOT, &n.to_le_bytes())?;
         }
@@ -3350,6 +3419,174 @@ mod tests {
             until("it does not lead again", || db.still_leads() && put(&db, &[2], 2).is_ok());
         }
         assert_eq!((by(&db, 1), by(&db, 2)), (Some(1), Some(2)));
+    }
+
+    /// A single instance has nobody who takes over, so a writer that failed is a reason to start
+    /// it again. Searches go on until then.
+    #[test]
+    fn a_single_instance_whose_writer_failed_needs_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        put(&db, &[1], 100).unwrap();
+        assert!(db.writes_stopped().is_none() && !db.needs_restart(Duration::ZERO));
+        let storage = Storage::of(&db);
+        storage.allow(1000);
+        *storage.fault.lock() = Some(Box::new(|| Err(std::io::Error::other("on purpose"))));
+        assert!(matches!(put(&db, &[2], 101), Err(ApiError::Storage(Error::Io(_)))));
+        assert!(db.writes_stopped().is_some() && !db.found_damage());
+        assert!(db.needs_restart(Duration::ZERO) && !db.needs_restart(Duration::from_secs(60)));
+        assert!(matches!(put(&db, &[3], 102), Err(ApiError::Storage(Error::Stopped(_)))));
+        assert_eq!((by(&db, 1), by(&db, 2)), (Some(100), None));
+        assert_eq!(db.what_now(), "Reads still work; restart after fixing the storage");
+    }
+
+    /// With standbys nothing asks for a restart: the instance reads the data again and leads on.
+    #[test]
+    fn an_instance_with_standbys_needs_no_restart_after_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (address, grpc) = ("a:1".to_string(), "a:2".to_string());
+        let ha = Arc::new(Ha::new(Settings { address, grpc, timeout: Duration::from_secs(1) }));
+        let db = Db::join(dir.path(), ha, "a").unwrap();
+        until("it does not lead", || db.leads_now());
+        db.create("c", json!({"vectors": {}})).unwrap();
+        put(&db, &[1], 1).unwrap();
+        let storage = Storage::of(&db);
+        storage.allow(1000);
+        *storage.fault.lock() = Some(Box::new(|| Err(std::io::Error::other("on purpose"))));
+        assert!(put(&db, &[2], 2).is_err());
+        assert!(!db.needs_restart(Duration::ZERO));
+        until("it does not lead again", || db.still_leads() && put(&db, &[2], 2).is_ok());
+        assert!(db.writes_stopped().is_none() && !db.needs_restart(Duration::ZERO));
+        assert_eq!(db.what_now(), "It is unknown whether the request was carried out");
+        assert_eq!((by(&db, 1), by(&db, 2)), (Some(1), Some(2)));
+    }
+
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+        all.sort();
+        all
+    }
+
+    /// A start empties the cache. One that is the data directory, or the copy of one, stops the
+    /// start instead, and nothing is removed.
+    #[test]
+    fn a_cache_that_holds_data_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let db = opened(&data);
+        put(&db, &[1], 100).unwrap();
+        drop(db);
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        let before = names(&data);
+        let manifest = before.iter().rfind(|n| n.to_string_lossy().starts_with("manifest-")).unwrap();
+        let refused = |cache: &Path| {
+            let all = names(cache);
+            let e = Db::with_cache(&data, None, "", cache.to_path_buf()).err().expect("it is refused");
+            assert!(matches!(&e, Error::Setting(m) if m.contains("GRAURI_CACHE")), "{e}");
+            assert_eq!(names(cache), all);
+        };
+        refused(&data);
+        refused(&data.join("cache/.."));
+        for name in [manifest.as_os_str(), "OWNER".as_ref()] {
+            let copy = tempfile::tempdir().unwrap();
+            std::fs::copy(data.join(name), copy.path().join(name)).unwrap();
+            std::fs::write(copy.path().join("seg-1"), b"points").unwrap();
+            refused(copy.path());
+        }
+        assert_eq!(names(&data), before);
+        // A cache of its own is emptied as before.
+        let own = tempfile::tempdir().unwrap();
+        std::fs::write(own.path().join("old"), b"x").unwrap();
+        assert!(Db::with_cache(&data, None, "", own.path().to_path_buf()).is_ok());
+        assert!(names(own.path()).is_empty());
+        assert_eq!(by(&opened(&data), 1), Some(100));
+    }
+
+    /// Changes one bit in the middle of the newest segment.
+    fn damage(dir: &Path) {
+        let segment = read_manifest(dir, None).unwrap().unwrap().segments.pop().unwrap();
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join(segment)).unwrap();
+        let (mut byte, at) = ([0], file.metadata().unwrap().len() / 2);
+        file.read_exact_at(&mut byte, at).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+    }
+
+    /// Damage that a running single instance finds stops its writes, while every point is still
+    /// in memory. A start would fail, so nothing asks for one, and the advice is to copy.
+    #[test]
+    fn damage_found_while_running_asks_for_a_copy_and_for_no_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        put(&db, &[1, 2, 3], 100).unwrap();
+        let engine = db.engine.read().clone().unwrap();
+        engine.flush().unwrap();
+        damage(dir.path());
+        assert!(matches!(engine.tidy(), Err(Error::Corrupt(_))));
+        drop(engine);
+        assert!(db.found_damage() && db.writes_stopped().is_some());
+        assert!(!db.needs_restart(Duration::ZERO));
+        let refused = put(&db, &[4], 101).unwrap_err();
+        assert!(matches!(&refused, ApiError::Storage(Error::Stopped(m)) if m.contains("damaged data")));
+        assert!(db.what_now().contains("`grauri copy`") && db.what_now().contains("before any restart"));
+        // What the advice says: every point can be read, no snapshot can be made, no start works.
+        assert_eq!(contents(&db).len(), 3);
+        assert!(crate::snapshot::create(&db, None).is_err());
+        assert!(crate::snapshot::create(&db, Some("c")).is_err());
+        drop(db);
+        assert!(matches!(Db::open(dir.path()), Err(Error::Corrupt(_))));
+    }
+
+    /// A snapshot reads all files, so it can find the damage before a merge does. Writes go on,
+    /// but the advice is the same.
+    #[test]
+    fn damage_found_by_a_snapshot_asks_for_a_copy_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        put(&db, &[1, 2, 3], 100).unwrap();
+        db.engine.read().clone().unwrap().flush().unwrap();
+        assert!(crate::snapshot::create(&db, None).is_ok() && !db.found_damage());
+        damage(dir.path());
+        let failed = crate::snapshot::create(&db, None).unwrap_err();
+        assert!(matches!(failed, ApiError::Storage(Error::Corrupt(_))));
+        assert!(db.found_damage() && db.what_now().contains("`grauri copy`"));
+        assert!(db.writes_stopped().is_none() && !db.needs_restart(Duration::ZERO));
+        put(&db, &[4], 101).unwrap();
+        assert_eq!(contents(&db).len(), 4);
+        // No unfinished file stays.
+        assert_eq!(names(&dir.path().join("snapshots")).len(), 1);
+        drop(db);
+        assert!(matches!(Db::open(dir.path()), Err(Error::Corrupt(_))));
+    }
+
+    /// A crash while a snapshot is written leaves a file that is none. The next start removes
+    /// it, and a standby that starts leaves alone what the leader may be writing.
+    #[test]
+    fn unfinished_snapshots_are_removed_at_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        put(&db, &[1], 100).unwrap();
+        let one = crate::snapshot::create(&db, Some("c")).unwrap();
+        let all = crate::snapshot::create(&db, None).unwrap();
+        drop(db);
+        let folder = dir.path().join("snapshots");
+        let unfinished = ["full-snapshot-1.partial", "c/c-1.partial", "c/.earlier.partial"];
+        let left = unfinished.map(|n| folder.join(n));
+        left.iter().for_each(|p| std::fs::write(p, b"half").unwrap());
+        let db = opened(dir.path());
+        assert!(left.iter().all(|p| !p.exists()));
+        assert!(folder.join("c").join(one["name"].as_str().unwrap()).exists());
+        assert!(folder.join(all["name"].as_str().unwrap()).exists());
+        drop(db);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, _a) = joined(dir.path(), "a");
+        until("it does not lead", || leader.leads_now());
+        let folder = dir.path().join("snapshots");
+        let left = ["full-snapshot-1.partial", "c/c-1.partial"].map(|n| folder.join(n));
+        std::fs::create_dir_all(folder.join("c")).unwrap();
+        left.iter().for_each(|p| std::fs::write(p, b"half").unwrap());
+        let (standby, _b) = joined(dir.path(), "b");
+        assert!(!standby.leads_now() && left.iter().all(|p| p.exists()));
     }
 
     fn joined(dir: &Path, name: &str) -> (Arc<Db>, Arc<Ha>) {
