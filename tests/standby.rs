@@ -7,6 +7,7 @@ use grauri::types::{Point, PointId, Vector};
 use grauri::{Engine, Op, Options};
 use serde_json::json;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -189,6 +190,32 @@ fn a_standby_that_refuses_settings_is_not_ready_and_never_leads() {
 #[test]
 fn a_standby_that_cannot_read_a_point_is_not_ready_and_never_leads() {
     refuses(vec![Op::Put(key(1, 7), b"no point".to_vec())], Op::Delete(key(1, 7)));
+}
+
+/// Every try reads from the storage that the leader writes to.
+#[test]
+fn a_standby_that_cannot_load_waits_longer_after_every_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, log) = (dir.path().join("data"), dir.path().join("log"));
+    let leader = Engine::open(&data, Options::default()).unwrap();
+    leader.write(vec![settings("c", 1, "Nearness")]).unwrap();
+    let mut standby = Command::new(env!("CARGO_BIN_EXE_grauri"))
+        .env("GRAURI_DATA", &data)
+        .env("GRAURI_ADDRESS", "127.0.0.1:0")
+        .env("GRAURI_GRPC_ADDRESS", "127.0.0.1:0")
+        .env("GRAURI_ADVERTISE", "127.0.0.1")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let runs = standby.try_wait().unwrap().is_none();
+    standby.kill().unwrap();
+    standby.wait().unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    // At 0, 0.3, 0.9, 2.1 and 4.5 seconds.
+    let tries = text.matches("trying again").count();
+    assert!(runs && (3..=5).contains(&tries), "{tries} tries: {text}");
 }
 
 /// Hands out a snapshot and waits before the last part until it is told to go on.

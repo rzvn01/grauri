@@ -29,7 +29,7 @@ Several instances use the same directory. One leads, the others are standbys.
 - A standby sends writes to the leader and passes the answer on. Clients can use any instance.
 - The leader writes a sign of life to the file `LEADER` twice a second. After `GRAURI_TAKEOVER_SECONDS` without one, a standby takes over. It reads the rest of the log, so every acknowledged write is there.
 - A leader that is told to stop hands over at once.
-- A standby that finds something in the log that it cannot read, for example because the leader is of a newer version, loads its data again. As long as that fails too, it is not ready and does not take over.
+- A standby that finds something in the log that it cannot read, for example because the leader is of a newer version, loads its data again. As long as that fails too, it is not ready and does not take over. It tries again after pauses that grow to 10 seconds.
 - The sign of life is only a hint. Who may write is decided by the manifest and `OWNER`, so a leader that was frozen or cut off cannot have a write acknowledged after it was replaced. It checks this before every answer to a write.
 
 Reads on a standby can be slightly behind. After a write, the instance that passed on its answer does not show older data: until its own copy has caught up, it sends reads to the leader. Add `consistency=all` to a REST request to have the leader answer.
