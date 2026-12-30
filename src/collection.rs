@@ -2393,12 +2393,9 @@ mod tests {
             let files = cache.is_some();
             c.keep_payloads(cache);
             let words = json!({"type": "text", "scoring": scoring});
-            for (f, kind) in [
-                ("n", json!("integer")),
-                ("x", json!("float")),
-                ("k", json!("keyword")),
-                ("words", words),
-            ] {
+            for (f, kind) in
+                [("n", json!("integer")), ("x", json!("float")), ("k", json!("keyword")), ("words", words)]
+            {
                 c.set_schema(f, Some(Field::new(&kind).unwrap()));
             }
             let point = |i: u64| {
@@ -2534,7 +2531,8 @@ mod tests {
             c.set_schema("words", Some(Field::new(&words).unwrap()));
             c.set_schema("rare", Some(Field::new(&json!("keyword")).unwrap()));
             let point = |i: u64, payload: Value| {
-                Point { id: PointId::Num(i), payload: serde_json::from_value(payload).unwrap(), vectors: vec![] }
+                let payload = serde_json::from_value(payload).unwrap();
+                Point { id: PointId::Num(i), payload, vectors: vec![] }
             };
             (0..2000).for_each(|i| c.apply(Change::Put(point(i, json!({"words": format!("point {i}")})))));
             let (first, mut built, mut most) = (entries(&c)["words"], 0, 0);
