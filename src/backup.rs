@@ -24,6 +24,7 @@ use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,9 @@ const KEEP_LEAST: usize = 3;
 
 /// While all cells keep their moment, changes of divided collections wait for so long at most.
 const HOLD: Duration = Duration::from_secs(5);
+
+/// A cell lets the moment that it has kept go if the front does not ask for it within this time.
+const KEPT: Duration = Duration::from_secs(30);
 
 /// A cell remembers so many backups of all cells that it was asked for.
 const REMEMBERED: usize = 100;
@@ -100,6 +104,14 @@ pub enum Holds {
     /// Collections without points.
     Collections,
     Points,
+}
+
+/// What became of the moment that a cell has kept for a set.
+enum Part {
+    /// It is stored once the front has asked for it: only then all cells have kept theirs.
+    Kept(Sender<()>),
+    Storing,
+    Done(Result<String>),
 }
 
 impl Index {
@@ -224,7 +236,7 @@ pub struct Backup {
     /// The time in the name of the last set that was tried.
     tried: AtomicI64,
     /// In a cell: the sets that the front has asked for, and the name of the backup once it is stored.
-    asked: Mutex<Vec<(String, Option<Result<String>>)>>,
+    asked: Mutex<Vec<(String, Part)>>,
     db: OnceLock<Weak<Db>>,
     pub failures: AtomicU64,
     /// Bytes of the newest backup, and what it had to upload.
@@ -538,7 +550,7 @@ impl Backup {
         let begun = {
             // The moment that the front has asked for is older, so it is stored first.
             let asked = self.asked.lock();
-            if asked.iter().any(|a| a.1.is_none()) {
+            if asked.iter().any(|a| !matches!(a.1, Part::Done(_))) {
                 return Err(busy());
             }
             self.begin(db, None)?
@@ -628,8 +640,8 @@ impl Backup {
         (done, own.into_inner())
     }
 
-    /// Stores the part of the front, waits until the others have stored theirs, and writes down what
-    /// belongs together.
+    /// Stores the part of the front while the others store theirs, and writes down what belongs
+    /// together. The others begin when they are asked for the first time.
     fn store_all(
         &self,
         db: &Db,
@@ -639,12 +651,21 @@ impl Backup {
         set: &str,
     ) -> Result<Value> {
         let (start, moment) = (Instant::now(), begun.frozen.time);
-        let mut own = self.store(db, known, begun, Some((set, 0)))?;
-        let others = cells.others();
-        let stored = beside(others.len(), |i| cells.stored(others[i], set));
+        let (others, mine, own) = (cells.others(), Mutex::new(Some((known, begun))), Mutex::new(None));
+        let part = |i: usize| match i.checked_sub(1) {
+            None => {
+                let (known, begun) = mine.lock().take().expect("it is stored once");
+                let done = self.store(db, known, begun, Some((set, 0)))?;
+                let name = done["name"].as_str().unwrap_or_default().to_string();
+                *own.lock() = Some(done);
+                Ok(name)
+            }
+            Some(i) => cells.stored(others[i], set),
+        };
+        let stored = beside(others.len() + 1, part);
+        let own = own.into_inner();
         let write = |stored: Vec<Result<String>>| {
-            let first = own["name"].as_str().unwrap_or_default().to_string();
-            let backups: Vec<String> = [Ok(first)].into_iter().chain(stored).collect::<Result<_>>()?;
+            let backups: Vec<String> = stored.into_iter().collect::<Result<_>>()?;
             // A leader that was replaced meanwhile must not name a set.
             if !db.still_leads() {
                 return Err("another instance leads now".to_string());
@@ -656,7 +677,8 @@ impl Backup {
             self.runtime.block_on(self.s3.put(&format!("sets/{set}.json"), body))?;
             Ok(whole.backups)
         };
-        let backups = write(stored).map_err(|e| e + &only_here(&own))?;
+        let backups = write(stored).map_err(|e| e + &own.as_ref().map(only_here).unwrap_or_default())?;
+        let mut own = own.unwrap_or_default();
         self.last.store(time_of(set).unwrap_or(0), Ordering::Relaxed);
         println!("backup of all cells {set} done in {:.1?}", start.elapsed());
         own["set"] = json!(set);
@@ -664,25 +686,34 @@ impl Backup {
         Ok(own)
     }
 
-    /// The front makes a set: keeps this moment for it, and stores it in the background.
+    /// The front makes a set: keeps this moment for it, and stores it in the background once the front
+    /// has asked for it. If another cell could not keep its moment, nobody asks, and nothing is stored.
     pub(crate) fn mark(self: &Arc<Backup>, db: &Db, set: &str, cell: usize) -> ApiResult<()> {
         let refused = |m: &str| Err(ApiError::Conflict(m.into()));
         let mut asked = self.asked.lock();
         if asked.iter().any(|a| a.0 == set) {
             return refused("it has kept another moment under this name; try again");
         }
-        if asked.iter().any(|a| a.1.is_none()) {
+        if asked.iter().any(|a| matches!(a.1, Part::Storing)) {
             return refused("it still stores its part of an earlier backup; try again later");
         }
+        // The front makes one set at a time, so an earlier one that it did not ask for has failed.
+        asked.retain(|a| !matches!(a.1, Part::Kept(_)));
         let shared = self.db.get().and_then(Weak::upgrade).ok_or(ApiError::Standby)?;
         let begun = self.begin(db, Some(HOLD))?;
         if asked.len() >= REMEMBERED {
             asked.remove(0);
         }
-        asked.push((set.into(), None));
+        let (go, wait) = channel();
+        asked.push((set.into(), Part::Kept(go)));
         drop(asked);
         let (me, name) = (self.clone(), set.to_string());
         let work = move || {
+            if wait.recv_timeout(KEPT).is_err() {
+                me.wanted.fetch_or(begun.wanted, Ordering::SeqCst);
+                let why = format!("it has let its moment go, because nobody asked for it within {KEPT:?}");
+                return me.note(&name, Part::Done(Err(why)));
+            }
             let store = || {
                 let mut known = me.running.lock();
                 me.store(&shared, &mut known, begun, Some((&name, cell)))
@@ -704,16 +735,32 @@ impl Backup {
         if let Err(e) = &done {
             self.failed(format!("backup for the set {set} failed: {e}"));
         }
+        self.note(set, Part::Done(done));
+    }
+
+    fn note(&self, set: &str, part: Part) {
         if let Some(a) = self.asked.lock().iter_mut().find(|a| a.0 == set) {
-            a.1 = Some(done);
+            a.1 = part;
         }
     }
 
-    /// The name of the backup of this cell for a set, or None while it is being stored.
+    /// The name of the backup of this cell for a set, or None while it is being stored. The first
+    /// question lets it begin.
     pub(crate) fn marked(&self, set: &str) -> ApiResult<Option<String>> {
-        let found = self.asked.lock().iter().find(|a| a.0 == set).map(|a| a.1.clone());
-        let found = found.ok_or_else(|| ApiError::Outside("its leader changed meanwhile".into()))?;
-        found.transpose().map_err(ApiError::Outside)
+        let mut asked = self.asked.lock();
+        let found = asked.iter_mut().find(|a| a.0 == set).map(|a| &mut a.1);
+        let part = found.ok_or_else(|| ApiError::Outside("its leader changed meanwhile".into()))?;
+        match part {
+            Part::Kept(go) => {
+                // If it was too late, the thread notes that it has let the moment go.
+                let _ = go.send(());
+                *part = Part::Storing;
+                Ok(None)
+            }
+            Part::Storing => Ok(None),
+            Part::Done(Ok(name)) => Ok(Some(name.clone())),
+            Part::Done(Err(e)) => Err(ApiError::Outside(e.clone())),
+        }
     }
 
     /// Stores a moment and names it. `part`: the set, and the place of this server in the list of cells.

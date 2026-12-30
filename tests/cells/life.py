@@ -6,7 +6,7 @@ usage: life.py <grauri binary> [part ...]
 
 Needs openssl for the certificate. The parts backup, moment, separate, away and refused need an S3 server:
 S3, S3_KEY, S3_SECRET and S3_CA. The part separate shows what happens without sets, so it has to fail."""
-import atexit, http.client, json, os, random, re, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, uuid
+import atexit, http.client, json, os, random, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, uuid
 
 BIN, KEY, BASE = sys.argv[1], "the-key-of-all-cells", int(os.environ.get("PORT", 7500))
 ROOT, procs = tempfile.mkdtemp(prefix="cells-life-"), {}
@@ -434,6 +434,14 @@ def make(port):
     return r[1]["result"]
 
 
+def broken(port):
+    """Whether a backup got no answer."""
+    try:
+        return ask(port, "POST", "/backups") is None
+    except OSError:
+        return True
+
+
 def one_moment(part, back):
     """Writers go on while the backups are made. Afterwards every batch, of which each cell has some
     points, must be there as a whole or not at all, and all of those from before the backup."""
@@ -500,8 +508,11 @@ def separate():
 
 
 def away():
-    """Without one of the cells there is no set, and changes that do not need it go on."""
+    """Without one of the cells there is no set, and changes that do not need it go on. The other cells
+    store nothing for a set if one of them could not keep its moment."""
     env = lambda n: stored("away", n)
+    sets = lambda: [b["set"] for b in ok(A, "GET", "/backups") if "set" in b]
+    only = lambda port: len(ok(port, "GET", "/backups"))
     start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
     fill(A)
     # This one has no part in the third cell.
@@ -527,17 +538,46 @@ def away():
         time.sleep(1)
         why = "did not end" if how == "waited for" else str(D)
         assert status == 502 and "no backup of all cells was made" in str(body) and why in str(body), (status, body)
-        assert [b["set"] for b in ok(A, "GET", "/backups") if "set" in b] == [made["set"]], "a set without all cells"
+        assert sets() == [made["set"]], "a set without all cells"
+        assert only(B) == 1, f"the second cell has stored {only(B) - 1} backups for sets that do not exist"
         assert took < 15 and 0 < longest[0] < 7, f"the answer took {took:.1f} s, and the longest write {longest[0]:.1f} s"
         print(f"away: a cell is {how}: no set after {took:.1f} s, the longest write meanwhile took {longest[0]:.1f} s: {body['status']['error']}", flush=True)
     procs.pop("d").wait(20)
-    start("d", D, **env("d"))
+    # It keeps its moment, and fails only when it stores its part.
+    start("d", D, **env("d") | {"GRAURI_BACKUP_SECRET_KEY": "wrong"})
     waits.join()
+    status, body = ask(A, "POST", "/backups")
+    assert status == 502 and "no backup of all cells was made" in str(body) and str(D) in str(body), (status, body)
+    assert sets() == [made["set"]] and only(B) == 2, (sets(), only(B))
+    print(f"away: a cell cannot store its part: no set: {body['status']['error']}", flush=True)
+    write_all = lambda: ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [1, 1]} for i in range(12)]})
+    stop("d")
+    start("d", D, **env("d"))
+    write_all()
     again = make(A)
     assert again["set"] > made["set"] and len(again["backups"]) == 3, again
-    end.set(), [t.join() for t in all]
-    stop()
     print("away: with all cells there is a set again", flush=True)
+    end.set(), [t.join() for t in all]
+    # The storage of a cell does not answer, so the set is not finished when the front is killed.
+    stop("d")
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        start("d", D, **env("d") | {"GRAURI_BACKUP_URL": f"http://127.0.0.1:{silent.getsockname()[1]}/bucket/d"})
+        write_all()
+        cut = threading.Thread(target=lambda: failed.append(broken(A)))
+        failed = []
+        cut.start()
+        until = time.time() + 20
+        while not (ok(D, "GET", "/backups/running")["backup"] and only(B) == 4):
+            assert time.time() < until, "the cells do not store their parts"
+            time.sleep(0.05)
+        procs["a"].kill(), procs.pop("a").wait(20), cut.join()
+        start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+        begin = time.time()
+        write_all()
+        assert failed == [True] and sets() == [made["set"], again["set"]], (failed, sets())
+        print(f"away: the front is killed during a set: no set, and the first write after its start took {time.time() - begin:.1f} s", flush=True)
+        procs["d"].kill()
+        stop()
 
 
 def refused():
