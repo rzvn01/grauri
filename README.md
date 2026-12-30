@@ -18,7 +18,7 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 - A dashboard in the browser with users, roles and API keys, at `/dashboard`
 - TLS, a second API key that can only read, tokens with rights for single collections, snapshots and Prometheus metrics
 
-Every pod serves all data; collections are not split across pods. Vectors and payloads are in memory, or [in files](docs/technical.md#vectors-on-disk) with short codes in memory.
+Every pod of an installation serves all of its data. A collection with a `shard_number` can be divided over [several installations](docs/technical.md#collections-over-several-machines). Vectors and payloads are in memory, or [in files](docs/technical.md#vectors-on-disk) with short codes in memory.
 
 ## Try it
 
