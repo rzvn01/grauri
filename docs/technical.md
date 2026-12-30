@@ -402,6 +402,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/overwrite.py` | The same points written again and again on a small disk |
 | `tests/compat/payloads.py` | Payloads in files: the same answers as from memory, also after changes, crashes and a change of the setting; unused room, damaged and full caches |
 | `tests/compat/soak.py` | Changes and checks data for hours or days |
+| `tests/compat/crowd.py` | Many clients write and search at once, also while leaders are stopped, killed and frozen. No acknowledged change may be missing, no point may show an older state after a newer one, and every instance must show the same in the end |
 | `tests/compat/million.py` | Speed and accuracy with many points |
 | `tests/integrations/frameworks.py` | LangChain, LlamaIndex, Haystack and Mem0. The other files there run inside the containers of Dify, Flowise, n8n and Open WebUI |
 | `tests/clients` | The official clients for Go, Rust and JavaScript |

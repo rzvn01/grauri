@@ -79,6 +79,8 @@ cv, paused, resting, finished, wrong = threading.Condition(), [False], [0], thre
 tl, quiet, kept, behind, worst = threading.Lock(), [0.0], threading.local(), [0.0] * len(PODS), [0.0] * len(PODS)
 times, total = [{"change": collections.Counter(), "search": collections.Counter()} for _ in range(2)]
 stats, sums = [{"outages": 0, "no_ack": 0.0, "gave_up": 0} for _ in range(2)]
+# While the lead changes, requests can get 503. Before the clients start, a pod may not know the collection yet.
+again_after = {None, 503, 404}
 procs, stopped, start = {}, collections.Counter(), time.time()
 stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1000):03}Z"
 
@@ -128,8 +130,7 @@ def call(method, path, body=None, pod=None, who=None):
         now = time.time()
         if status == 200:
             return json.loads(raw)["result"] if path != "/metrics" else raw.decode()
-        # While the lead changes, requests can get 503.
-        assert status in (None, 503), f"{method} {path}: {status} {raw[:300]}"
+        assert status in again_after, f"{method} {path}: {status} {raw[:300]}"
         if who and now - t > 2:
             say({"failed_after": round(now - t, 2), "step": step, "why": str(why), "request": f"{method} {path}", "who": who, "at": stamp(now)})
         failed = failed or t
@@ -215,7 +216,7 @@ def look_again(w, ids):
     found = call("POST", C + "/points?consistency=all", {"ids": sorted(ids), "with_payload": True})
     seen = {p["id"]: state(p) for p in found}
     bad = [differ(i, model[w].get(i), seen.get(i)) for i in sorted(ids) if model[w].get(i) != seen.get(i)]
-    assert not bad, f"writer {w} read again after its change {acked[w]}: {len(bad)} points are wrong: {'; '.join(bad[:5])}"
+    assert not bad, f"writer {w} read again after its change {acked[w]}, {len(bad)} wrong: {'; '.join(bad[:5])}"
 
 
 def judge(found, floor, top, was, strict, asked=()):
@@ -351,7 +352,7 @@ def compare():
     got = scroll()
     own = {i: (p["v"], p.get("seen", 0)) for i, p in got.items() if i < SHARED}
     bad = [differ(i, want.get(i), own.get(i)) for i in sorted(want.keys() | own.keys()) if want.get(i) != own.get(i)]
-    assert not bad, f"{len(bad)} points are wrong through the service: {'; '.join(bad[:5])}"
+    assert not bad, f"through the service, {len(bad)} wrong: {'; '.join(bad[:5])}"
     judge([{"id": i, "payload": p} for i, p in got.items() if i >= SHARED], {}, top, written, True, sorted(written))
     for i in sorted(written):
         last = sorted((w, mine[w][i]) for w in range(W) if i in mine[w])
@@ -362,7 +363,7 @@ def compare():
             time.sleep(0.2)
         behind[k] = max(behind[k], time.time() - t)
         bad = [f"point {i} shows {there.get(i)} instead of {got.get(i)}" for i in sorted(got.keys() | there.keys()) if got.get(i) != there.get(i)]
-        assert not bad, f"{pod} differs from the service after {PATIENCE} seconds: {len(bad)} points are wrong: {'; '.join(bad[:5])}"
+        assert not bad, f"{pod} still differs from the service after {PATIENCE} seconds, {len(bad)} wrong: {'; '.join(bad[:5])}"
     return len(want)
 
 
@@ -503,8 +504,12 @@ def conduct():
     call("DELETE", C)
     call("PUT", C, {"vectors": {"size": DIM, "distance": "Dot"}})
     call("PUT", C + "/index?wait=true", {"field_name": "group", "field_schema": "integer"})
-    # The other pods see the new collection a little later.
+    # For a moment, the other pods may show an older collection or none.
     time.sleep(1)
+    for pod in PODS:
+        while scroll(pod):
+            time.sleep(0.2)
+    again_after.discard(404)
     clients, active = [threading.Thread(target=run, args=a) for a in [(writer, w) for w in range(W)] + [(searcher, s) for s in range(S)]], 0.0
     start = quiet[0] = since = time.time()
     [t.start() for t in clients + [stopper] * LOCAL]
