@@ -13,6 +13,7 @@ use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::ServerConfig;
@@ -44,6 +45,10 @@ pub static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Sign-ins with a wrong name, password or key, also to a locked account, and wrong passwords of
 /// people who set a new one, for the metrics.
 pub static WRONG: AtomicU64 = AtomicU64::new(0);
+
+/// Checks that look for a point at the same time. Each keeps a thread, and all threads together
+/// are for everybody.
+static CHECKS: Semaphore = Semaphore::const_new(64);
 
 tokio::task_local! {
     /// Rights of the gRPC request that this task answers.
@@ -92,6 +97,15 @@ impl Access {
 }
 
 impl Access {
+    /// Waits until one more check that looks for a point may begin. To be kept until it has ended,
+    /// also if nobody waits for its answer any more. Nothing for rights without such a check.
+    pub async fn turn(&self) -> Option<SemaphorePermit<'static>> {
+        match self {
+            Access::Token(t) if t.searches() => CHECKS.acquire().await.ok(),
+            _ => None,
+        }
+    }
+
     /// `allow` without a body, for the threads that also accept connections. A check that
     /// looks for a point runs on a thread that may wait.
     pub async fn admits(&self, db: &Arc<Db>, method: &str, path: &[String]) -> ApiResult<()> {
@@ -99,11 +113,13 @@ impl Access {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
             who.allow(db, method, &path, &serde_json::Value::Null).map(|_| ())
         }
-        if !matches!(self, Access::Token(t) if t.searches()) {
-            return check(self, db, method, path);
-        }
+        let Some(turn) = self.turn().await else { return check(self, db, method, path) };
         let (who, db, method, path) = (self.clone(), db.clone(), method.to_string(), path.to_vec());
-        let done = tokio::task::spawn_blocking(move || check(&who, &db, &method, &path)).await;
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            check(&who, &db, &method, &path)
+        })
+        .await;
         done.unwrap_or_else(|_| Err(ApiError::Forbidden("the rights of this token were not checked".into())))
     }
 
