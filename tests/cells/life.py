@@ -374,6 +374,31 @@ def killed():
         assert answer[0] == 200, (step, answer)
         assert place(front[other]) == [0, 3 - right, 2] and whole() and [parts(B), parts(D)] == [int(right == 2), 1 + int(right == 1)]
         print(f"killed: when it {step}, the part is in the {'new' if right == target else 'old'} cell with all {n} points, and moves again", flush=True)
+    # A part of several pages of which some are copied. The next move does not wait until that is gone.
+    lead = patiently(leads)
+    other = next(x for x in front if x != lead)
+    for at in range(n, n + 1500, 500):
+        ok(front[lead], "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [i, 1], "payload": {"n": i, "text": "x" * 9000}} for i in range(at, at + 500)]})
+    n += 1500
+    source = place(front[lead])[1]
+    asking = threading.Thread(target=quiet, args=(move, front[lead], 1, source, 3 - source))
+    asking.start()
+    copies = lambda: "copies points" in str(ok(front[lead], "GET", "/collections/f/cluster")["shard_transfers"])
+    end = time.time() + 30
+    while not copies():
+        assert time.time() < end, "the copy does not begin"
+        time.sleep(0.01)
+    # A page takes half a second, and there are five.
+    time.sleep(1.3)
+    assert copies(), "the part has too few pages"
+    procs[lead].kill()
+    procs.pop(lead).wait()
+    asking.join()
+    assert patiently(place, front[other]) == [0, source, 2] and [parts(B), parts(D)] == [1, 2], "there is no copy that was begun"
+    patiently(ok, front[other], "POST", "/collections/f/cluster", {"move_shard": {"shard_id": 1, "from_peer_id": source, "to_peer_id": 3 - source}}, timeout=150)
+    assert place(front[other]) == [0, 3 - source, 2] and [(p["id"], p["payload"]["n"], p["vector"]) for p in scroll(front[other])] == [(i, i, [i, 1]) for i in range(n)]
+    assert [parts(B), parts(D)] == [int(source == 2), 1 + int(source == 1)]
+    print(f"killed: with a part of the pages copied, the next move at once brings all {n} points", flush=True)
     stop()
 
 

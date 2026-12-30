@@ -262,14 +262,18 @@ def carry_out(fault):
                 try:
                     move(r.randrange(PARTS), r.randrange(3))
                 except OSError as e:
+                    # A move whose answer was lost can still be carried out, and then the part is elsewhere.
+                    if str(e)[:3].isdigit() and str(e)[:3] not in ("409", "502", "503") and "is in cell" not in str(e):
+                        wrong.append(f"a move is refused: {e}")
                     stats["moves given up"] = stats.get("moves given up", 0) + 1
                     why[str(e)[:110]] = why.get(str(e)[:110], 0) + 1
                     time.sleep(0.1)
         mover = threading.Thread(target=busy)
         mover.start()
-        for _ in range(2):
+        for k in range(2):
             time.sleep(R.uniform(0.2, 1.5))
-            carry_out(R.choice(("front", "cell", "freeze", "away", "late", "both")))
+            # A late change is the most dangerous one, so it comes in every run.
+            carry_out(R.choice(("front", "cell", "freeze", "away", "late", "both")) if k or rounds["move"] else "late")
         stop.set()
         mover.join()
         # Where they were at first, as the other faults expect it. What was left behind has to go.
@@ -288,6 +292,8 @@ def carry_out(fault):
         # A front that did not know whether a move was stored has ended.
         for (cell, i), p in list(procs.items()):
             if p.poll() is not None:
+                assert (cell, p.returncode) == (0, 5), f"a server of cell {cell} has ended with {p.returncode}"
+                stats["ended"] = stats.get("ended", 0) + 1
                 start(cell, i)
     elif fault in ("front", "cell", "both"):
         down = ([kill(0)] if fault != "cell" else []) + ([kill(R.choice((1, 2)))] if fault != "front" else [])
@@ -390,6 +396,8 @@ except Exception as e:
     error = f"end: {type(e).__name__}: {e}"
 text = "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").read() for c in range(3) for i in (0, 1))
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
+if rounds.get("move") and not stats["held back"]:
+    wrong.append("no change was held back")
 print("  rounds:", rounds)
 [print(f"  {n} times {m}") for m, n in sorted(why.items(), key=lambda x: -x[1])[:5]]
 print(f"cells: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
