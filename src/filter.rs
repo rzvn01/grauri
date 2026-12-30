@@ -244,31 +244,48 @@ impl Filter {
 impl Filter {
     /// Slots that may match, from the payload indexes.
     pub fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
-        let any = |list: &[Cond]| {
+        let any = |list: &[Cond], limit: usize| {
             list.iter()
                 .map(|c| c.find(indexes, limit))
                 .reduce(|a, b| a.either(b, limit))
                 .unwrap_or(Found::Unknown)
         };
-        let must = self.must.iter().map(|c| c.find(indexes, limit)).fold(Found::Unknown, Found::both);
-        let some = self.min_should.as_ref().filter(|m| m.1 > 0).map_or(Found::Unknown, |m| any(&m.0));
-        must.both(any(&self.should)).both(some)
+        // Only the shortest lists are of use. A value or word has a single one, so these come
+        // first, and collecting the others ends as soon as they are longer.
+        let (short, long): (Vec<_>, Vec<_>) = self.must.iter().partition(|c| c.has_few_lists());
+        let must = short.into_iter().chain(long).fold(Found::Unknown, |found, c| {
+            let most = match (c, &found) {
+                // A range may have a list for every slot. Asking the index about each slot of
+                // the known lists takes less time than collecting so many.
+                (Cond::Field(_, Test::Range(_) | Test::Dates(_)), Found::Lists(size, _)) => {
+                    limit.min(size / 8)
+                }
+                _ => found.limit(limit),
+            };
+            found.both(c.find(indexes, most))
+        });
+        let most = must.limit(limit);
+        let found = must.both(any(&self.should, most));
+        let most = found.limit(limit);
+        let some = self.min_should.as_ref().filter(|m| m.1 > 0);
+        found.both(some.map_or(Found::Unknown, |m| any(&m.0, most)))
     }
 
-    /// Conditions that all have to hold and need no payload, and whether these are all.
-    pub fn numbers<'a>(&'a self, indexes: &'a Indexes, out: &mut Vec<Numbers<'a>>) -> bool {
-        let mut all = self.must_not.is_empty() && self.should.is_empty() && self.min_should.is_none();
-        for c in &self.must {
-            match c {
-                Cond::Sub(f) => all &= f.numbers(indexes, out),
-                Cond::Field(key, test) => match indexes.0.get(key).and_then(|i| i.numbers(test)) {
-                    Some(n) => out.push(n),
-                    None => all = false,
-                },
-                _ => all = false,
-            }
+    /// What the indexes say about single slots, of which there are `slots`. Conditions that match
+    /// values need masks. Making one takes work for every slot in it and for its room; `work`
+    /// is what is left for them.
+    pub fn plan<'a>(&'a self, indexes: &'a Indexes, slots: usize, work: &mut usize) -> Plan<'a> {
+        let mut leaves = |list: &'a [Cond], most: usize| -> Vec<Leaf<'a>> {
+            list.iter().map(|c| c.leaf(indexes, slots, most, work)).collect()
+        };
+        // Reading a few payloads takes less time than a mask for most of the slots. If those
+        // are the ones that fail, few points are left, and the mask saves more.
+        Plan {
+            must: leaves(&self.must, slots / 2),
+            should: leaves(&self.should, slots / 2),
+            must_not: leaves(&self.must_not, slots),
+            min_should: self.min_should.as_ref().map(|(conds, n)| (leaves(conds, slots / 2), *n)),
         }
-        all
     }
 
     /// If every slot from `find` matches, as long as its payload is the one that was
@@ -286,6 +303,97 @@ impl Filter {
     }
 }
 
+/// What the payload indexes say about a filter for one slot, without its payload. There is a
+/// leaf for every condition of the filter.
+pub struct Plan<'a> {
+    must: Vec<Leaf<'a>>,
+    should: Vec<Leaf<'a>>,
+    must_not: Vec<Leaf<'a>>,
+    min_should: Option<(Vec<Leaf<'a>>, usize)>,
+}
+
+enum Leaf<'a> {
+    /// A range, answered by the number of the slot.
+    Numbers(Numbers<'a>),
+    /// The slots with one of the values of a match.
+    Listed(Mask),
+    Sub(Plan<'a>),
+    /// The payload has to be read.
+    Ask,
+}
+
+impl Leaf<'_> {
+    fn check(&self, slot: u32, replaced: &Mask) -> Option<bool> {
+        match self {
+            Leaf::Numbers(n) => n.check(slot),
+            Leaf::Listed(mask) if !mask.has(slot) => Some(false),
+            // The lists keep the values of a payload that was replaced.
+            Leaf::Listed(_) => (!replaced.has(slot)).then_some(true),
+            Leaf::Sub(plan) => plan.check(slot, replaced),
+            Leaf::Ask => None,
+        }
+    }
+}
+
+impl Plan<'_> {
+    /// Whether the slot passes, as `Filter::matches` says for its payload. None if the
+    /// payload has to be read. `replaced` has the slots whose payload was replaced.
+    pub fn check(&self, slot: u32, replaced: &Mask) -> Option<bool> {
+        let mut open = false;
+        for l in &self.must {
+            match l.check(slot, replaced) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => open = true,
+            }
+        }
+        for l in &self.must_not {
+            match l.check(slot, replaced) {
+                Some(true) => return Some(false),
+                Some(false) => {}
+                None => open = true,
+            }
+        }
+        if !self.should.is_empty() {
+            let mut asks = false;
+            let yes = self.should.iter().any(|l| {
+                let said = l.check(slot, replaced);
+                asks |= said.is_none();
+                said == Some(true)
+            });
+            if !yes && !asks {
+                return Some(false);
+            }
+            open |= !yes;
+        }
+        if let Some((conds, n)) = &self.min_should {
+            let (mut yes, mut asks) = (0, 0);
+            for l in conds {
+                match l.check(slot, replaced) {
+                    Some(true) => yes += 1,
+                    Some(false) => {}
+                    None => asks += 1,
+                }
+            }
+            if yes + asks < *n {
+                return Some(false);
+            }
+            open |= yes < *n;
+        }
+        (!open).then_some(true)
+    }
+
+    /// Whether every condition is a range that an index answers.
+    pub fn only(&self) -> bool {
+        let some = self.min_should.iter().flat_map(|m| &m.0);
+        self.must.iter().chain(&self.should).chain(&self.must_not).chain(some).all(|l| match l {
+            Leaf::Numbers(_) => true,
+            Leaf::Sub(plan) => plan.only(),
+            _ => false,
+        })
+    }
+}
+
 impl Cond {
     fn reads(&self) -> bool {
         match self {
@@ -293,6 +401,10 @@ impl Cond {
             Cond::HasId(_) | Cond::HasVector(_) | Cond::Slice { .. } => false,
             _ => true,
         }
+    }
+
+    fn has_few_lists(&self) -> bool {
+        matches!(self, Cond::Field(_, Test::Any(_) | Test::Text { .. }))
     }
 
     fn find<'a>(&self, indexes: &'a Indexes, limit: usize) -> Found<'a> {
@@ -311,6 +423,24 @@ impl Cond {
             Cond::Sub(f) => f.exact(indexes),
             _ => None,
         }
+    }
+
+    /// See `Filter::plan`. A mask is only made for up to `most` slots.
+    fn leaf<'a>(&'a self, indexes: &'a Indexes, slots: usize, most: usize, work: &mut usize) -> Leaf<'a> {
+        let (key, test) = match self {
+            Cond::Sub(f) => return Leaf::Sub(f.plan(indexes, slots, work)),
+            Cond::Field(key, test) => (key, test),
+            _ => return Leaf::Ask,
+        };
+        let Some(index) = indexes.0.get(key) else { return Leaf::Ask };
+        if let Some(limits) = index.numbers(test) {
+            return Leaf::Numbers(limits);
+        }
+        // This also limits how many there are: a million allows for 2 MB of masks.
+        let Some(left) = work.checked_sub(slots / 16 + 1) else { return Leaf::Ask };
+        let Some((size, lists)) = index.having(test, most.min(left)) else { return Leaf::Ask };
+        *work = left - size;
+        Leaf::Listed(Mask::new(slots, &lists))
     }
 
     fn parse(v: &Value) -> ApiResult<Cond> {
@@ -560,4 +690,155 @@ pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let half = |d: f64| (d / 2.0).sin().powi(2);
     let a = half(p2 - p1) + p1.cos() * p2.cos() * half((lon2 - lon1).to_radians());
     2.0 * 6_371_008.8 * a.sqrt().min(1.0).asin()
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::index::COLLECTED;
+    use crate::packed::pack;
+    use serde_json::json;
+
+    pub fn pick(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 20) as usize % n
+    }
+
+    fn one<T: Clone>(seed: &mut u64, of: &[T]) -> T {
+        of[pick(seed, of.len())].clone()
+    }
+
+    /// A condition on a field with an index or without one, or a filter of its own.
+    fn cond(s: &mut u64, depth: usize) -> Value {
+        let numbers = [json!(0), json!(1), json!(2), json!(1.5)];
+        match pick(s, if depth > 0 { 9 } else { 8 }) {
+            0 => json!({"key": "k", "match": {"any": [one(s, &["a", "b", "c"])]}}),
+            1 => json!({"key": "b", "match": {"value": pick(s, 2) == 0}}),
+            2 => json!({"key": one(s, &["n", "m"]), "match": {"any": [pick(s, 3), pick(s, 3)]}}),
+            3 => json!({"key": one(s, &["n", "x", "m"]), "match": {"value": one(s, &numbers)}}),
+            4 | 5 => {
+                let mut range = Map::new();
+                for side in ["gt", "gte", "lt", "lte"] {
+                    if pick(s, 3) == 0 {
+                        range.insert(side.into(), one(s, &numbers));
+                    }
+                }
+                json!({"key": one(s, &["n", "x", "m"]), "range": range})
+            }
+            6 => json!({"is_empty": {"key": one(s, &["k", "x"])}}),
+            7 => {
+                let inner = json!({"must": [{"key": "n", "match": {"value": pick(s, 3)}}]});
+                json!({"nested": {"key": "o", "filter": inner}})
+            }
+            _ => filter(s, depth - 1),
+        }
+    }
+
+    /// Lists of conditions may be empty, and more may be asked for than there are.
+    pub fn filter(s: &mut u64, depth: usize) -> Value {
+        let mut f = Map::new();
+        for part in ["must", "should", "must_not"] {
+            if pick(s, 2) == 0 {
+                let conds: Vec<Value> = (0..pick(s, 3)).map(|_| cond(s, depth)).collect();
+                f.insert(part.into(), conds.into());
+            }
+        }
+        if pick(s, 4) == 0 {
+            let conds: Vec<Value> = (0..1 + pick(s, 3)).map(|_| cond(s, depth)).collect();
+            f.insert("min_should".into(), json!({"conditions": conds, "min_count": pick(s, 4)}));
+        }
+        Value::Object(f)
+    }
+
+    /// `m` is for a field without an index, `o` for conditions on objects in a list.
+    pub fn payload(s: &mut u64) -> Payload {
+        let numbers =
+            [json!(0), json!(1), json!(2), json!(2.0), json!(1.5), json!([0, 2]), json!(null), json!("1")];
+        let words = [json!("a"), json!("b"), json!("c"), json!(["a", "b"]), json!(1), json!(null)];
+        let payload = json!({
+            "n": one(s, &numbers), "x": one(s, &numbers), "m": one(s, &numbers),
+            "k": one(s, &words), "b": pick(s, 3) == 0,
+            "o": [{"n": pick(s, 3)}, {"n": pick(s, 3)}],
+        });
+        serde_json::from_value(payload).unwrap()
+    }
+
+    /// Whatever a plan says about a slot, its payload says the same.
+    #[test]
+    fn a_plan_says_what_the_payload_says() {
+        let s = &mut 11u64;
+        let mut indexes = Indexes(HashMap::new(), HashMap::new());
+        for (path, kind) in [("n", "integer"), ("x", "float"), ("k", "keyword"), ("b", "bool")] {
+            let field = Field::new(&json!(kind)).unwrap();
+            indexes.0.insert(path.to_string(), FieldIndex::new(&field));
+            indexes.1.insert(path.to_string(), Arc::new(field));
+        }
+        let (mut payloads, mut replaced) = (Vec::<Vec<u8>>::new(), Mask::default());
+        for step in 0..1500 {
+            let raw = pack(&payload(s));
+            // Every fourth payload takes the place of an older one, whose values stay in the lists.
+            let slot = if step % 4 == 3 { pick(s, payloads.len()) } else { payloads.len() };
+            if slot < payloads.len() {
+                replaced.add(slot as u32);
+                payloads[slot] = raw;
+            } else {
+                payloads.push(raw);
+            }
+            let Indexes(all, fields) = &mut indexes;
+            for (path, index) in all.iter_mut() {
+                index.add(slot as u32, View::new(&payloads[slot]), path, &fields[path]);
+            }
+        }
+        let (mut sure, mut asked, mut more) = (0, 0, 0);
+        for _ in 0..400 {
+            let sent = filter(s, 2);
+            let f = Filter::parse(Some(&sent)).unwrap().unwrap();
+            // Without masks, with one or two, and with all of them.
+            let plans = [0, 1200, usize::MAX].map(|mut work| f.plan(&indexes, payloads.len(), &mut work));
+            for (slot, raw) in payloads.iter().enumerate() {
+                let ctx =
+                    Ctx { id: PointId::Num(slot as u64), has_vector: &|_: &str| false, schema: &indexes.1 };
+                let right = f.matches(&Doc::Here(View::new(raw)), &ctx);
+                let said = plans.each_ref().map(|p| p.check(slot as u32, &replaced));
+                for yes in said.into_iter().flatten() {
+                    assert_eq!(yes, right, "{sent} for slot {slot}");
+                }
+                sure += said[0].is_some() as usize;
+                asked += said[2].is_none() as usize;
+                more += (said[0].is_none() && said[2].is_some()) as usize;
+            }
+        }
+        assert!(sure > 50_000 && asked > 50_000 && more > 20_000, "{sure} {asked} {more}");
+    }
+
+    /// Beside a match with few slots, the lists of a long range are not collected.
+    #[test]
+    fn long_lists_are_given_up_early() {
+        let mut indexes = Indexes(HashMap::new(), HashMap::new());
+        for (path, kind) in [("n", "integer"), ("x", "float")] {
+            let field = Field::new(&json!(kind)).unwrap();
+            let mut index = FieldIndex::new(&field);
+            for slot in 0..20_000 {
+                let raw = pack(json!({"n": slot % 10, "x": slot}).as_object().unwrap());
+                index.add(slot, View::new(&raw), path, &field);
+            }
+            indexes.0.insert(path.to_string(), index);
+        }
+        let range = |below: usize| json!({"key": "x", "range": {"lt": below}});
+        let value = json!({"key": "n", "match": {"value": 3}});
+        for (sent, size, collected) in [
+            (json!({"must": [range(15_000), value]}), 2000, 252),
+            (json!({"must": [range(100), value]}), 100, 101),
+            (json!({"must": [value], "should": [range(15_000)]}), 2000, 2002),
+            (json!({"must": [value], "min_should": {"conditions": range(15_000), "min_count": 1}}), 2000, 2002),
+            (json!({"must": [range(15_000)]}), 15_000, 15_000),
+        ] {
+            let before = COLLECTED.get();
+            let f = Filter::parse(Some(&sent)).unwrap().unwrap();
+            let Found::Lists(found, _) = f.find(&indexes, 20_000) else { panic!("{sent}") };
+            assert_eq!((found, COLLECTED.get() - before), (size, collected), "{sent}");
+        }
+    }
 }

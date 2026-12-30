@@ -1,10 +1,10 @@
 //! In-memory view of one collection. All durable state lives in the engine.
 use crate::column::{Column, Tidied};
 use crate::distance::Distance;
-use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Prepared};
-use crate::hnsw::{Hit, Hnsw};
+use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Plan as Said, Prepared};
+use crate::hnsw::{Among, Hit, Hnsw};
 use crate::ids::{keep, Ids};
-use crate::index::{Field, FieldIndex, Found, Mask, Numbers};
+use crate::index::{Field, FieldIndex, Found, Mask};
 use crate::limits::tick;
 use crate::memory;
 use crate::packed::{pack, View};
@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 const FEW: usize = 10_000;
 /// From this many on, payloads in files are read together for a complete comparison.
 const TOGETHER: usize = 1000;
+/// Work that a search may spend on masks for its conditions, see `Filter::plan`. They take one
+/// or two milliseconds and 2 MB at most.
+const MASKS: usize = 1_000_000;
 /// After a failure, deleted points are left out again after this time.
 const AGAIN: Duration = Duration::from_secs(60);
 /// Vectors waiting for the index are compared one by one, so a few are fine.
@@ -194,9 +197,9 @@ pub enum Allowed<'a> {
 /// Filters that all have to match.
 pub struct Test<'a> {
     filters: &'a [&'a Filter],
-    /// Conditions that need no payload, checked first.
-    numbers: Vec<Numbers<'a>>,
-    /// There are no other conditions.
+    /// What the indexes say without the payload, for each filter. Asked first.
+    plans: Vec<Said<'a>>,
+    /// Every condition is a range that an index answers.
     only: bool,
     /// Whether any condition looks at the payload.
     reads: bool,
@@ -877,8 +880,12 @@ impl Inner {
 
     /// Lists that contain every slot that passes the filters, and maybe others.
     fn lists(&self, f: &[&Filter], limit: usize) -> Option<Vec<&[u32]>> {
-        let find =
-            |f: &[&Filter]| f.iter().map(|f| f.find(&self.indexes, limit)).fold(Found::Unknown, Found::both);
+        let find = |f: &[&Filter]| {
+            f.iter().fold(Found::Unknown, |found, f| {
+                let most = found.limit(limit);
+                found.both(f.find(&self.indexes, most))
+            })
+        };
         match rights::also(self, f, find) {
             Found::Lists(_, lists) => Some(lists),
             _ => None,
@@ -940,11 +947,15 @@ impl Inner {
     }
 
     fn test<'a>(&'a self, filters: &'a [&'a Filter]) -> Test<'a> {
-        let (mut numbers, mut only) = (Vec::new(), true);
-        for f in filters {
-            only &= f.numbers(&self.indexes, &mut numbers);
-        }
-        Test { filters, numbers, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
+        self.planned(filters, 0)
+    }
+
+    /// The same, with as many masks as this much work allows, see `Filter::plan`.
+    fn planned<'a>(&'a self, filters: &'a [&'a Filter], mut work: usize) -> Test<'a> {
+        let plan = |f: &&'a Filter| f.plan(&self.indexes, self.slots.len(), &mut work);
+        let plans: Vec<_> = filters.iter().map(plan).collect();
+        let only = plans.iter().all(Said::only);
+        Test { filters, plans, only, reads: filters.iter().any(|f| f.reads() && !self.knows(f)) }
     }
 
     /// Whether points of this part were looked at for the filter before the request.
@@ -979,16 +990,16 @@ impl Inner {
 
     /// None if the payload has to be read. Says nothing about the rule for the key.
     fn known(&self, s: u32, f: &Test) -> Option<bool> {
-        let mut only = f.only;
-        for n in &f.numbers {
-            match n.check(s) {
+        let mut sure = true;
+        for p in &f.plans {
+            match p.check(s, &self.replaced) {
                 Some(false) => return Some(false),
                 Some(true) => {}
-                None => only = false,
+                None => sure = false,
             }
         }
         let live = self.live(s);
-        if only || !live {
+        if sure || !live {
             return Some(live);
         }
         self.answered(s, f.filters)
@@ -1075,7 +1086,8 @@ impl Inner {
         if test.only || self.exact(&one).is_some() {
             return false;
         }
-        let may = self.lists(&one, total / 2).map_or(total, |l| l.iter().map(|l| l.len()).sum());
+        let lists = self.lists(&one, FEW).or_else(|| self.lists(&one, total / 2));
+        let may = lists.map_or(total, |l| l.iter().map(|l| l.len()).sum());
         may > TOGETHER && (complete || may <= FEW || self.share(&test) < 0.02)
     }
 
@@ -1101,12 +1113,13 @@ impl Inner {
             None if rights::active() => &[],
             None => return Allowed::Check(None, without, None),
         };
-        let test = self.test(f);
         if let Some(mut slots) = self.narrow(f, FEW) {
             slots.retain(keep);
             return Allowed::Few(slots);
         }
         let (total, exact) = (self.slots.len(), self.exact(f));
+        // Exact lists answer for every slot themselves.
+        let test = self.planned(f, if exact.is_some() { 0 } else { MASKS });
         // Collecting very many short lists, as with times, takes longer than it can save if
         // many points pass.
         let lists = if exact.is_some_and(|n| n < total / 16) { self.lists(f, total) } else { None };
@@ -1332,14 +1345,22 @@ impl Inner {
             // parts, this finds more than an undivided index, for less than twice the work.
             let usual = d.params.ef_construct.max(SEARCH_EF) as f64 / (self.share as f64).sqrt();
             let ef = p.ef.unwrap_or(usual.ceil() as usize).max(k);
-            let mask = match allowed {
-                Allowed::Check(_, _, Some(l)) if l.rare => Some(&l.mask),
+            // The lists are those of one condition. Which of their slots fail the others, the
+            // indexes of those know.
+            let fails = |s: u32| match allowed {
+                Allowed::Check(Some(f), ..) => self.known(s, f) == Some(false),
+                _ => false,
+            };
+            let among = match allowed {
+                Allowed::Check(_, _, Some(l)) if l.rare => {
+                    Some(Among { mask: &l.mask, fails: if l.exact { None } else { Some(&fails) } })
+                }
                 _ => None,
             };
             // Nodes that are being inserted right now are compared one by one below.
             let ok =
                 |s: u32| (s as usize) < d.indexed && d.present[s as usize] && self.is_allowed(s, allowed);
-            let found = d.graph.search(ef, near, &ok, mask);
+            let found = d.graph.search(ef, near, &ok, among);
             let seen: HashSet<u32> =
                 if d.open.is_empty() { HashSet::new() } else { found.iter().map(|h| h.1).collect() };
             found.into_iter().for_each(|h| top.add(h));
@@ -2195,18 +2216,18 @@ mod tests {
                 json!({"key": key, "match": {"any": any}})
             };
             let f = Filter::parse(Some(&json!({ "must": [test] }))).unwrap().unwrap();
-            let (f, none) = ([&f], HashSet::new());
+            let (f, none, no) = ([&f], HashSet::new(), Indexes(HashMap::new(), HashMap::new()));
             let run = |way: &str| {
                 let (mut found, start) = (Vec::new(), Instant::now());
                 for q in 0..queries {
                     let q = Vector::Dense(vector(points + q * 7, size));
                     let total = c.slots.len();
                     let allowed = match way {
-                        "payload" => Allowed::Check(
-                            Some(Test { filters: &f, numbers: vec![], only: false, reads: true }),
-                            &none,
-                            None,
-                        ),
+                        "payload" => {
+                            let plans = vec![f[0].plan(&no, 0, &mut 0)];
+                            let test = Test { filters: &f, plans, only: false, reads: true };
+                            Allowed::Check(Some(test), &none, None)
+                        }
                         "now" => c.allowed(Some(&f), &none, None),
                         _ => Allowed::Few(c.narrow(&f, total).unwrap()),
                     };
@@ -2232,6 +2253,62 @@ mod tests {
     #[test]
     fn filtered_searches_find_the_nearest() {
         compare(6000, 32, 50);
+    }
+
+    /// Whatever the indexes answer on the way, a search finds the points whose payload passes.
+    #[test]
+    fn searches_find_what_the_payloads_say() {
+        use crate::filter::tests::{filter, payload, pick};
+        let (s, size) = (&mut 5u64, 8);
+        let mut c = Inner::new(&[(String::new(), plain(size))].into(), &BTreeMap::new());
+        for (f, kind) in [("n", "integer"), ("x", "float"), ("k", "keyword"), ("b", "bool")] {
+            c.set_schema(f, Some(Field::new(&json!(kind)).unwrap()));
+        }
+        for step in 0..60_000 {
+            if step == 57_000 {
+                // The points that come now are not in the graph.
+                build(&mut c);
+            }
+            let id = if step < 45_000 { step } else { pick(s, 45_000) as u64 };
+            if step % 5 == 0 && step > 45_000 {
+                c.apply(Change::Delete(PointId::Num(id)));
+                continue;
+            }
+            // Every third change only replaces the payload.
+            let mut v = vector(if step % 3 == 0 { id } else { step }, size);
+            Distance::Cosine.prepare(&mut v);
+            let vectors = vec![(String::new(), Vector::Dense(v))];
+            c.apply(Change::Put(Point { id: PointId::Num(id), payload: payload(s), vectors }));
+        }
+        let (none, total) = (HashSet::new(), c.slots.len());
+        assert!(c.ids.len() < total - 8000 && c.dense[""].indexed < total - 1000);
+        let (mut ways, mut found, mut of) = ([0; 4], 0, 0);
+        for round in 0..400 {
+            let sent = filter(s, 2);
+            let parsed = Filter::parse(Some(&sent)).unwrap().unwrap();
+            let f = [&parsed];
+            let right: HashSet<u32> = (0..total as u32).filter(|s| c.matches(*s, Some(&f))).collect();
+            let allowed = c.allowed(Some(&f), &none, None);
+            ways[match &allowed {
+                Allowed::Few(_) => 0,
+                Allowed::Check(_, _, None) => 1,
+                Allowed::Check(_, _, Some(l)) if l.exact => 2,
+                Allowed::Check(..) => 3,
+            }] += 1;
+            let q = Vector::Dense(vector(100_000 + round, size));
+            let search = |k, exact| {
+                let p = SearchParams { exact, ..SearchParams::default() };
+                c.search("", &q, k, &allowed, p).unwrap().into_iter().map(|h| h.0).collect::<Vec<_>>()
+            };
+            let all = search(total, true);
+            assert!(all.len() == right.len() && all.iter().all(|s| right.contains(s)), "{sent}");
+            let near = search(10, false);
+            assert!(near.len() == right.len().min(10) && near.iter().all(|s| right.contains(s)), "{sent}");
+            found += near.iter().filter(|s| all[..near.len()].contains(s)).count();
+            of += near.len();
+        }
+        assert!(ways.iter().all(|n| *n >= 10), "{ways:?}");
+        assert!(found * 100 >= of * 98, "{found} of {of}");
     }
 
     /// What the indexes say has to be the same as reading every payload.
