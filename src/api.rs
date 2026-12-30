@@ -286,10 +286,12 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         }
         ("GET", ["collections", c]) => info(&*db.get(c)?),
         ("PUT", ["collections", c]) => {
+            no_strict_mode(&body)?;
             db.create(c, body)?;
             json!(true)
         }
         ("PATCH", ["collections", c]) => {
+            no_strict_mode(&body)?;
             let sparse = body["sparse_vectors"].as_object().into_iter().flatten();
             if sparse.into_iter().any(|(_, v)| !v["modifier"].is_null()) {
                 return Err(bad("changing the `modifier` of a sparse vector is not supported"));
@@ -390,6 +392,24 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("POST", ["collections", c, "points", "recommend"]) => {
             Value::Array(query::query(db, c, &query::from_recommend(&body))?)
         }
+        ("POST", ["collections", c, "points", "recommend", "batch"]) => {
+            older(&body, |b| query::query(db, c, &query::from_recommend(b)))?
+        }
+        ("POST", ["collections", c, "points", "recommend", "groups"]) => {
+            query::groups(db, c, &query::from_recommend(object(&body)?))?
+        }
+        ("POST", ["collections", c, "points", "discover"]) => {
+            Value::Array(query::query(db, c, &query::from_discover(object(&body)?))?)
+        }
+        ("POST", ["collections", c, "points", "discover", "batch"]) => {
+            older(&body, |b| query::query(db, c, &query::from_discover(b)))?
+        }
+        // A single node: no cluster, and nothing to report.
+        ("GET", ["cluster"]) => json!({"status": "disabled"}),
+        ("GET", ["telemetry"]) => json!({
+            "app": {"name": "grauri", "version": API_LEVEL, "build": env!("CARGO_PKG_VERSION")},
+            "cluster": {"enabled": false}}),
+        ("GET", ["issues"]) => json!({"issues": []}),
         ("GET", ["backups"]) => backup(db)?.list()?,
         ("POST", ["backups"]) => backup(db)?.run(db)?,
         ("POST", ["backups", "check"]) => backup(db)?.check(db, &body)?,
@@ -424,8 +444,38 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
     })
 }
 
+/// Nothing enforces strict mode, so no collection may look as if it had it.
+fn no_strict_mode(body: &Value) -> ApiResult<()> {
+    if body["strict_mode_config"]["enabled"] == json!(true) {
+        return Err(bad("strict mode is not supported: `strict_mode_config` must not have `enabled` set"));
+    }
+    Ok(())
+}
+
+/// The older requests are objects, and so is each one in a batch.
+fn object(body: &Value) -> ApiResult<&Value> {
+    if body.is_object() || body.is_null() {
+        return Ok(body);
+    }
+    Err(bad("the request must be an object"))
+}
+
+/// A batch of older requests: the points of each one in `searches`.
+fn older(body: &Value, one: impl Fn(&Value) -> ApiResult<Vec<Value>>) -> ApiResult<Value> {
+    let list = body["searches"].as_array().ok_or_else(|| bad("`searches` is required"))?;
+    let all = list.iter().map(|b| Ok(Value::Array(one(object(b)?)?)));
+    Ok(Value::Array(all.collect::<ApiResult<_>>()?))
+}
+
 fn aliases(db: &Db, only: Option<&str>) -> Value {
     let all = db.aliases();
     let list = all.iter().filter(|(_, to)| only.is_none_or(|c| c == *to));
     json!({"aliases": list.map(|(a, c)| json!({"alias_name": a, "collection_name": c})).collect::<Vec<_>>()})
+}
+
+/// A request as tests send it: within the limits of a reader, and with a path in one piece.
+#[cfg(test)]
+pub fn ask(db: &Db, who: &Access, method: &str, path: &str, body: Value) -> ApiResult<Value> {
+    let path: Vec<&str> = path.split('/').collect();
+    crate::limits::run(only_reads(method, &path), || handle(db, who, method, &path, &[], body)).0
 }

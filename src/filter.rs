@@ -319,7 +319,7 @@ impl Cond {
             let k = v["key"].as_str().ok_or_else(|| bad("condition needs a key"))?;
             Ok::<_, ApiError>(k.to_string())
         };
-        if let Some(x) = obj.get("is_empty") {
+        if let Some(x) = obj.get("is_empty").filter(|x| x.is_object() || !obj.contains_key("key")) {
             return Ok(Cond::IsEmpty(key_of(x)?));
         }
         if let Some(x) = obj.get("is_null").filter(|x| x.is_object()) {
@@ -351,8 +351,32 @@ impl Cond {
         }
         let key = key_of(v)?;
         let tests = ["match", "range", "values_count", "geo_bounding_box", "geo_radius", "geo_polygon"];
-        only(obj, &[&["key"], &tests[..]].concat(), "condition")?;
+        only(obj, &[&["key", "is_empty", "is_null"], &tests[..]].concat(), "condition")?;
         let mut given = tests.iter().filter_map(|t| Some((*t, obj.get(*t).filter(|x| !x.is_null())?)));
+        // A condition on a field can also say with true or false whether the field is empty or
+        // null. The translation of gRPC reads the two in the same order.
+        let flag = |name: &str| match obj.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(bad(format!("`{name}` in the condition on `{key}` must be true or false"))),
+        };
+        let (empty, null) = (flag("is_empty")?, flag("is_null")?);
+        if empty.is_some() || null.is_some() {
+            if given.next().is_some() {
+                return Err(bad(format!("condition on `{key}` must have exactly one test")));
+            }
+            let kind = match (empty, null) {
+                (Some(true), _) => "is_empty",
+                (_, Some(true)) => "is_null",
+                (Some(_), _) => "is_empty",
+                _ => "is_null",
+            };
+            let plain = serde_json::json!({kind: {"key": key}});
+            if empty == Some(true) || null == Some(true) {
+                return Cond::parse(&plain);
+            }
+            return Ok(Cond::Sub(Filter::parse_one(&serde_json::json!({"must_not": [plain]}))?));
+        }
         let (kind, x) = given.next().ok_or_else(|| bad(format!("condition on `{key}` has no test")))?;
         if given.next().is_some() {
             return Err(bad(format!("condition on `{key}` must have exactly one test")));

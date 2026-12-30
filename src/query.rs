@@ -816,6 +816,20 @@ pub fn from_recommend(body: &Value) -> Value {
     out
 }
 
+/// Rewrites the older discover request into a query: with a `target` it looks near the target,
+/// without one only the pairs of the context count.
+pub fn from_discover(body: &Value) -> Value {
+    let mut out = body.clone();
+    out["query"] = match &body["target"] {
+        Value::Null => json!({"context": body["context"]}),
+        target => json!({"discover": {"target": target, "context": body["context"]}}),
+    };
+    if out["lookup_from"].is_object() && out["lookup_from"]["vector"].is_null() {
+        out["lookup_from"]["vector"] = json!("");
+    }
+    out
+}
+
 pub fn groups(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     let c = db.get(name)?;
     let body = &*look_up(db, name, body)?;

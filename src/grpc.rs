@@ -1007,11 +1007,21 @@ fn create_body(c: CreateCollection) -> Result<Json, Status> {
         ("replication_factor", json!(c.replication_factor)),
         ("write_consistency_factor", json!(c.write_consistency_factor)),
         ("metadata", if c.metadata.is_empty() { Json::Null } else { from_map(c.metadata) }),
+        ("strict_mode_config", strict_mode(c.strict_mode_config)),
     ];
     for (k, v) in more.into_iter().filter(|(_, v)| !v.is_null()) {
         out[k] = v;
     }
     Ok(out)
+}
+
+/// Strict mode that is switched on, which the request for REST refuses. Everything else of it
+/// has no effect.
+fn strict_mode(s: Option<StrictModeConfig>) -> Json {
+    match s.and_then(|s| s.enabled) {
+        Some(true) => json!({"enabled": true}),
+        _ => Json::Null,
+    }
 }
 
 fn to_hnsw(h: &Json) -> Option<HnswConfigDiff> {
@@ -1222,6 +1232,7 @@ impl collections_server::Collections for Service {
         if !r.metadata.is_empty() {
             body["metadata"] = from_map(r.metadata);
         }
+        body["strict_mode_config"] = strict_mode(r.strict_mode_config);
         let (_, time) = self.call("PATCH", &["collections", &r.collection_name], None, body).await?;
         Ok(Response::new(CollectionOperationResponse { result: true, time }))
     }
@@ -1753,7 +1764,10 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use collections_server::Collections;
+    use points_server::Points;
     use prost::Message;
+    use std::sync::LazyLock;
 
     /// Requests that change what a filter finds must not be carried out twice, however they came.
     #[test]
@@ -1812,5 +1826,330 @@ mod tests {
         assert!(!repeats("/qdrant.Points/UpdateBatch", &batch(vec![put, set])));
         // Searches always do.
         assert!(rest("POST", "collections/c/points/query", json!({})));
+    }
+
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+        LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+
+    /// A request over REST with these rights.
+    fn rest_as(s: &Service, who: &Access, method: &str, path: &str, body: Json) -> Result<Json, ApiError> {
+        api::ask(&s.db, who, method, path, body)
+    }
+
+    fn rest(s: &Service, method: &str, path: &str, body: Json) -> Result<Json, ApiError> {
+        rest_as(s, &Access::Full, method, path, body)
+    }
+
+    /// The answer to a call of gRPC that comes with the full key.
+    fn grpc<T>(call: impl std::future::Future<Output = Reply<T>>) -> Result<T, Status> {
+        RUNTIME.block_on(WHO.scope(Access::Full, call)).map(Response::into_inner)
+    }
+
+    /// A collection `c` of 40 points. A fifth of them each has null as its `note`, an empty list, a
+    /// text, a list with null in it, and no `note` at all.
+    fn service() -> (tempfile::TempDir, Service) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Service { db: Db::open(dir.path()).unwrap() };
+        rest(&s, "PUT", "collections/c", json!({"vectors": {"size": 4, "distance": "Dot"}})).unwrap();
+        let notes = [json!(null), json!([]), json!("text"), json!([null, "a"])];
+        let point = |i: u64| {
+            let x = i as f32;
+            let mut payload = json!({"group": i % 4});
+            if let Some(note) = notes.get((i % 5) as usize) {
+                payload["note"] = note.clone();
+            }
+            json!({"id": i, "vector": [(x * 0.37).sin(), (x * 0.11).cos(), x / 40.0, 1.0], "payload": payload})
+        };
+        let points: Vec<Json> = (1..=40).map(point).collect();
+        rest(&s, "PUT", "collections/c/points", json!({"points": points})).unwrap();
+        (dir, s)
+    }
+
+    fn id(n: u64) -> PointId {
+        PointId { point_id_options: Some(point_id::PointIdOptions::Num(n)) }
+    }
+
+    fn number(id: &Option<PointId>) -> u64 {
+        match id.as_ref().and_then(|i| i.point_id_options.as_ref()) {
+            Some(point_id::PointIdOptions::Num(n)) => *n,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Ids and scores of an answer of REST.
+    fn near(points: &Json) -> Vec<(u64, f32)> {
+        let one = |p: &Json| (p["id"].as_u64().unwrap(), p["score"].as_f64().unwrap() as f32);
+        list(points).iter().map(one).collect()
+    }
+
+    /// The same of an answer of gRPC.
+    fn far(points: &[ScoredPoint]) -> Vec<(u64, f32)> {
+        points.iter().map(|p| (number(&p.id), p.score)).collect()
+    }
+
+    /// The older requests for recommendations and discovery answer over REST like the queries that
+    /// they are rewritten to, and like the calls of gRPC.
+    #[test]
+    fn older_requests_answer_over_rest_as_their_queries_and_as_grpc() {
+        let (_dir, s) = service();
+        let ask = |path: &str, body: &Json| {
+            rest(&s, "POST", &format!("collections/c/points/{path}"), body.clone()).unwrap()
+        };
+        let ids = |all: &[u64]| all.iter().map(|n| id(*n)).collect::<Vec<_>>();
+        let recommend = |positive: &[u64], negative: &[u64]| RecommendPoints {
+            collection_name: "c".into(),
+            positive: ids(positive),
+            negative: ids(negative),
+            limit: 5,
+            ..Default::default()
+        };
+        let (a, b) = (json!({"positive": [1, 2], "negative": [3], "limit": 5}), json!({"positive": [7], "limit": 5}));
+        let query = |r: &Json| {
+            let recommend = json!({"positive": r["positive"], "negative": r["negative"]});
+            ask("query", &json!({"query": {"recommend": recommend}, "limit": 5}))["points"].clone()
+        };
+        let got = ask("recommend/batch", &json!({"searches": [a, b]}));
+        assert_eq!(got, json!([query(&a), query(&b)]));
+        assert_eq!(got, json!([ask("recommend", &a), ask("recommend", &b)]));
+        let call = RecommendBatchPoints {
+            collection_name: "c".into(),
+            recommend_points: vec![recommend(&[1, 2], &[3]), recommend(&[7], &[])],
+            ..Default::default()
+        };
+        let other = grpc(Points::recommend_batch(&s, Request::new(call))).unwrap().result;
+        assert_eq!((list(&got).len(), other.len()), (2, 2));
+        for (got, other) in list(&got).iter().zip(&other) {
+            assert_eq!(near(got).len(), 5);
+            assert_eq!(near(got), far(&other.result));
+        }
+
+        let grouped = json!({"group_by": "group", "limit": 3, "group_size": 2});
+        let mut older = grouped.clone();
+        older["positive"] = json!([1, 2]);
+        older["negative"] = json!([3]);
+        let mut query = grouped;
+        query["query"] = json!({"recommend": {"positive": [1, 2], "negative": [3]}});
+        let got = ask("recommend/groups", &older);
+        assert_eq!(got, ask("query/groups", &query));
+        let call = RecommendPointGroups {
+            collection_name: "c".into(),
+            positive: ids(&[1, 2]),
+            negative: ids(&[3]),
+            group_by: "group".into(),
+            limit: 3,
+            group_size: 2,
+            ..Default::default()
+        };
+        let other = grpc(Points::recommend_groups(&s, Request::new(call))).unwrap().result.unwrap().groups;
+        assert_eq!((list(&got["groups"]).len(), other.len()), (3, 3));
+        for (got, other) in list(&got["groups"]).iter().zip(&other) {
+            assert_eq!(near(&got["hits"]).len(), 2);
+            assert_eq!(near(&got["hits"]), far(&other.hits));
+        }
+
+        // With a target it is a discovery, without one a search in the context.
+        let example = |n: u64| Some(VectorExample { example: Some(vector_example::Example::Id(id(n))) });
+        let discover = |target: Option<u64>| DiscoverPoints {
+            collection_name: "c".into(),
+            target: target.map(|t| TargetVector { target: example(t).map(target_vector::Target::Single) }),
+            context: vec![
+                ContextExamplePair { positive: example(4), negative: example(9) },
+                ContextExamplePair { positive: example(11), negative: example(2) },
+            ],
+            limit: 5,
+            ..Default::default()
+        };
+        let context = json!([{"positive": 4, "negative": 9}, {"positive": 11, "negative": 2}]);
+        let with = json!({"target": 5, "context": context, "limit": 5});
+        let without = json!({"context": context, "limit": 5});
+        let queries = [
+            json!({"query": {"discover": {"target": 5, "context": context}}, "limit": 5}),
+            json!({"query": {"context": context}, "limit": 5}),
+        ];
+        let mut both = Vec::new();
+        for ((older, query), target) in [&with, &without].into_iter().zip(&queries).zip([Some(5), None]) {
+            let got = ask("discover", older);
+            assert_eq!(got, ask("query", query)["points"]);
+            let other = grpc(Points::discover(&s, Request::new(discover(target)))).unwrap().result;
+            assert_eq!(near(&got).len(), 5);
+            assert_eq!(near(&got), far(&other));
+            both.push(got);
+        }
+        assert_ne!(both[0], both[1]);
+        let got = ask("discover/batch", &json!({"searches": [with, without]}));
+        assert_eq!(got, Json::Array(both));
+        let call = DiscoverBatchPoints {
+            collection_name: "c".into(),
+            discover_points: vec![discover(Some(5)), discover(None)],
+            ..Default::default()
+        };
+        let other = grpc(Points::discover_batch(&s, Request::new(call))).unwrap().result;
+        assert_eq!(other.len(), 2);
+        for (got, other) in list(&got).iter().zip(&other) {
+            assert_eq!(near(got), far(&other.result));
+        }
+
+        // What is no request is refused as such.
+        for (path, wrong) in [
+            ("recommend/batch", json!({"searches": [7]})),
+            ("recommend/groups", json!("x")),
+            ("discover", json!([1])),
+            ("discover/batch", json!({})),
+            ("discover/batch", json!({"searches": [[]]})),
+        ] {
+            let e = rest(&s, "POST", &format!("collections/c/points/{path}"), wrong);
+            assert!(matches!(e, Err(ApiError::BadRequest(_))), "{path}: {e:?}");
+        }
+    }
+
+    /// What a single node says about its cluster, itself and its problems, to everybody who may
+    /// list the collections.
+    #[test]
+    fn a_single_node_answers_about_cluster_telemetry_and_issues() {
+        let (_dir, s) = service();
+        let get = |who: &Access, path: &str| rest_as(&s, who, "GET", path, Json::Null);
+        assert_eq!(get(&Access::Full, "cluster").unwrap(), json!({"status": "disabled"}));
+        assert_eq!(get(&Access::Full, "issues").unwrap(), json!({"issues": []}));
+        let app = json!({"name": "grauri", "version": api::API_LEVEL, "build": env!("CARGO_PKG_VERSION")});
+        let telemetry = json!({"app": app, "cluster": {"enabled": false}});
+        assert_eq!(get(&Access::Full, "telemetry").unwrap(), telemetry);
+        let reader = |names: Option<&[String]>| {
+            Access::Token(Arc::new(crate::token::Token::of(crate::accounts::Role::Reader, names)))
+        };
+        let (own, other) = (["c".to_string()], ["other".to_string()]);
+        let all = [
+            (Access::Full, true),
+            (Access::ReadOnly, true),
+            (reader(None), true),
+            (reader(Some(&own[..])), true),
+            (reader(Some(&other[..])), true),
+            (Access::Invalid("no".into()), false),
+            (Access::Denied, false),
+        ];
+        for (i, (who, allowed)) in all.iter().enumerate() {
+            assert_eq!(get(who, "collections").is_ok(), *allowed, "{i}");
+            for path in ["cluster", "telemetry", "issues"] {
+                assert_eq!(get(who, path).is_ok(), *allowed, "{i}: {path}");
+            }
+        }
+        assert!(matches!(get(&Access::Denied, "cluster"), Err(ApiError::Unauthorized(_))));
+        // A key for some collections sees the same as the full key.
+        assert_eq!(get(&reader(Some(&other[..])), "telemetry").unwrap(), telemetry);
+    }
+
+    /// Nothing enforces strict mode, so nobody can switch it on, in any of the four ways.
+    #[test]
+    fn strict_mode_is_refused_by_name() {
+        let (_dir, s) = service();
+        let named = |m: &str| m.contains("strict mode") && m.contains("`strict_mode_config`");
+        let config = |enabled| Some(StrictModeConfig { enabled, max_query_limit: Some(10), ..Default::default() });
+        let create = |name: &str, enabled: Option<bool>| {
+            let params = VectorParams { size: 4, distance: Distance::Dot as i32, ..Default::default() };
+            let vectors = VectorsConfig { config: Some(vectors_config::Config::Params(params)) };
+            let r = CreateCollection {
+                collection_name: name.into(),
+                vectors_config: Some(vectors),
+                strict_mode_config: config(enabled),
+                ..Default::default()
+            };
+            grpc(Collections::create(&s, Request::new(r)))
+        };
+        let update = |enabled: Option<bool>| {
+            let r = UpdateCollection {
+                collection_name: "c".into(),
+                strict_mode_config: config(enabled),
+                ..Default::default()
+            };
+            grpc(Collections::update(&s, Request::new(r)))
+        };
+        for refused in [create("no", Some(true)), update(Some(true))] {
+            let e = refused.unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument);
+            assert!(named(e.message()), "{}", e.message());
+        }
+        let vectors = json!({"size": 4, "distance": "Dot"});
+        let on = json!({"enabled": true, "max_query_limit": 10});
+        for (method, path, body) in [
+            ("PUT", "collections/no", json!({"vectors": vectors, "strict_mode_config": on})),
+            ("PATCH", "collections/c", json!({"strict_mode_config": on})),
+        ] {
+            match rest(&s, method, path, body) {
+                Err(ApiError::BadRequest(m)) => assert!(named(&m), "{m}"),
+                other => panic!("{method}: {other:?}"),
+            }
+        }
+        // Without `enabled`, or with false, it is accepted and has no effect.
+        for (i, enabled) in [Some(false), None].into_iter().enumerate() {
+            assert!(create(&format!("g{i}"), enabled).unwrap().result);
+            assert!(update(enabled).unwrap().result);
+        }
+        let off = [json!({"enabled": false}), json!({"max_query_limit": 10}), json!({}), Json::Null];
+        for (i, strict) in off.iter().enumerate() {
+            let body = json!({"vectors": vectors, "strict_mode_config": strict});
+            assert_eq!(rest(&s, "PUT", &format!("collections/r{i}"), body).unwrap(), json!(true));
+            let body = json!({"strict_mode_config": strict});
+            assert_eq!(rest(&s, "PATCH", "collections/c", body).unwrap(), json!(true));
+        }
+        let mut names = s.db.names();
+        names.sort();
+        assert_eq!(names, ["c", "g0", "g1", "r0", "r1", "r2", "r3"]);
+    }
+
+    /// A condition on a field says with true or false whether the field is empty or null, and
+    /// selects the same points over REST as over gRPC.
+    #[test]
+    fn empty_and_null_as_true_or_false_select_the_same_points() {
+        let (_dir, s) = service();
+        let scroll = |condition: Json| {
+            let body = json!({"filter": {"must": [condition]}, "limit": 100});
+            rest(&s, "POST", "collections/c/points/scroll", body)
+        };
+        let rest_ids = |condition: Json| -> Vec<u64> {
+            let found = scroll(condition).unwrap();
+            list(&found["points"]).iter().map(|p| p["id"].as_u64().unwrap()).collect()
+        };
+        let grpc_ids = |is_empty: Option<bool>, is_null: Option<bool>| -> Vec<u64> {
+            let field = FieldCondition { key: "note".into(), is_empty, is_null, ..Default::default() };
+            let one = Condition { condition_one_of: Some(condition::ConditionOneOf::Field(field)) };
+            let filter = Some(Filter { must: vec![one], ..Default::default() });
+            let r = ScrollPoints { collection_name: "c".into(), filter, limit: Some(100), ..Default::default() };
+            let found = grpc(Points::scroll(&s, Request::new(r))).unwrap().result;
+            found.iter().map(|p| number(&p.id)).collect()
+        };
+        let all: Vec<u64> = (1..=40).collect();
+        for kind in ["is_empty", "is_null"] {
+            let over_grpc = |b: bool| match kind {
+                "is_empty" => grpc_ids(Some(b), None),
+                _ => grpc_ids(None, Some(b)),
+            };
+            let yes = rest_ids(json!({"key": "note", kind: true}));
+            let no = rest_ids(json!({"key": "note", kind: false}));
+            assert_eq!((&yes, &no), (&over_grpc(true), &over_grpc(false)), "{kind}");
+            // The same as with the key inside.
+            assert_eq!(yes, rest_ids(json!({kind: {"key": "note"}})), "{kind}");
+            assert_eq!(no, rest_ids(json!({"must_not": [{kind: {"key": "note"}}]})), "{kind}");
+            // Every point is on one of the two sides.
+            assert!(!yes.is_empty() && !no.is_empty(), "{kind}");
+            let mut both = [yes, no].concat();
+            both.sort_unstable();
+            assert_eq!(both, all, "{kind}");
+        }
+        // Points without the field, with null and with an empty list are empty.
+        let empty: Vec<u64> = (1..=40).filter(|i| [0, 1, 4].contains(&(i % 5))).collect();
+        assert_eq!(rest_ids(json!({"key": "note", "is_empty": true})), empty);
+        // With both, the order of gRPC decides.
+        for (is_empty, is_null) in [(true, true), (true, false), (false, true), (false, false)] {
+            let both = json!({"key": "note", "is_empty": is_empty, "is_null": is_null});
+            assert_eq!(rest_ids(both), grpc_ids(Some(is_empty), Some(is_null)), "{is_empty} {is_null}");
+        }
+        for wrong in [
+            json!({"key": "note", "is_empty": 1}),
+            json!({"key": "note", "is_null": "yes"}),
+            json!({"key": "note", "is_empty": true, "match": {"value": 1}}),
+            json!({"is_empty": true}),
+        ] {
+            let e = scroll(wrong.clone());
+            assert!(matches!(e, Err(ApiError::BadRequest(_))), "{wrong}: {e:?}");
+        }
     }
 }
