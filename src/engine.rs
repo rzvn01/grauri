@@ -33,6 +33,8 @@ pub enum Error {
     Corrupt(String),
     /// The data has a format that this version does not know.
     Newer(u64),
+    /// The data has an entry of a kind that this version does not know.
+    Unknown(String),
     /// The data is intact, but does not go with the settings of the server.
     Unfit(String),
     /// A setting is wrong, and going on with it would harm the data.
@@ -58,6 +60,10 @@ impl std::fmt::Display for Error {
             Error::Newer(format) => write!(
                 f,
                 "a newer version of Grauri wrote this data (format {format}); start that version or a later one, nothing was changed"
+            ),
+            Error::Unknown(entry) => write!(
+                f,
+                "a newer version of Grauri wrote this data (the entry {entry} is not known here); start that version or a later one, nothing was deleted"
             ),
             Error::Unfit(e) | Error::Setting(e) => write!(f, "{e}"),
             Error::Behind => write!(f, "changes were missed; the data must be loaded again"),

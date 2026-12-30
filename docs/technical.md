@@ -13,7 +13,7 @@ NFS differs from a local disk in three ways: writes can be lost between the clie
 
 At start, an instance claims the directory with a new manifest version, writes its token to `OWNER` and then reads the log. Everything the previous instance acknowledged was synced before, so it is found. What a crash left behind is removed then: files and manifest drafts of earlier owners, and snapshots that were never finished.
 
-All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file.
+All files have checksums. An incomplete end of the log is dropped, because it was never acknowledged. Damage to acknowledged data stops the start with the name of the file. An entry of a kind that this version does not know was written by a newer one: it stops the start as well, and nothing is deleted.
 
 After a failed write or sync, the process accepts no more writes, because the state of the file is unknown. A single instance has to be restarted; searches keep working until then. `grauri_writes_stopped` is 1 from the failure on, and once the writes have been stopped for 60 seconds `/livez` answers 503 with the reason, so that Kubernetes restarts the pod. With several instances, one of them reads the data again and takes the lead without a restart. 
 

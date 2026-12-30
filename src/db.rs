@@ -31,6 +31,7 @@ pub(crate) const META: &str = "m/collection/";
 /// In a cell with parts: whose parts they are, and the highest number of a leader of the front that
 /// was seen.
 const FRONT: &[u8] = b"m/front";
+const POINTS: &[u8] = b"p/";
 /// Marks frames of a snapshot, version 1.
 const SNAPSHOT: u64 = 0x5653_4e41_5001;
 /// Starts a collection in a snapshot of several.
@@ -337,9 +338,23 @@ pub(crate) fn number_of(k: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(raw.try_into().unwrap()))
 }
 
+/// Whether this version writes entries of this kind. A new kind has to be added here. Versions
+/// before it refuse the data from then on.
+fn known(k: &[u8]) -> bool {
+    let account = |k: &[u8]| accounts::known(&String::from_utf8_lossy(k));
+    k.starts_with(POINTS)
+        || k.starts_with(META.as_bytes())
+        || [state::KEY, FRONT, ALIASES].contains(&k)
+        || k.strip_prefix(accounts::PREFIX.as_bytes()).is_some_and(account)
+}
+
 impl Contents {
     /// Entries arrive in key order, settings before points.
     fn add(&mut self, cache: &Path, k: Vec<u8>, v: Vec<u8>) -> Result<(), Error> {
+        if !known(&k) {
+            // Taken for a point of a collection that is gone, it would be deleted.
+            return Err(Error::Unknown(String::from_utf8_lossy(&k).into_owned()));
+        }
         if k == state::KEY {
             self.at = At::read(&v)?;
         } else if k == FRONT {
@@ -402,7 +417,7 @@ fn parse_config(c: &Value, small: bool) -> ApiResult<Names> {
 }
 
 fn point_key(number: u64, id: PointId) -> Vec<u8> {
-    let mut k = b"p/".to_vec();
+    let mut k = POINTS.to_vec();
     k.extend_from_slice(&number.to_be_bytes());
     id.key(&mut k);
     k
@@ -1615,6 +1630,10 @@ impl Db {
         // Counted first: whoever has stopped leading waits for all who still found the engine.
         let _change = OnTheWay::new(&self.changing, 1);
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        #[cfg(test)]
+        for Op::Put(k, _) | Op::Delete(k) in &ops {
+            assert!(known(k), "no start would accept the entry {}", String::from_utf8_lossy(k));
+        }
         // Settings and accounts are small and may be needed to make room.
         if ops.iter().any(|op| matches!(op, Op::Put(k, v) if k.starts_with(b"m/") && v.len() > 4 << 20)) {
             return Err(bad("the settings would be larger than 4 MB"));
@@ -3556,6 +3575,82 @@ mod tests {
         assert_eq!(names(&dir.path().join("snapshots")).len(), 1);
         drop(db);
         assert!(matches!(Db::open(dir.path()), Err(Error::Corrupt(_))));
+    }
+
+    /// Everything that is in the files, as the engine sees it.
+    fn entries(dir: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        Engine::open(dir, Options::default()).unwrap().take_values()
+    }
+
+    /// Data with an entry of every kind that is ever written can be opened, and is the same
+    /// afterwards.
+    #[test]
+    fn a_start_knows_every_kind_of_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = opened(dir.path());
+        put(&db, &[1, 2], 100).unwrap();
+        db.change_aliases(&json!([{"create_alias": {"alias_name": "a", "collection_name": "c"}}])).unwrap();
+        db.change_accounts(|a| Ok(((), a.need_secret().unwrap()))).unwrap();
+        let anna = json!({"action": "create", "username": "anna", "role": "reader"});
+        db.change_accounts(|a| a.change_user(&anna, "")).unwrap();
+        db.change_accounts(|a| a.create_key(&json!({"name": "k", "role": "reader"}), "anna")).unwrap();
+        let session = db.accounts.read().start("anna").unwrap();
+        db.change_accounts(|a| Ok(((), a.end(&session)))).unwrap();
+        // This server is also a cell of another one, and keeps a part of a collection for it.
+        drop(db.accept("front", (1, 0, 0), 1).unwrap());
+        db.create_part(&format!("{HIDDEN}x/1"), json!({"vectors": {}}), 2).unwrap();
+        db.engine.read().clone().unwrap().write(vec![At::default().write()]).unwrap();
+        drop(db);
+        let before = entries(dir.path());
+        let kinds = [
+            "m/account/ended/",
+            "m/account/key/",
+            "m/account/secret/",
+            "m/account/user/",
+            "m/aliases",
+            "m/collection/c",
+            "m/collection/part/",
+            "m/front",
+            "m/group",
+            "p/",
+        ];
+        for kind in kinds {
+            assert!(before.keys().any(|k| k.starts_with(kind.as_bytes())), "{kind} is not in the test");
+        }
+        let other = |k: &&Vec<u8>| !kinds.iter().any(|kind| k.starts_with(kind.as_bytes()));
+        assert_eq!(before.keys().find(other), None);
+        for _ in 0..2 {
+            let db = Db::open(dir.path()).unwrap();
+            assert_eq!((contents(&db).len(), db.parts_held()), (2, 1));
+            assert_eq!(db.aliases().len(), 1);
+            assert_eq!(db.accounts.read().users.len(), 1);
+            assert!(db.accounts.read().session(&session).is_none());
+            assert_eq!(db.front.read().front, "front");
+        }
+        assert_eq!(entries(dir.path()), before);
+    }
+
+    /// An entry of any other kind comes from a later version. The start is refused, and that
+    /// version still finds everything.
+    #[test]
+    fn a_start_refuses_entries_it_does_not_know_and_deletes_none() {
+        for unknown in ["m/roles/reader", "m/account/team/anna", "m/x", "x", "q/12345678-and-more"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = opened(dir.path());
+            put(&db, &[1, 2], 100).unwrap();
+            db.engine.read().clone().unwrap().write(vec![Op::Put(unknown.into(), b"new".to_vec())]).unwrap();
+            drop(db);
+            // It comes from the log first, and from a segment the second time.
+            for _ in 0..2 {
+                let e = Db::open(dir.path()).err().expect("it is refused");
+                assert!(matches!(&e, Error::Unknown(k) if k == unknown), "{e}");
+                let said = e.to_string();
+                assert!(said.contains("a newer version") && said.contains(unknown), "{said}");
+                let all = entries(dir.path());
+                assert_eq!(all.get(unknown.as_bytes()), Some(&b"new".to_vec()));
+                assert_eq!(all.keys().filter(|k| k.starts_with(POINTS)).count(), 2);
+            }
+        }
     }
 
     /// A crash while a snapshot is written leaves a file that is none. The next start removes
