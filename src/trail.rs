@@ -248,6 +248,7 @@ impl Copier {
             // The last leader may still be doing just that.
             let settle = if db.ha.is_some() { 10 } else { 0 };
             *self = Copier { status: now, ..Copier::default() };
+            b.log_last.store(0, Ordering::Relaxed);
             let breaks = b.progress.lock().breaks;
             *b.progress.lock() = Progress { breaks, ..Progress::default() };
             self.due = Some(Instant::now() + Duration::from_secs(settle));

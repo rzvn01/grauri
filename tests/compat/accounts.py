@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Users, sessions and API keys, on two instances. usage: accounts.py <grauri binary>"""
-import atexit, http.client, json, os, signal, subprocess, sys, tempfile, time, warnings
+import atexit, http.client, json, os, requests, signal, subprocess, sys, tempfile, time, warnings
 from qdrant_client import QdrantClient, models as m
 
 warnings.filterwarnings("ignore")
@@ -8,10 +8,10 @@ binary, data, MAIN = sys.argv[1], tempfile.mkdtemp(), "the-main-api-key"
 PORTS = (8310, 8320)
 
 
-def start(port):
+def start(port, data=data, log=None):
     env = {"GRAURI_DATA": data, "GRAURI_ADDRESS": f"127.0.0.1:{port}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port + 1}", "GRAURI_CACHE": f"/tmp/accounts-{port}",
            "GRAURI_ADVERTISE": "127.0.0.1", "GRAURI_TAKEOVER_SECONDS": "2", "GRAURI_API_KEY": MAIN}
-    log = open(f"/tmp/accounts-{port}.log", "w")
+    log = log or open(f"/tmp/accounts-{port}.log", "w")
     p = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
     atexit.register(p.kill)
     for _ in range(100):
@@ -141,12 +141,24 @@ snapshot = {"location": f"https://me:top-secret@example.com/{name[1]['name']}"}
 assert send("PUT", "/collections/a/snapshots/recover", snapshot, cookie=people["ana"], port=PORTS[1])[0] == 400
 assert send("DELETE", "/collections/after", cookie=people["ana"], port=PORTS[1])[1] is True
 assert QdrantClient(url=f"http://127.0.0.1:{PORTS[1]}", grpc_port=PORTS[1] + 1, prefer_grpc=True, api_key=keys["tool"]["key"], check_compatibility=False).delete_collection("b")
+base, head = f"http://127.0.0.1:{PORTS[1]}/collections", {"cookie": people["ana"], "x-grauri-page": "1"}
+file = requests.get(f"{base}/a/snapshots/{requests.post(base + '/a/snapshots', headers=head).json()['result']['name']}", headers=head).content
+assert requests.post(base + "/up/snapshots/upload", files={"snapshot": ("x", file)}, headers=head).status_code == 200
+assert send("GET", "/collections/up", cookie=people["ana"], port=PORTS[1])[1]["points_count"] == send("GET", "/collections/a", cookie=people["ana"], port=PORTS[1])[1]["points_count"] > 0
 log = "".join(open(f"/tmp/accounts-{p}.log").read() for p in PORTS)
-for line in ('API key: asked to delete the user "eda"', 'API key: asked to delete the key "all"', 'user "ana": asked to delete the collection "after"', 'key "tool": asked to delete the collection "b"', 'user "ana": asked to restore the collection "a" from a snapshot'):
+for line in ('API key: asked to delete the user "eda"', 'API key: asked to delete the key "all"', 'user "ana": asked to delete the collection "after"', 'key "tool": asked to delete the collection "b"', 'user "ana": asked to restore the collection "a" from a snapshot', 'user "ana": asked to restore the collection "up" from a snapshot'):
     assert log.count(line + "\n") == 1, line
 for text in (MAIN, "grk_", "top-secret", *(k[part] for k in keys.values() for part in ("id", "key"))):
     assert text not in log, "the log shows a key or a password"
 print("accounts: the log names who deletes and restores", flush=True)
+p = start(8330, tempfile.mkdtemp(), subprocess.PIPE)
+assert any(b"leading" in line for line in p.stdout), "does not lead"
+assert send("PUT", "/collections/a", {"vectors": {}}, key=MAIN, port=8330)[0] == 200
+p.stdout.close()
+assert send("DELETE", "/collections/a", key=MAIN, port=8330)[:2] == (200, True), "nothing can be deleted when nobody reads the log"
+assert send("GET", "/collections", key=MAIN, port=8330)[1]["collections"] == []
+p.kill()
+print("accounts: a log that cannot be written stops nothing", flush=True)
 assert send("POST", "/auth/logout", {}, cookie=people["ana"], port=PORTS[1])[2] == "grauri="
 # Each sign-in is in the log of the instance that leads, once and with an address, also if it came through the other one.
 text = "".join(open(f"/tmp/accounts-{p}.log").read() for p in PORTS)
