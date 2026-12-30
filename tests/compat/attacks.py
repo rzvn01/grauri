@@ -236,6 +236,19 @@ while any(t.is_alive() for t in many):
     time.sleep(0.02)
 assert max(times) < 1, f"/livez waited {max(times):.1f} s for the check of a token"
 alive(f"tokens that depend on a point ({one:.2f} s for one check, /livez within {max(times):.2f} s)")
+# More of them than there are threads, and nobody waits for their answers. Others still find a thread.
+ask, times = f"GET {B} HTTP/1.1\r\nhost: x\r\napi-key: {hard}\r\n\r\n".encode(), []
+for _ in range(1200):
+    s = socket.create_connection(("127.0.0.1", 8210))
+    s.sendall(ask)
+    s.close()
+begin = time.time()
+while time.time() - begin < 5:
+    t = time.time()
+    assert send("POST", "/collections/a/points/count", {})[0] == 200
+    times.append(time.time() - t)
+assert max(times) < 5, f"a read waited {max(times):.1f} s for the checks of a token"
+alive(f"very many tokens that depend on a point (others wait {max(times):.2f} s)")
 # Clients that ask for much and read nothing. Their answers are given up after 30 seconds.
 memory = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 >> 20
 ids, lazy = json.dumps({"ids": [0] * 40000}).encode(), []
@@ -314,23 +327,30 @@ for _ in range(11):
 assert sign_in(told, at="10.8.8.8")[0] == 200, "locked by a name that nobody can have"
 # Every sign-in is in the log, with the name, the address and the result, and without the password or the key.
 key_in = lambda key: send("POST", "/auth/login", {"key": key}, key=None, head={**page, "x-forwarded-for": "10.5.5.5"})[0]
-assert key_in(KEY) == 200 and key_in("a wrong key") == 401 and sign_in("x", name=KEY.upper(), at="10.5.5.5")[0] == 401 == sign_in("x", name="grk_0a0b_0c0d", at="10.5.5.5")[0]
+assert key_in(KEY) == 200 and key_in("a wrong key") == 401 and sign_in("x", name=KEY.upper(), at="10.5.5.5")[0] == 401 == sign_in("x", name="grk_0a0b_0c0d", at="10.5.5.5")[0] == sign_in("", name="Summer-Holiday-2026", at="10.5.5.5")[0]
 log = open("/tmp/attack-8210.log").read()
 lines = [l for l in log.splitlines() if l.startswith("sign-in ")]
-for name, at, result in (("visitor", "10.0.0.1", "accepted"), ("visitor", "10.6.6.6", "refused"), ("visitor 10.8.8.8", "10.9.9.9", "refused"), ("visitor", "10.8.8.8", "accepted")):
-    assert any(f'of "{name}" from {at}: {result}' in l for l in lines), (name, at, result, lines[-3:])
-assert [sum(what in l for l in lines[-4:]) for what in ("with the API key from 10.5.5.5: accepted", "with the API key from 10.5.5.5: refused", "with a key as the user name from 10.5.5.5: refused")] == [1, 1, 2], lines[-4:]
-assert len(lines) == 30, len(lines)
-assert not [x for x in (told, "a wrong password", KEY, "a wrong key", "0c0d") if x in log], "a password or a key in the log"
+for name, at, result in (('"visitor"', "10.0.0.1", "accepted"), ('"visitor"', "10.6.6.6", "refused"), ("an unknown name", "10.9.9.9", "refused"), ('"visitor"', "10.8.8.8", "accepted")):
+    assert any(f"of {name} from {at} through 127.0.0.1: {result}" in l for l in lines), (name, at, result, lines[-3:])
+assert [sum(f"{what} from 10.5.5.5 through 127.0.0.1: {result}" in l for l in lines[-5:]) for what, result in (("with the API key", "accepted"), ("with the API key", "refused"), ("of an unknown name", "refused"))] == [1, 1, 3], lines[-5:]
+assert len(lines) == 31, len(lines)
+# Also not if it was typed as the name.
+assert not [x for x in (told, "a wrong password", KEY, "a wrong key", "0c0d", "Summer-Holiday-2026", "visitor 10.8.8.8") if x.lower() in log.lower()], "a password or a key in the log"
 # Requests without a key and wrong passwords are counted.
 value = lambda name: int(next(l.split()[1] for l in send("GET", "/metrics")[1].decode().splitlines() if l.startswith(name + " ")))
 before = value("grauri_refused_requests_total"), value("grauri_wrong_passwords_total")
-assert before[1] == 26, before
+assert before[1] == 27, before
 assert send("GET", "/collections", key="wrong")[0] == 401 == send("GET", "/collections", key=None)[0] and not grpc("/qdrant.Collections/List")[1]
 assert sign_in("another wrong one", at="10.7.7.7")[0] == 401
-assert (value("grauri_refused_requests_total"), value("grauri_wrong_passwords_total")) == (before[0] + 3, 27)
+assert (value("grauri_refused_requests_total"), value("grauri_wrong_passwords_total")) == (before[0] + 3, 28)
 mine = {**page, "cookie": sign_in(told, at="10.7.7.7")[1]}
-assert send("POST", "/auth/password", {"password": "not the right one", "new": "a long new password"}, key=None, head=mine)[0] == 400 and value("grauri_wrong_passwords_total") == 28
+assert send("POST", "/auth/password", {"password": "not the right one", "new": "a long new password"}, key=None, head=mine)[0] == 400 and value("grauri_wrong_passwords_total") == 29
+# Very many refused ones do not push the others out of the log. The number of what is left out follows.
+for _ in range(300):
+    assert sign_in("x", name="visitor 10.8.8.8", at="10.9.9.9")[0] == 401
+assert sign_in(told, at="10.4.4.4")[0] == 200 and value("grauri_wrong_passwords_total") == 329
+said = lambda what: [l for l in open("/tmp/attack-8210.log").read().splitlines() if l.startswith("sign-in") and what in l]
+assert len(said("10.4.4.4 through 127.0.0.1: accepted")) == 1 and 27 < len(said(": refused")) <= 120, len(said(": refused"))
 alive("names that nobody can have, the log of sign-ins and the counters")
 
 
@@ -444,5 +464,10 @@ grpc("/qdrant.Collections/Delete", b"\n\4keep", None, 8251)
 assert send("GET", "/collections/keep", key=None, port=8250)[0] == 404, "gRPC itself has to work"
 q.kill()
 print("attacks: websites on gRPC", flush=True)
+end = time.time() + 70
+while len(said(": refused")) + sum(int(l.split()[1]) for l in said(" more were refused")) != 328:
+    assert time.time() < end, said(" more were refused")
+    time.sleep(1)
+print("attacks:", said(" more were refused"), flush=True)
 p.kill()
 print("attacks ok")

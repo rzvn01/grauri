@@ -137,11 +137,38 @@ fn address_of(req: &Request<Body>) -> String {
     from.map_or(String::new(), |ip| ip.to_string())
 }
 
-/// The same for the log, also if the relay has built the request again.
+/// The same for the log, also if the relay has built the request again. Anybody can write the
+/// header, so the address of the connection follows if it is another one.
 fn seen_from(req: &Request<Body>) -> String {
-    match req.extensions().get::<server::Seen>() {
-        Some(seen) if address_of(req).is_empty() => seen.0.to_string(),
-        _ => address_of(req),
+    let source = req.extensions().get::<server::Source>().map(|f| f.0);
+    let own = source.or_else(|| req.extensions().get::<server::Seen>().map(|f| f.0));
+    let (given, own) = (address_of(req), own.map_or(String::new(), |ip| ip.to_string()));
+    match given.as_str() {
+        "" => own,
+        _ if own.is_empty() || own == given => given,
+        _ => format!("{given} through {own}"),
+    }
+}
+
+/// Lines about refused sign-ins in a minute.
+const LINES: u64 = 60;
+
+/// Writes a line about a refused sign-in. Strangers can cause very many, and the log would soon
+/// hold nothing else, so of all others only the number follows at the end of the minute.
+fn say_refused(line: String) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let before = SAID.fetch_add(1, Ordering::Relaxed);
+    if before == 0 {
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let more = SAID.swap(0, Ordering::Relaxed).saturating_sub(LINES);
+            if more > 0 {
+                tokio::task::spawn_blocking(move || eprintln!("sign-ins: {more} more were refused"));
+            }
+        });
+    }
+    if before < LINES {
+        eprintln!("{line}");
     }
 }
 
@@ -218,19 +245,19 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
     let text = |k: &str| ask[k].as_str().unwrap_or_default().to_string();
     let (key, name, password, new) = (text("key"), text("username"), text("password"), text("new"));
     let name = name.trim().to_lowercase();
-    // For the log: who signs in and from where, without the password and without the key, also if
-    // the key was typed as the name.
-    let is_key = |k: &String| accounts::same(&k.to_lowercase(), &name);
-    let slip = name.starts_with("grk_") || app.keys.full.iter().chain(&app.keys.read_only).any(is_key);
+    // For the log: who signs in and from where. A name that nobody has may be a password or a key
+    // in the wrong field.
     let asks = match (what.as_str(), key.is_empty()) {
         ("login", false) => Some(format!("with the API key from {seen}")),
-        ("login", true) if slip => Some(format!("with a key as the user name from {seen}")),
-        ("login", true) => Some(format!("of {:?} from {seen}", name.chars().take(64).collect::<String>())),
+        ("login", true) if app.db.accounts.read().users.contains_key(&name) => {
+            Some(format!("of {name:?} from {seen}"))
+        }
+        ("login", true) => Some(format!("of an unknown name from {seen}")),
         _ => None,
     };
     let work = app.clone();
     // A session as an answer, or why there is none.
-    let done = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
+    let check = move || -> Result<String, ApiError> {
         let db = &work.db;
         let wrong = |m: String| ApiError::Unauthorized(m);
         if db.accounts.read().need_secret().is_some() {
@@ -257,19 +284,23 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
             }
             _ => Err(ApiError::NotFound("unknown path".into())),
         }
-    });
-    let done = done.await;
-    match (asks, &done) {
-        (Some(asks), Ok(Ok(_))) => eprintln!("sign-in {asks}: accepted"),
-        (Some(asks), Ok(Err(ApiError::Unauthorized(m)))) => {
-            grauri::access::WRONG.fetch_add(1, Ordering::Relaxed);
-            eprintln!("sign-in {asks}: refused. {m}");
+    };
+    // The log is written there too: whoever reads it may be slow.
+    let done = tokio::task::spawn_blocking(move || {
+        let done = check();
+        match (asks, &done) {
+            (Some(asks), Ok(_)) => eprintln!("sign-in {asks}: accepted"),
+            (Some(asks), Err(ApiError::Unauthorized(m))) => {
+                grauri::access::WRONG.fetch_add(1, Ordering::Relaxed);
+                say_refused(format!("sign-in {asks}: refused. {m}"));
+            }
+            // Another instance answers, and writes the line.
+            (_, Err(ApiError::Standby)) | (None, _) => {}
+            (Some(asks), _) => eprintln!("sign-in {asks}: failed"),
         }
-        // Another instance answers, and writes the line.
-        (_, Ok(Err(ApiError::Standby))) | (None, _) => {}
-        (Some(asks), _) => eprintln!("sign-in {asks}: failed"),
-    }
-    match done {
+        done
+    });
+    match done.await {
         Ok(Ok(session)) => with(cookie(&session, accounts::SESSION), json!(true)),
         Ok(Err(ApiError::Unauthorized(m))) => say(StatusCode::UNAUTHORIZED, &m),
         Ok(Err(ApiError::BadRequest(m))) => say(StatusCode::BAD_REQUEST, &m),
@@ -303,7 +334,8 @@ async fn with_company(app: Arc<App>, req: Request<Body>, begin: bool) -> Respons
     };
     let from = seen_from(&req);
     let no = |why: Refused| {
-        eprintln!("sign-in with the company account from {from}: refused. {}", why.1);
+        let line = format!("sign-in with the company account from {from}: refused. {}", why.1);
+        tokio::task::spawn_blocking(move || say_refused(line));
         go(&format!("{home}?signin={}", why.0), &[flow("", 0)])
     };
     // Only the leader can store the account, and a code works only once.
@@ -345,17 +377,20 @@ async fn with_company(app: Arc<App>, req: Request<Body>, begin: bool) -> Respons
         Ok(who) => who,
         Err(why) => return no(why),
     };
-    let work = app.clone();
+    let (work, at) = (app.clone(), from.clone());
     let done = tokio::task::spawn_blocking(move || {
         let entered = work.db.change_accounts(|a| Ok(a.enter(&who)))?;
         Ok(match entered {
-            Ok(name) => Ok((work.db.accounts.read().start(&name)?, name)),
+            Ok(name) => {
+                let session = work.db.accounts.read().start(&name)?;
+                eprintln!("sign-in of {name:?} with the company account from {at}: accepted");
+                Ok(session)
+            }
             Err(why) => Err(why),
         })
     });
     match done.await {
-        Ok(Ok(Ok((session, user)))) => {
-            eprintln!("sign-in of {user:?} with the company account from {from}: accepted");
+        Ok(Ok(Ok(session))) => {
             let name = accounts::COOKIE;
             let own = format!(
                 "{name}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
