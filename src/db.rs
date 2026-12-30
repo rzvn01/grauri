@@ -2016,7 +2016,7 @@ impl Db {
     pub fn holds(&self) -> Holds {
         // The list is not locked while a part is waited for.
         let all: Vec<Arc<Collection>> = self.collections.read().values().cloned().collect();
-        let full = |c: &Arc<Collection>| c.placed.is_some() || c.parts.iter().any(|p| p.read().len() > 0);
+        let full = |c: &Arc<Collection>| c.placed.is_some() || c.parts.iter().any(|p| !p.read().is_empty());
         match all.is_empty() {
             true => Holds::Nothing,
             false if all.iter().any(full) => Holds::Points,
