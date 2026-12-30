@@ -1,8 +1,5 @@
 {{- if .Values.prometheusRule.enabled }}
-{{- if not .Values.serviceMonitor.enabled }}
-{{- fail "prometheusRule.enabled needs serviceMonitor.enabled: the rules select the job that it makes" }}
-{{- end }}
-{{- /* Only the pods of this release. */ -}}
+{{- /* Only the pods of this release, with the job that the ServiceMonitor gives them. */ -}}
 {{- $of := printf "{job=%q,namespace=%q}" .Release.Name .Release.Namespace }}
 {{- $hours := int .Values.backup.hours }}
 {{- /* Minutes that a backup may be late: a quarter of the time between two, at most six hours. */ -}}
@@ -20,16 +17,16 @@ spec:
   groups:
     - name: {{ .Release.Name }}
       rules:
+        # "or vector(0)": when no pod is up, there is nothing to count.
         {{- if gt (int .Values.replicas) 1 }}
         - alert: GrauriNoLeader
-          expr: max(grauri_leader{{ $of }}) < 1
+          expr: (max(grauri_leader{{ $of }}) or vector(0)) < 1
           for: 2m
           labels:
             severity: critical
           annotations:
             summary: No pod leads, so nothing can be written
         {{- end }}
-        # Also when no pod is left: without "or", nothing would be counted then.
         - alert: GrauriPodMissing
           expr: (sum(up{{ $of }}) or vector(0)) < {{ int .Values.replicas }}
           for: 10m

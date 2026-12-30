@@ -493,7 +493,7 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `
 
 | Alert | Problem | Expression | Waiting time |
 | --- | --- | --- | --- |
-| `GrauriNoLeader` | No pod leads, so nothing can be written | `max(grauri_leader) < 1` | 2 minutes |
+| `GrauriNoLeader` | No pod leads, so nothing can be written | `(max(grauri_leader) or vector(0)) < 1` | 2 minutes |
 | `GrauriPodMissing` | A pod is missing or does not answer | `(sum(up{job="grauri"}) or vector(0)) < 2` | 10 minutes |
 | `GrauriBackupTooOld` | The last backup is too old | `time() - max(grauri_backup_last_success_timestamp_seconds) > 108000` | 15 minutes |
 | `GrauriBackupUnknown` | No pod reports a backup | `absent(grauri_backup_last_success_timestamp_seconds)` | 6 hours |
@@ -505,8 +505,8 @@ With `serviceMonitor.enabled`, Prometheus reads the metrics of every pod. With `
 
 These are the rules of a release `grauri` with the default settings. The chart fits them to the installation:
 
-- Every metric gets `{job="<release>",namespace="<namespace>"}`, so that several installations in one Prometheus stay apart. The ServiceMonitor gives the metrics the name of the service as `job`.
-- `GrauriPodMissing` compares with `replicas`. `sum(up)` counts the pods that answer Prometheus. If none is left, there is nothing to count, and `or vector(0)` puts 0 there.
+- Every metric gets `{job="<release>",namespace="<namespace>"}`, so that several installations in one Prometheus stay apart. The ServiceMonitor gives the metrics the name of the service as `job`. If your Prometheus reads the pods in another way, use the same name there.
+- `GrauriPodMissing` compares with `replicas`: `sum(up)` counts the pods that answer Prometheus. When no pod is up, there is nothing to count, and `or vector(0)` puts 0 there. So this rule and `GrauriNoLeader` fire then as well.
 - `GrauriNoLeader` is there with more than one pod, the four rules about backups with `backup.url`, the two about proofs only if `backup.checkHours` is not 0, and `GrauriRecallLow` if `recallSeconds` is not 0.
 - A backup may be late by a quarter of `backup.hours`, at most by six hours: 108000 seconds are 24 hours and six more. A proof may be late by a day: 691200 seconds are the 168 hours of `backup.checkHours` and 24 more.
-- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket, within a minute if no backup is due and otherwise after that backup. A bucket without a backup, or without a proven one, has no time. The rules about the age say nothing while the time is missing, so `GrauriBackupUnknown` and `GrauriProofUnknown` fire if it stays missing for as long as a backup or a proof may be late.
+- Only the leader reports backups, and the times of the last backup and of the last proof are missing from the metrics until it knows them. A new leader asks the bucket within a minute. If a backup is due then, it makes that one before it asks for the last proof. A bucket without a backup, or without a proven one, has no time. The rules about the age say nothing while the time is missing, so `GrauriBackupUnknown` and `GrauriProofUnknown` fire if it stays missing for as long as a backup or a proof may be late.

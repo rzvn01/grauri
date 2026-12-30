@@ -78,8 +78,8 @@ serviceMonitor:
   # Labels that your Prometheus looks for.
   labels: {}
 # Alert rules for the Prometheus Operator: no leader, a missing pod, old or unproven backups, low
-# accuracy, a full volume and full memory. They are listed under "Alerts" in docs/technical.md and
-# need serviceMonitor.enabled.
+# accuracy, a full volume and full memory. They are listed under "Alerts" in docs/technical.md. They
+# look for the metrics that serviceMonitor.enabled brings, with the name of the release as job.
 prometheusRule:
   enabled: false
   # Labels that your Prometheus looks for.

@@ -14,6 +14,12 @@ ingress:
   verifySecret: grauri-tls
 podAnnotations:
   prometheus.io/scrape: "true"
+serviceMonitor:
+  enabled: true
+prometheusRule:
+  enabled: true
+  labels:
+    release: prometheus
 backup:
   url: https://s3.example.com/backups/grauri
   existingSecret: s3
