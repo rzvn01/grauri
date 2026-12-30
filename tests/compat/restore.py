@@ -916,7 +916,10 @@ def accounts():
 
 for k in folder(""):
     s3.delete_object(Bucket=bucket, Key=k)
-for part in [proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, halfway, accounts]:
-    if part.__name__ in os.environ.get("ONLY", part.__name__).split(","):
+parts = {f.__name__: f for f in (proof, versions, times, leaders, watch, fork, outage, disk, cleaning, busy, schedule, newcomer, cell, halfway, accounts)}
+only = os.environ.get("ONLY", ",".join(parts)).split(",")
+assert set(only) <= parts.keys(), f"ONLY names parts that do not exist: {set(only) - parts.keys()}"
+for name, part in parts.items():
+    if name in only:
         part()
 print("restore ok")

@@ -19,7 +19,7 @@ if os.environ.get("ON_DISK"):
     B.create_collection = lambda *a, **k: make(*a, **{"on_disk_payload": True, **k})
 R = random.Random(7)
 DIM = 24
-passed, failed, refused = 0, [], []
+passed, failed, refused, empty = 0, [], [], []
 
 
 def vec(n=DIM):
@@ -68,6 +68,13 @@ def run(c, f):
         return {"error": CODES.get(code, code) or e.status_code}
 
 
+def nothing(x):
+    """True for an answer that has nothing in it, like [], no points or a count of 0."""
+    if isinstance(x, dict):
+        x = list(x.values())
+    return all(map(nothing, x)) if isinstance(x, list) else x is None or x == 0 and x is not False
+
+
 def same(name, f):
     global passed
     a, b = run(A, f), run(B, f)
@@ -76,6 +83,8 @@ def same(name, f):
         # Both refused it, so no answer was compared.
         if isinstance(a, dict) and a.keys() == {"error"}:
             refused.append(f"{name} ({a['error']})")
+        elif nothing(a):
+            empty.append(name)
     else:
         failed.append(name)
         print(f"DIFFERENT {name}\n   reference {str(a)[:420]}\n   grauri  {str(b)[:420]}")
@@ -91,11 +100,14 @@ def fc(key, **k):
 D = m.Distance
 
 
-def finish(mistakes):
-    """`mistakes` is the number of requests that both must refuse. If they refuse more, too few
-    real answers were compared."""
-    print(f"{passed} identical, {len(failed)} different, {len(refused)} refused by both")
+def finish(mistakes, hollow):
+    """`mistakes` is the number of requests that both must refuse, and `hollow` of those that
+    find nothing. If there are more, too few real answers were compared."""
+    print(f"{passed} identical, {len(failed)} different, {len(refused)} refused by both, {len(empty)} empty")
     more = len(refused) > mistakes
     if more:
         print(f"TOO FEW ANSWERS: only {mistakes} requests are wrong on purpose, and these were refused: {', '.join(refused)}")
+    if len(empty) > hollow:
+        more = True
+        print(f"TOO FEW ANSWERS: only {hollow} requests find nothing on purpose, and these found nothing: {', '.join(empty)}")
     sys.exit(bool(failed) or more)

@@ -9,6 +9,7 @@ from ready import ready
 
 warnings.filterwarnings("ignore")
 binary, directory, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+assert files, "no reference files were given"
 PORT = int(os.environ.get("PORT", 7830))
 log = open(f"/tmp/zoo-{PORT}.log", "w")
 p = subprocess.Popen([binary], env={**os.environ, "GRAURI_DATA": tempfile.mkdtemp(), "GRAURI_MODELS": directory, "GRAURI_ADDRESS": f"127.0.0.1:{PORT}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{PORT + 1}"}, stdout=log, stderr=log)

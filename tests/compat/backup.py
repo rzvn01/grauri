@@ -133,10 +133,13 @@ for name, low, high in moments:
 print("backup: each one shows a single moment, also while data changes")
 # A new server does not name the time until it has asked the bucket for the last backup. That one is young enough, so it makes none of its own.
 newest, end = datetime.strptime(moments[-1][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp(), time.time() + 60
-while (last := metric(7810, "last_success_timestamp_seconds")) is None:
+while metric(7810, "last_success_timestamp_seconds") is None:
     assert time.time() < end, "a new server does not know the last backup"
     time.sleep(0.5)
-assert last == newest, f"a new server made a backup of its own: {last}, the last one was {newest:.0f}"
+# It would begin one of its own right after that, or in the next round of its schedule 20 s later.
+time.sleep(25)
+last, stored = metric(7810, "last_success_timestamp_seconds"), max(keys("folder/grauri/backups/"))
+assert last == newest and stored.endswith(f"/{moments[-1][0]}.json"), f"a new server made a backup of its own: {last}, {stored}, the last one was {newest:.0f}, {moments[-1][0]}"
 print("backup: a new server knows the last one and makes none of its own")
 
 full = {x: everything(c, x) for x in ("many", "big", "empty", "a", "b")}

@@ -60,4 +60,4 @@ compare("back")
 for c in (A, B):
     for x in ("many", "one name", "nothing"):
         c.delete_collection(x)
-finish(mistakes=0)
+finish(mistakes=0, hollow=6)
