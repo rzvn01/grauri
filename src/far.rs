@@ -25,6 +25,7 @@ use hyper_util::rt::TokioExecutor;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -395,7 +396,9 @@ impl Cells {
         let rows = self.ask(placed, part, (ROWS, Way::Strict), &[], &|q| (after, most).put(q));
         rows.map_err(|e| match e {
             // The cell has answered, but without its name.
-            ApiError::NotFound(m) | ApiError::Outside(m) if !m.starts_with(&cell) => {
+            ApiError::NotFound(m) | ApiError::Outside(m) | ApiError::BadRequest(m)
+                if !m.starts_with(&cell) =>
+            {
                 ApiError::Outside(format!("{cell} cannot give the points of its part: {m}"))
             }
             e => e,
@@ -468,6 +471,8 @@ const ROWS: u8 = 40;
 /// Once an answer to that has so many bytes, the rest comes with the next one. Smaller answers are
 /// not refused because of large ones at the same time.
 const PAGE: usize = 2 << 20;
+/// The most points in such an answer if they are read from files. Changes of the part wait for it.
+const FROM_FILES: usize = 200;
 /// The same as `CHANGE`, for points of a snapshot: their vectors are as they are stored.
 pub const STORED: u8 = 41;
 /// From here on, something changes.
@@ -916,6 +921,29 @@ impl Asked {
     }
 }
 
+/// The answer to `ROWS`.
+fn page(inner: &Inner, after: Option<PointId>, most: usize) -> Vec<(PointId, Vec<u8>)> {
+    let most = if inner.in_files() { most.min(FROM_FILES) } else { most };
+    // `scan` begins with the id itself.
+    let next = inner.scan(after, None).filter(|s| Some(inner.id(*s)) != after);
+    let slots: Vec<u32> = next.take(most).collect();
+    let (mut rows, mut size) = (Vec::new(), 0);
+    // Large points can fill the answer early, so not all are asked for at once.
+    for some in slots.chunks(25) {
+        inner.expect_points(some);
+        for slot in some {
+            let raw = inner.point(*slot).encode();
+            limits::spend(raw.len());
+            size += raw.len();
+            rows.push((inner.id(*slot), raw));
+            if size > PAGE {
+                return rows;
+            }
+        }
+    }
+    rows
+}
+
 /// Answers a question that changes nothing. Returns the number of slots.
 fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiResult<usize> {
     let none = HashSet::new();
@@ -1042,18 +1070,13 @@ fn find_out(c: &Collection, what: u8, b: &mut &[u8], out: &mut Vec<u8>) -> ApiRe
         ROWS => {
             let (after, most) = <(Option<PointId>, usize)>::read(b).ok_or_else(unread)?;
             let inner = c.parts[0].read();
-            let (mut rows, mut size) = (Vec::new(), 0);
-            // `scan` begins with the id itself.
-            for slot in inner.scan(after, None).filter(|s| Some(inner.id(*s)) != after) {
-                let raw = inner.point(slot).encode();
-                limits::spend(raw.len());
-                size += raw.len();
-                rows.push((inner.id(slot), raw));
-                if rows.len() >= most || size > PAGE {
-                    break;
-                }
-            }
-            rows.put(out);
+            // Whoever reads a damaged vector panics. The front has to know why there is no answer.
+            let found = catch_unwind(AssertUnwindSafe(|| page(&inner, after, most)));
+            let found = found.map_err(|e| match e.downcast::<String>() {
+                Ok(why) => ApiError::Outside(*why),
+                Err(e) => resume_unwind(e),
+            })?;
+            found.put(out);
         }
         _ => return Err(unread()),
     }
