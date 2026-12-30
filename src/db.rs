@@ -2850,7 +2850,7 @@ impl Db {
         // Later, this server may lead again, but others can have moved the parts meanwhile.
         let led = self.front_term()?.1;
         // A move waits for all changes that have begun, and the others wait for it.
-        let _moves = placed.changes.read();
+        let _moves = placed.enter()?;
         if c.gate.is_closed() {
             return Err(ApiError::NotFound(format!("Not found: Collection `{name}` doesn't exist!")));
         }

@@ -22,7 +22,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -46,6 +46,8 @@ pub struct Placed {
     pub settings: Mutex<()>,
     /// Changes of points hold this for reading. A move keeps them out while it copies.
     pub changes: RwLock<()>,
+    /// So many of them wait for a move.
+    waiting: AtomicUsize,
     /// The move that is running.
     moving: Mutex<Option<Moving>>,
     /// The way there. Known as soon as somebody asks for the collection.
@@ -87,7 +89,21 @@ impl Placed {
         let slots = cells.iter().map(|_| AtomicUsize::new(0)).collect();
         let cells = cells.into_iter().map(AtomicUsize::new).collect();
         let (settings, changes, moving) = (Mutex::new(()), RwLock::new(()), Mutex::new(None));
-        Placed { id, cells, slots, settings, changes, moving, link: OnceLock::new() }
+        let waiting = AtomicUsize::new(0);
+        Placed { id, cells, slots, settings, changes, waiting, moving, link: OnceLock::new() }
+    }
+
+    /// The right to change points. While a part is moved, some wait for it, and the others hear
+    /// that at once.
+    pub fn enter(&self) -> ApiResult<RwLockReadGuard<'_, ()>> {
+        if let Some(entered) = self.changes.try_read() {
+            return Ok(entered);
+        }
+        let few = self.waiting.fetch_add(1, Ordering::SeqCst) < WAITING;
+        let entered = if few { self.changes.try_read_for(MOVED_FOR) } else { None };
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let m = "a part of the collection is being moved to another cell. Nothing was changed; send the request again later";
+        entered.ok_or_else(|| ApiError::Outside(m.into()))
     }
 
     /// Into how many parts the collection is divided.
@@ -232,8 +248,16 @@ pub type Term = (u64, u64, u64);
 pub const OCCUPIED: &str = "the collection is occupied";
 /// Changes of points wait so long for that.
 const OCCUPIED_FOR: Duration = Duration::from_secs(60);
+/// So many changes of a collection wait for a move. Each keeps one of the places for changes of all
+/// collections.
+const WAITING: usize = 64;
+/// And they wait so long, for the same reason as above. It is a little longer than a move takes if
+/// nothing else is set, so that the move is given up and not the change.
+const MOVED_FOR: Duration = Duration::from_secs(70);
 /// The answer to a change with a lower number.
 pub const OUTDATED: &str = "the front has sent something newer meanwhile";
+/// A standby hears of a move at most so much later than the leader.
+const HEARD: Duration = Duration::from_secs(2);
 /// A change is tried again for so long while a cell does not answer.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -380,11 +404,11 @@ impl Cells {
     ) -> ApiResult<T> {
         let (end, name) = (Instant::now() + patience(), placed.name(part));
         loop {
-            match self.put_and_send(placed.cell(part), &name, what, rules, put) {
-                // It was moved since this server has looked where it is. A standby hears of that a
-                // moment later.
+            let cell = placed.cell(part);
+            match self.put_and_send(cell, &name, what, rules, put) {
+                // It was moved since this server has looked where it is.
                 Ok((Err(ApiError::NotFound(m)), _))
-                    if m == not_here(&name) && Instant::now() < end && self.look_again(placed) => {}
+                    if m == not_here(&name) && Instant::now() < end && self.moved(placed, part, cell) => {}
                 Ok((done, slots)) => {
                     placed.slots[part].store(slots, Ordering::Relaxed);
                     return done;
@@ -395,14 +419,25 @@ impl Cells {
         }
     }
 
-    /// Whether the collection is still there. Its parts are then where this server knows them now.
-    fn look_again(&self, placed: &Placed) -> bool {
-        let Some(now) = self.db.upgrade().and_then(|db| db.placed(&placed.id)) else { return false };
-        // Everything was loaded again, and only what is new hears of later changes.
-        if !std::ptr::eq(&*now, placed) {
-            placed.take(&now.cells());
+    /// Whether a part that is not in this cell is in another one now. The leader knows that before
+    /// the old copy goes, so without a new place the part is missing. A standby waits a moment.
+    fn moved(&self, placed: &Placed, part: usize, cell: usize) -> bool {
+        let end = Instant::now() + HEARD.min(patience());
+        loop {
+            let Some(db) = self.db.upgrade() else { return false };
+            // First this: whoever leads now has seen all moves until now.
+            let last = db.still_leads() || Instant::now() >= end;
+            let Some(now) = db.placed(&placed.id) else { return false };
+            // Everything was loaded again, and only what is new hears of later changes.
+            if !std::ptr::eq(&*now, placed) {
+                placed.take(&now.cells());
+            }
+            if placed.cell(part) != cell || last {
+                return placed.cell(part) != cell;
+            }
+            drop((now, db));
+            std::thread::sleep(Duration::from_millis(100));
         }
-        true
     }
 
     /// Asks this cell about a part, wherever the part belongs. The answer is the newest state.
@@ -602,11 +637,16 @@ fn changes(what: u8) -> bool {
 /// all requests together.
 const PAGE: usize = 900 << 10;
 
-/// Changes of a collection wait at most so long for a move.
+/// `GRAURI_MOVE_SECONDS`.
+static MOVE_TIME: AtomicU64 = AtomicU64::new(60);
+
+pub fn set_move_time(seconds: u64) {
+    MOVE_TIME.store(seconds, Ordering::Relaxed);
+}
+
+/// A move keeps changes of the collection out for at most so long.
 pub fn move_time() -> Duration {
-    static GIVEN: OnceLock<Option<u64>> = OnceLock::new();
-    let given = GIVEN.get_or_init(|| std::env::var("GRAURI_MOVE_SECONDS").ok()?.parse().ok());
-    Duration::from_secs(given.unwrap_or(60))
+    Duration::from_secs(MOVE_TIME.load(Ordering::Relaxed))
 }
 
 // ---------- the side that asks ----------

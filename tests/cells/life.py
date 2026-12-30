@@ -377,6 +377,79 @@ def killed():
     stop()
 
 
+def missing():
+    """A part that is in no cell, for example until a cell is restored: searches say so at once."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS)
+    fill(A)
+    stop("b")
+    os.rename(f"{ROOT}/b", f"{ROOT}/lost-b")
+    start("b", B)
+    longest = 0
+    for path, body in (("points/query", {"query": [1, 1], "limit": 9}), ("points/scroll", {"limit": 999})):
+        begin = time.time()
+        status, answer = ask(A, "POST", f"/collections/f/{path}", body)
+        longest = max(longest, time.time() - begin)
+        assert status != 200 and "in this cell" in str(answer), (path, status, answer)
+    assert longest < 2, f"the error came after {longest:.1f} s"
+    stop()
+    print(f"missing: searches say after {longest:.2f} s that a part is not there", flush=True)
+
+
+def crowd():
+    """Many writes come during a move. Some wait, the others hear of it at once and have changed nothing,
+    and other collections do not notice."""
+    start("b", B), start("d", D), start("a", A, GRAURI_CELLS=OTHERS, GRAURI_SLOW_MOVE_MS="3000")
+    fill(A), fill(A, "g")
+    answers, moves, longest, others = {}, [], 0, 0
+
+    def write(i):
+        answers[i] = ask(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": i, "vector": [i, 1], "payload": {"n": i}}]}, timeout=100)
+    copies = lambda: "copies points" in str(ok(A, "GET", "/collections/f/cluster")["shard_transfers"])
+    moving = threading.Thread(target=lambda: moves.append(move(A, 1, 1, 2)))
+    moving.start()
+    while not copies():
+        time.sleep(0.01)
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(1000, 1400)]
+    [t.start() for t in threads]
+    time.sleep(1)
+    while copies():
+        begin = time.time()
+        ok(A, "PUT", "/collections/g/points?wait=true", {"points": [{"id": 1000 + others, "vector": [1, 1]}]})
+        longest, others = max(longest, time.time() - begin), others + 1
+    [t.join() for t in threads], moving.join()
+    kept = {i for i, a in answers.items() if a[0] == 200}
+    refused = [a for a in answers.values() if a[0] != 200]
+    assert moves[0][0] == 200 and len(answers) == 400, moves
+    assert len(kept) == 64 and all(s == 502 and "Nothing was changed" in str(b) for s, b in refused), (len(kept), refused[:2])
+    assert {p["id"] for p in scroll(A) if p["id"] >= 1000} == kept, "a refused write is stored, or another one is not"
+    assert others > 5 and longest < 2, f"{others} writes to another collection took up to {longest:.1f} s"
+    stop()
+    print(f"crowd: {len(kept)} writes waited, {len(refused)} were refused at once, and the longest of {others} to another collection took {longest:.2f} s", flush=True)
+
+
+def patient():
+    """A move can be allowed to take long, but no write waits for so long."""
+    start("b", B), start("d", D)
+    for wrong in ("5m", "0", "3601"):
+        start("a", A, wait=False, GRAURI_CELLS=OTHERS, GRAURI_MOVE_SECONDS=wrong)
+        assert procs.pop("a").wait(20) == 2 and "GRAURI_MOVE_SECONDS must be" in open(f"{ROOT}/a.log").read(), wrong
+    start("a", A, GRAURI_CELLS=OTHERS, GRAURI_SLOW_MOVE_MS="15000", GRAURI_MOVE_SECONDS="300")
+    fill(A)
+    moves = []
+    moving = threading.Thread(target=lambda: moves.append(move(A, 1, 1, 2)))
+    moving.start()
+    while "copies points" not in str(ok(A, "GET", "/collections/f/cluster")["shard_transfers"]):
+        time.sleep(0.1)
+    begin = time.time()
+    status, body = ask(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": 1000, "vector": [1, 1]}]}, timeout=140)
+    took = time.time() - begin
+    assert status == 502 and "Nothing was changed" in str(body) and 69 < took < 73, (status, body, took)
+    moving.join()
+    assert moves[0][0] == 200 and place(A) == [0, 2, 2] and count(A) == 300, moves
+    stop()
+    print(f"patient: a write was given up after {took:.0f} s, and the move was not", flush=True)
+
+
 def quiet(f, *a):
     try:
         return f(*a)
@@ -435,7 +508,7 @@ def clean():
     [p.kill() for p in procs.values()]
 
 
-for part in sys.argv[2:] or ["lists", "slow", "interrupted", "moved", "moves", "killed", "certificate"]:
+for part in sys.argv[2:] or ["lists", "slow", "interrupted", "moved", "moves", "killed", "missing", "crowd", "patient", "certificate"]:
     globals()[part]()
     for n in ("a", "b", "d", "e", "a2"):
         if os.path.exists(f"{ROOT}/{n}"):

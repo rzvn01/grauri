@@ -87,6 +87,8 @@ POST /collections/<name>/cluster
 ```
 
 - Searches go on all the time. Writes to this collection wait while the points are copied, and go on by themselves. If they would have to wait for more than 60 seconds (`GRAURI_MOVE_SECONDS`), the move is given up, not the writes: the part stays where it was, and the answer says so.
+- At most 64 writes wait for a move, and none of them for more than 70 seconds. The others get an error that says so: they have changed nothing and can be sent again. So writes to other collections go on.
+- Give clients a longer timeout than a move takes. A write that its client has given up while it waited is still carried out after the move, and can then be stored after a newer one.
 - The new cell is checked as for a new collection: its leader answers, it belongs to this front or to none, and it has this place in the list. It also needs room for the part in memory and on the volume.
 - Settings and indexes of the collection can be changed when the move is over. One part of a collection is moved at a time.
 - Whatever fails on the way, one cell has the complete part and all requests go there. If the front, or one of the two cells, changes its leader during a move, look at step 3 where the part is, and ask for the move again if it is still in the old cell. A copy that is not needed is removed after 15 minutes, but only while the right one is there.
