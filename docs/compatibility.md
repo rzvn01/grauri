@@ -51,7 +51,7 @@ These requests get an error that names the feature:
 - `on_disk` for vectors keeps short codes in memory: 2 bits per dimension from 128 dimensions on, 4 from 64 on, otherwise 8. Collections made by version 0.11 or older keep 8 bits until it is set again, see [Technical notes](technical.md#vectors-on-disk). It has no effect on sparse vectors and multi-vectors.
 - When memory gets short, new data is refused with status 507, like for a full disk.
 - A request that only reads has 30 seconds. `timeout`, in the query of a REST request or in a gRPC message, makes that shorter but never longer. When the time is over, the answer is 408 (`DEADLINE_EXCEEDED` over gRPC).
-- When too many large answers are made at the same time, further ones wait for up to 10 seconds and then get 429 with `Retry-After` (`RESOURCE_EXHAUSTED` over gRPC). An answer that would be too large by itself gets 400.
+- When too many large answers are made at the same time, further ones wait for up to 10 seconds and then get 429 with `Retry-After` (`RESOURCE_EXHAUSTED` over gRPC). An answer that would be too large gets 400: one that needs more than a single request may have, or more than the memory that is left while no other large answer has a part of it.
 - `on_disk_payload` is `false` unless it is set; in Qdrant the default is `true`. The collection info reports what is used. `grauri copy` takes the setting over from the source. `payload.memory` is `cold` for files and `cached` for memory.
 - Term statistics for IDF leave deleted points out at once. Qdrant keeps counting them until it rebuilds a segment.
 - The tokenizer `multilingual` splits Chinese and Japanese into characters, while Qdrant finds words. A text filter can therefore match more points.

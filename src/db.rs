@@ -4304,11 +4304,8 @@ mod tests {
                 .collect();
             assert!(!gone.is_empty());
             gone.iter().for_each(|n| std::fs::remove_file(dir.path().join(n)).unwrap());
-            let failed = if all {
-                put(&db, &[4], 101).unwrap_err()
-            } else {
-                engine.tidy().unwrap_err().into()
-            };
+            let failed =
+                if all { put(&db, &[4], 101).unwrap_err() } else { engine.tidy().unwrap_err().into() };
             assert!(matches!(&failed, ApiError::Storage(Error::Io(_) | Error::Corrupt(_))), "{failed:?}");
             drop(engine);
             assert!(db.found_damage() && db.what_now().contains("`grauri copy` before any restart"));

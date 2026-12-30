@@ -78,14 +78,8 @@ impl Follower {
         let missing = || Error::Io("no leader has used this directory".into());
         let manifest = read_manifest(dir, None)?.ok_or_else(missing)?;
         let log = manifest.log.clone().ok_or_else(missing)?;
-        let mut f = Follower {
-            dir: dir.to_path_buf(),
-            manifest,
-            log,
-            offset: 0,
-            delta: Delta::new(),
-            found: 0,
-        };
+        let mut f =
+            Follower { dir: dir.to_path_buf(), manifest, log, offset: 0, delta: Delta::new(), found: 0 };
         f.read(None)?;
         merged(dir, &f.manifest.segments, &f.delta, &mut |k, v| match v {
             Some(v) => visit(k, v),

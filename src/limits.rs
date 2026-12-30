@@ -5,9 +5,10 @@ use crate::types::{ApiError, ApiResult};
 use axum::body::{Bytes, HttpBody};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -21,18 +22,30 @@ const ALL: usize = 256 << 20;
 /// may always go on.
 static FIRST: AtomicBool = AtomicBool::new(false);
 
-fn is_full(more: usize, first: &mut bool) -> bool {
+/// Counts so much more with all answers, also if there is no room for it. The error says whether
+/// others are in the way. `own` is what the same request has there.
+fn take(more: usize, first: &mut bool, own: &AtomicUsize) -> ApiResult<()> {
+    // Added here first and taken away last, so nobody takes the own part for that of others.
+    own.fetch_add(more, Ordering::SeqCst);
+    let all = USED.fetch_add(more, Ordering::SeqCst) + more;
+    let busy = || ApiError::Busy(BUSY.into());
     if memory::lacks(more) {
-        USED.fetch_add(more, Ordering::Relaxed);
-        return true;
+        // What others have comes back. Without them, the same request needs too much every time.
+        let others = all > own.load(Ordering::SeqCst);
+        return Err(if others { busy() } else { ApiError::BadRequest(SHORT.into()) });
     }
-    let full = USED.fetch_add(more, Ordering::Relaxed) + more > ALL;
-    if full && !*first {
+    if all > ALL && !*first {
         *first = !FIRST.swap(true, Ordering::Relaxed);
     }
-    full && !*first
+    if all > ALL && !*first {
+        return Err(busy());
+    }
+    Ok(())
 }
+
 const BUSY: &str = "too many large answers at the same time; try again in a moment";
+const SHORT: &str =
+    "the answer would be too large for the memory that is left; ask for fewer points at a time";
 /// Time for others to finish before a large answer is refused.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Small answers do not count together.
@@ -53,6 +66,8 @@ struct Work {
 
 thread_local! {
     static WORK: Cell<Option<Work>> = const { Cell::new(None) };
+    /// What the request of this thread has in `USED`, in all its threads.
+    static OWN: RefCell<Arc<AtomicUsize>> = RefCell::default();
 }
 
 /// Unwinds to `run`. Locks are released on the way.
@@ -63,6 +78,7 @@ pub struct Held {
     counted: usize,
     size: usize,
     first: bool,
+    own: Arc<AtomicUsize>,
 }
 
 impl Held {
@@ -72,19 +88,20 @@ impl Held {
     }
 
     /// Counts all of it, because the client may take its time.
-    pub fn whole(&mut self) -> Result<(), String> {
+    pub fn whole(&mut self) -> ApiResult<()> {
         let more = self.size.saturating_sub(self.counted);
         self.counted += more;
-        if more > 0 && is_full(more, &mut self.first) {
-            return Err(BUSY.into());
+        if more == 0 {
+            return Ok(());
         }
-        Ok(())
+        take(more, &mut self.first, &self.own)
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        USED.fetch_sub(self.counted, Ordering::Relaxed);
+        USED.fetch_sub(self.counted, Ordering::SeqCst);
+        self.own.fetch_sub(self.counted, Ordering::SeqCst);
         if self.first {
             FIRST.store(false, Ordering::Relaxed);
         }
@@ -106,10 +123,16 @@ pub fn at_most(limit: usize, bytes: usize) -> usize {
     limit.min(ONE / bytes + 1)
 }
 
-/// The same, but if only the memory of others is in the way, this waits until they are done and
-/// begins again. Nothing is held meanwhile: whoever waited with the lock of a collection would
-/// hold up its changes, and with them everybody else. A `time` that the request asked for is for
-/// all of it, waiting included.
+/// Whether the same request can go through a little later: others end, and memory that was freed
+/// is soon back at the system.
+fn passes(e: &ApiError) -> bool {
+    matches!(e, ApiError::Busy(_)) || matches!(e, ApiError::BadRequest(m) if m == SHORT)
+}
+
+/// Like `run`, but if only the memory is in the way, this waits until others are done and begins
+/// again. Nothing is held meanwhile: whoever waited with the lock of a collection would hold up
+/// its changes, and with them everybody else. A `time` that the request asked for is for all of
+/// it, waiting included. `f` is called once for a change, because that uses up what it was sent.
 pub fn run_patiently<T>(
     reads: bool,
     time: Option<Duration>,
@@ -119,16 +142,25 @@ pub fn run_patiently<T>(
     let end = begin + PATIENCE;
     let time = time.filter(|_| reads).map(|t| t.min(USUAL));
     let mut pause = Duration::from_millis(5);
+    let mut before = None;
     loop {
         let (done, held) = match time {
             Some(time) => within(begin + time, time, &mut f),
             None => run(reads, &mut f),
         };
-        let busy = matches!(&done, Err(ApiError::Busy(_)));
+        let e = match done {
+            Err(e) if reads && passes(&e) => e,
+            // Waiting took a part of the time, so this does not say that the request needs more.
+            Err(ApiError::Late(m)) if time.is_some() => {
+                return (Err(before.unwrap_or(ApiError::Late(m))), held);
+            }
+            done => return (done, held),
+        };
         let over = time.is_some_and(|t| begin.elapsed() + pause > t);
-        if !busy || over || Instant::now() + pause > end {
-            return (done, held);
+        if over || Instant::now() + pause > end {
+            return (Err(e), held);
         }
+        before = Some(e);
         drop(held);
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(200));
@@ -148,7 +180,7 @@ pub fn asked(args: &[(String, String)]) -> Result<Option<Duration>, String> {
 /// Runs `f` within the limits if it only reads. Changes always run to the end.
 pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     if !reads {
-        return (f(), Held { counted: 0, size: 0, first: false });
+        return (f(), Held { counted: 0, size: 0, first: false, own: Arc::default() });
     }
     run_for(USUAL, f)
 }
@@ -163,9 +195,12 @@ pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResul
 fn within<T>(until: Instant, time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     // This thread can be in the middle of another request that asks a part in this process.
     let outer = WORK.replace(Some(Work { until, time, ticks: 0, bytes: 0, held: 0, first: false }));
+    if outer.is_none() {
+        OWN.set(Arc::default());
+    }
     let done = catch_unwind(AssertUnwindSafe(f));
     let held = WORK.replace(outer).map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
-    let held = Held { counted: held.0, size: held.1, first: held.2 };
+    let held = Held { counted: held.0, size: held.1, first: held.2, own: OWN.with_borrow(Arc::clone) };
     match done {
         Ok(r) => (r, held),
         Err(e) => match e.downcast::<Stop>() {
@@ -187,6 +222,8 @@ fn late(time: Duration) -> ApiError {
 pub fn own(e: ApiError) -> ApiError {
     match (e, WORK.get()) {
         (ApiError::Late(_), Some(w)) => late(w.time),
+        // This is how version 0.16.0 and older ones say it.
+        (ApiError::BadRequest(m), _) if m == BUSY => ApiError::Busy(m),
         (e, _) => e,
     }
 }
@@ -214,13 +251,15 @@ pub fn left() -> Option<Duration> {
 /// Calls `f` with every number below `n` at the same time, for work that mostly waits. What it
 /// needs counts for the request of this thread, and if one of them is stopped, all are.
 pub fn beside<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let outer = WORK.get();
+    let (outer, own) = (WORK.get(), OWN.with_borrow(Arc::clone));
     let one = |i: usize| {
+        OWN.set(own.clone());
         let before = WORK.replace(outer.map(|w| Work { ticks: 0, bytes: 0, held: 0, first: false, ..w }));
         let done = catch_unwind(AssertUnwindSafe(|| f(i)));
         let w = WORK.replace(before);
         // The thread of the request counts it from here on.
-        w.iter().for_each(|w| drop(Held { counted: w.held, size: 0, first: w.first }));
+        let held = |w: &Work| Held { counted: w.held, size: 0, first: w.first, own: own.clone() };
+        w.iter().for_each(|w| drop(held(w)));
         (done, w.map_or(0, |w| w.bytes))
     };
     let slots: Vec<Mutex<Option<_>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -378,10 +417,10 @@ pub fn spend(bytes: usize) {
             let more = w.bytes - w.held;
             w.held = w.bytes;
             cell.set(Some(w));
-            let full = is_full(more, &mut w.first);
+            let room = OWN.with_borrow(|own| take(more, &mut w.first, own));
             cell.set(Some(w));
-            if full {
-                fail(ApiError::Busy(BUSY.into()));
+            if let Err(e) = room {
+                fail(e);
             }
         }
         cell.set(Some(w));
@@ -393,13 +432,14 @@ pub fn spend(bytes: usize) {
 /// value is dropped.
 pub fn borrow(bytes: usize) -> Option<Held> {
     let mut w = WORK.get().filter(|_| bytes >= 1 << 20)?;
-    let full = is_full(bytes, &mut w.first);
+    let own = OWN.with_borrow(Arc::clone);
+    let room = take(bytes, &mut w.first, &own);
     // The right to go on belongs to the whole answer.
     WORK.set(Some(w));
-    let held = Held { counted: bytes, size: bytes, first: false };
-    if full {
+    let held = Held { counted: bytes, size: bytes, first: false, own };
+    if let Err(e) = room {
         drop(held);
-        fail(ApiError::Busy(BUSY.into()));
+        fail(e);
     }
     Some(held)
 }
@@ -689,6 +729,125 @@ mod tests {
         });
         assert!(matches!(r.unwrap(), Err(ApiError::Busy(m)) if m == BUSY));
         drop(held);
+    }
+
+    /// Waiting helps only if somebody else gives memory back.
+    #[test]
+    fn short_memory_is_no_busy_server_without_others() {
+        let _alone = ALONE.lock();
+        let mb = |n: usize| n << 20;
+        // The threads are used again by other tests.
+        struct Pretended;
+        impl Drop for Pretended {
+            fn drop(&mut self) {
+                memory::tests::PRETENDED.set(None);
+            }
+        }
+        let nearly_full = || {
+            memory::tests::PRETENDED.set(Some((mb(500), mb(512))));
+            Pretended
+        };
+        let large = |parts: usize| {
+            move || {
+                beside(parts, |_| {
+                    let _question = borrow(mb(2));
+                    let _pretended = nearly_full();
+                    (0..100 / parts).for_each(|_| spend(mb(1)));
+                });
+                Ok(())
+            }
+        };
+        let short = |r: &ApiResult<()>| matches!(r, Err(ApiError::BadRequest(m)) if m == SHORT);
+        let busy = |r: &ApiResult<()>| matches!(r, Err(ApiError::Busy(m)) if m == BUSY);
+        // Another test can have something for a moment.
+        let becomes = |right: &dyn Fn(&ApiResult<()>) -> bool, ask: &mut dyn FnMut() -> ApiResult<()>| {
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut r = ask();
+            while !right(&r) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+                r = ask();
+            }
+            assert!(right(&r), "{r:?}");
+        };
+        let time = Some(Duration::from_millis(300));
+        // What a request does in several threads is its own.
+        for parts in [1, 4] {
+            becomes(&short, &mut || run(true, large(parts)).0);
+            becomes(&short, &mut || run_patiently(true, time, large(parts)).0);
+            // So is a part that this process has itself.
+            becomes(&short, &mut || {
+                let whole = || {
+                    let _kept = borrow(mb(3));
+                    run(true, large(parts)).0
+                };
+                run(true, whole).0
+            });
+        }
+        becomes(&short, &mut || {
+            let _pretended = nearly_full();
+            let ask = || {
+                drop(borrow(mb(2)));
+                Ok(())
+            };
+            run(true, ask).0
+        });
+        // Somebody else has an answer that is still being sent.
+        let answer = || {
+            spend(mb(5));
+            Ok(())
+        };
+        let ((_, mut held), (_, other)) = (run(true, answer), run(true, answer));
+        for parts in [1, 4] {
+            becomes(&busy, &mut || run_patiently(true, time, large(parts)).0);
+        }
+        // The rest of an answer is counted at its end, with the same words.
+        let mut end = || {
+            let _pretended = nearly_full();
+            held.size += mb(1);
+            held.whole()
+        };
+        assert!(busy(&end()));
+        drop(other);
+        becomes(&short, &mut end);
+        drop(held);
+        assert_eq!(OWN.with_borrow(|own| own.load(Ordering::SeqCst)), 0);
+    }
+
+    /// What a change was sent is used up by the first try.
+    #[test]
+    fn a_change_is_never_begun_again() {
+        let mut calls = 0;
+        let (r, _held) = run_patiently(false, None, || -> ApiResult<()> {
+            calls += 1;
+            Err(ApiError::Busy(BUSY.into()))
+        });
+        assert!(matches!(r, Err(ApiError::Busy(_))) && calls == 1, "{calls} calls");
+    }
+
+    #[test]
+    fn waiting_is_not_taken_for_a_slow_request() {
+        let mut calls = 0;
+        let (r, _held) = run_patiently(true, Some(Duration::from_secs(1)), || -> ApiResult<()> {
+            calls += 1;
+            if calls < 3 {
+                std::thread::sleep(Duration::from_millis(300));
+                return Err(ApiError::Busy(BUSY.into()));
+            }
+            loop {
+                tick(1000);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert!(matches!(&r, Err(ApiError::Busy(m)) if m == BUSY), "{r:?}");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_busy_cell_is_understood_in_both_versions() {
+        for e in [ApiError::Busy(BUSY.into()), ApiError::BadRequest(BUSY.into())] {
+            assert!(matches!(own(e), ApiError::Busy(m) if m == BUSY));
+        }
+        assert!(matches!(own(ApiError::BadRequest(SHORT.into())), ApiError::BadRequest(m) if m == SHORT));
     }
 
     #[test]

@@ -237,7 +237,7 @@ pub struct Listed {
     exact: bool,
     /// So few pass that a search should not compare the others on its way.
     rare: bool,
-    /// How many slots of the mask there are for each that passes, estimated.
+    /// How many slots of the mask there are for each that the indexes do not reject, estimated.
     wide: f64,
 }
 
@@ -1189,11 +1189,16 @@ impl Inner {
         let rare = share < 0.3;
         let lists = if rare && lists.is_none() { self.lists(f, total / 2) } else { lists };
         let listed = lists.map(|l| {
-            let size = l.iter().map(|l| l.len()).sum::<usize>();
+            let size = l.iter().map(|l| l.len()).sum();
             // The test may have made the same mask.
             let ready = test.plans.iter().find_map(|p| p.mask(size)).cloned();
             let mask = ready.unwrap_or_else(|| Arc::new(Mask::new(total, &l)));
-            let wide = (size as f64 / total as f64 / share).max(1.0);
+            let mut wide = 1.0;
+            if rare && exact.is_none() && !rights::active() {
+                let some: Vec<u32> = self.sample().into_iter().filter(|s| mask.has(*s)).collect();
+                let left = some.iter().filter(|s| self.known(**s, &test) != Some(false)).count();
+                wide = some.len().max(1) as f64 / left.max(1) as f64;
+            }
             Listed { mask, exact: exact.is_some(), rare, wide }
         });
         Allowed::Check(Some(test), without, listed)
@@ -3038,6 +3043,31 @@ mod tests {
         assert_eq!(price(0, 0), (3000 * (400 - 104), 3000 * 400));
         assert_eq!(price(4, 0), (0, 3000 * 54));
         assert_eq!(price(8, 16).0, Hnsw::estimate(16, 3000));
+    }
+
+    /// Nodes that the indexes reject are no steps for a search, so it looks further. Others are.
+    #[test]
+    fn a_search_looks_further_if_the_indexes_reject() {
+        let mut c = Inner::new(&BTreeMap::new(), &BTreeMap::new());
+        for f in ["n", "x"] {
+            c.set_schema(f, Some(Field::new(&json!("integer")).unwrap()));
+        }
+        for i in 0..60_000 {
+            let payload = serde_json::from_value(json!({"n": i % 5, "x": i % 4, "m": i % 4})).unwrap();
+            c.apply(Change::Put(Point { id: PointId::Num(i), payload, vectors: Vec::new() }));
+        }
+        let wide = |key: &str| {
+            let value = json!({"key": "n", "match": {"value": 3}});
+            let sent = json!({"must": [value, {"key": key, "range": {"lt": 2}}]});
+            let (f, none) = (Filter::parse(Some(&sent)).unwrap().unwrap(), HashSet::new());
+            let filters = [&f];
+            let allowed = c.allowed(Some(&filters), &none, None);
+            let Allowed::Check(_, _, Some(l)) = &allowed else { panic!("{sent}") };
+            assert!(l.rare && !l.exact, "{sent}");
+            l.wide
+        };
+        assert!((1.6..2.5).contains(&wide("x")), "{}", wide("x"));
+        assert_eq!(wide("m"), 1.0);
     }
 
     /// A filter can have very many conditions, so the clock is also looked at while the indexes

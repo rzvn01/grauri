@@ -892,9 +892,8 @@ impl Backup {
             full += usize::from(holds == Holds::Points);
         }
         let in_use = self.in_use.lock().clone();
-        let too_old = |n: &&String| {
-            time_of(n).is_some_and(|t| t < limit) && !in_use.contains(n) && !kept.contains(n)
-        };
+        let too_old =
+            |n: &&String| time_of(n).is_some_and(|t| t < limit) && !in_use.contains(n) && !kept.contains(n);
         let gone: Vec<String> = names.iter().filter(too_old).cloned().collect();
         for n in &gone {
             self.s3.delete(&format!("backups/{n}.json")).await?;

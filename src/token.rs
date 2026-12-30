@@ -3,6 +3,7 @@ use crate::access::only_reads;
 use crate::accounts::Role;
 use crate::db::Db;
 use crate::filter::Filter;
+use crate::limits;
 use crate::rights::{self, Documents, Rules};
 use crate::snapshot;
 use crate::types::{ApiError, ApiResult};
@@ -231,7 +232,7 @@ impl Token {
                     let m = "a token that depends on a collection in several cells does not allow snapshots and metrics";
                     return Err(ApiError::Forbidden(m.into()));
                 }
-            } else if crate::limits::run_for(crate::limits::USUAL, || {
+            } else if limits::run_for(limits::left().unwrap_or(limits::USUAL), || {
                 Ok(c.read().scan(None, Some(&[filter]), 0, 1).is_empty())
             })
             .0?
@@ -382,13 +383,13 @@ mod tests {
             });
             begins.recv().unwrap();
             let who = depends(1);
-            let check = who.admits(&db, "GET", &path);
+            let check = who.admits(&db, "GET", &path, limits::USUAL);
             tokio::pin!(check);
             let early = tokio::time::timeout(Duration::from_millis(200), &mut check).await;
             assert!(early.is_err(), "the check kept the thread that answers requests");
             assert!(check.await.is_ok());
             change.join().unwrap();
-            let missing = depends(2).admits(&db, "GET", &path).await;
+            let missing = depends(2).admits(&db, "GET", &path, limits::USUAL).await;
             assert!(matches!(missing, Err(ApiError::Unauthorized(_))), "{missing:?}");
         });
     }

@@ -1,6 +1,7 @@
 //! API keys and encrypted connections.
 use crate::accounts::{self, same, Accounts, Person};
 use crate::db::Db;
+use crate::limits;
 use crate::token::{self, Token};
 use crate::types::{ApiError, ApiResult};
 use std::future::Future;
@@ -127,11 +128,11 @@ impl Access {
 
     /// `allow` without a body, for the threads that also accept connections. A check that
     /// looks for a point runs on a thread that may wait.
-    pub async fn admits(&self, db: &Arc<Db>, method: &str, path: &[String]) -> ApiResult<()> {
-        fn check(who: &Access, db: &Db, method: &str, path: &[String]) -> ApiResult<()> {
+    pub async fn admits(&self, db: &Arc<Db>, method: &str, path: &[String], most: Duration) -> ApiResult<()> {
+        let check = move |who: &Access, db: &Db, method: &str, path: &[String]| {
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
-            who.allow(db, method, &path, &serde_json::Value::Null).map(|_| ())
-        }
+            limits::run_for(most, || who.allow(db, method, &path, &serde_json::Value::Null).map(drop)).0
+        };
         let Some(turn) = self.turn().await else { return check(self, db, method, path) };
         let (who, db, method, path) = (self.clone(), db.clone(), method.to_string(), path.to_vec());
         let done = tokio::task::spawn_blocking(move || {

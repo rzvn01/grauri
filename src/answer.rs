@@ -1,7 +1,7 @@
 //! Sends large answers. The text is made part by part while the client reads it, and the
 //! answer counts as used memory until its end, however slow the client is.
 use crate::limits::Held;
-use crate::types::ApiError;
+use crate::types::{ApiError, ApiResult};
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -186,7 +186,7 @@ pub fn keep(body: Body, held: Vec<Held>) -> Body {
 }
 
 /// The body for an answer of a request, or why there is no room for it.
-pub fn body(v: Value, mut held: Held) -> Result<Body, String> {
+pub fn body(v: Value, mut held: Held) -> ApiResult<Body> {
     if held.size() < LARGE {
         return Ok(v.to_string().into());
     }
@@ -195,10 +195,7 @@ pub fn body(v: Value, mut held: Held) -> Result<Body, String> {
 }
 
 /// The same for gRPC, where the answer is one message that exists already.
-pub fn message(
-    answer: axum::response::Response,
-    mut held: Vec<Held>,
-) -> Result<axum::response::Response, String> {
+pub fn message(answer: Response, mut held: Vec<Held>) -> ApiResult<Response> {
     held.retain(|h| h.size() >= LARGE);
     if held.is_empty() {
         return Ok(answer);
@@ -230,7 +227,6 @@ pub fn limited(e: &ApiError, time: f64) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ApiResult;
     use serde_json::json;
 
     /// The limits of the server are no mistake of the request, and the status says so.

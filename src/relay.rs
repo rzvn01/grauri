@@ -94,7 +94,7 @@ impl Relay {
             // These check for themselves.
             return false;
         }
-        who.admits(&self.db, method, &parts).await.is_err()
+        who.admits(&self.db, method, &parts, crate::limits::USUAL).await.is_err()
     }
 
     fn reads(&self, r: &Request) -> bool {

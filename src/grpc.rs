@@ -47,6 +47,15 @@ fn busy(why: String) -> Status {
     s
 }
 
+/// The status if there is no memory for an answer that is ready.
+fn no_room(e: ApiError) -> Status {
+    match e {
+        ApiError::Busy(why) => busy(why),
+        ApiError::BadRequest(why) => Status::invalid_argument(why),
+        e => Status::internal(format!("{e:?}")),
+    }
+}
+
 /// Whether a request may be carried out a second time if nobody knows about the first time: it
 /// has to name its points. See `Update::repeats`.
 pub fn repeats(path: &str, body: &[u8]) -> bool {
@@ -1801,7 +1810,7 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
                     };
                     match NEED.scope(need, MADE.scope(Default::default(), WHO.scope(who, run))).await {
                         Ok(answer) => answer,
-                        Err(why) => return busy(why).into_http(),
+                        Err(e) => return no_room(e).into_http(),
                     }
                 }
             };
