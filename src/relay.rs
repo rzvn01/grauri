@@ -34,6 +34,8 @@ pub const NEWEST: &str = "consistency";
 /// Log position after a write.
 const AT: &str = "x-grauri-at";
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Time for the body of a sign-in, as where the password is checked.
+const SIGN_IN: Duration = Duration::from_secs(10);
 
 type HttpClient = Client<Connector, Body>;
 
@@ -184,7 +186,14 @@ impl Relay {
         };
         let (mut head, body) = r.into_parts();
         let small = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
-        let (body, _held) = match crate::limits::collect(body, limit, small).await {
+        let collected = crate::limits::collect(body, limit, small);
+        let collected = match sign_in {
+            true => tokio::time::timeout(SIGN_IN, collected).await.unwrap_or_else(|_| {
+                Err(Refused::TooLarge("the request is too large or too slow".into()))
+            }),
+            false => collected.await,
+        };
+        let (body, _held) = match collected {
             Ok(b) => b,
             Err(why) => return self.not_taken(why),
         };

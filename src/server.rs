@@ -22,6 +22,13 @@ const FIRST: Duration = Duration::from_secs(20);
 /// Time for the headers of a request, also counted while a connection is idle.
 const HEADERS: Duration = Duration::from_secs(75);
 const MOST: usize = 10_000;
+/// Bytes that a connection of HTTP/1 keeps until the head of a request is complete. A token for
+/// hundreds of collections fits, and a longer head is refused. Bodies pass in pieces.
+const HEAD: usize = 64 << 10;
+/// Requests that a connection of HTTP/2 may have open at once. More of them wait at the client.
+const STREAMS: u32 = 200;
+/// Bytes of the headers of one of them. A token for about two hundred collections fits.
+const HEADERS_2: u32 = 16 << 10;
 /// The next part of a request has to arrive in this time, and all of it in the other. Pods of a
 /// group send each other everything they have, which takes as long as it takes.
 const PART: Duration = Duration::from_secs(30);
@@ -168,9 +175,11 @@ where
     let guests = Guests::default();
     let open = GracefulShutdown::new();
     let mut builder = Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADERS);
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADERS).max_buf_size(HEAD);
     let alive = Duration::from_secs(30);
-    builder.http2().timer(TokioTimer::new()).keep_alive_interval(alive).keep_alive_timeout(alive);
+    let http2 = &mut builder.http2();
+    http2.timer(TokioTimer::new()).keep_alive_interval(alive).keep_alive_timeout(alive);
+    http2.max_concurrent_streams(STREAMS).max_header_list_size(HEADERS_2);
     tokio::pin!(stop);
     loop {
         // Without a free slot, new connections wait in the queue of the system.

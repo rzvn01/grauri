@@ -57,7 +57,7 @@ token = jwt.encode({
 | `exp` | End of validity in seconds since 1970. Without it, the token does not expire |
 | `value_exists` | `{"collection": "users", "matches": [{"key": "name", "value": "ana"}]}`: the token is valid as long as a point with these values exists. Delete the point to withdraw the token |
 
-A new API key makes all tokens invalid. Use a long random key: whoever has a token can try to guess a short one. Creating, changing and deleting collections, aliases and backups needs `"m"`.
+A new API key makes all tokens invalid. Use a long random key: whoever has a token can try to guess a short one. Creating, changing and deleting collections, aliases and backups needs `"m"`. A token has to fit into the head of a request: 64 KB over HTTP/1, 16 KB over HTTP/2, which gRPC always uses.
 
 ## Only some documents of a collection
 
