@@ -394,7 +394,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 | `tests/compat/slow_clients.py` | Clients that ask for large answers over gRPC and read nothing |
 | `tests/cells/faults.py` | Collections in several cells: leaders are killed or frozen, a cell is away, changes arrive late, collections are made and deleted meanwhile. No acknowledged write may be missing, and nothing that was deleted may come back |
 | `tests/cells/life.py` | Wrong lists of cells, a setting that takes long, a new certificate, and a backup of all cells restored into new servers |
-| `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, and no server may show an older value after a newer one |
+| `tests/group/faults.py` | Three servers with their own volumes: kill, freeze, cut off, stop, remove a volume, two failures at once, and a crash at each step of writing. No acknowledged write may be missing, no server may show an older value after a newer one, and the last of three still answers searches |
 | `tests/compat/zoo.py` | Models of nine kinds give the same vectors as the official libraries |
 | `tests/compat/company.py` | Sign-in through a provider that also cheats |
 | `tests/compat/versions.py` | Two versions take turns on the same data, alone and as leader and standby |
