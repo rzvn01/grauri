@@ -193,9 +193,9 @@ impl Relay {
         let small = only_reads_grpc(head.uri.path()) && self.grpc || limit <= READ_LIMIT;
         let collected = crate::limits::collect(body, limit, small);
         let collected = match sign_in {
-            true => tokio::time::timeout(SIGN_IN, collected).await.unwrap_or_else(|_| {
-                Err(Refused::TooLarge("the request is too large or too slow".into()))
-            }),
+            true => tokio::time::timeout(SIGN_IN, collected)
+                .await
+                .unwrap_or_else(|_| Err(Refused::TooLarge("the request is too large or too slow".into()))),
             false => collected.await,
         };
         let (body, _held) = match collected {
