@@ -813,6 +813,21 @@ impl Inner {
         self.payloads.expect(slots.map(|s| self.place(s)));
     }
 
+    /// Whether payloads or vectors are read from files.
+    pub fn in_files(&self) -> bool {
+        self.payloads.any_in_files() || self.dense.values().any(Column::in_file)
+    }
+
+    /// These whole points are read soon. What is in files is asked for at once, so that slow
+    /// storage is waited for only once.
+    pub fn expect_points(&self, slots: &[u32]) {
+        self.expect(slots.iter().copied());
+        for d in self.dense.values().filter(|d| d.in_file()) {
+            let there: Vec<u32> = slots.iter().copied().filter(|s| d.present[*s as usize]).collect();
+            d.few(&there, |_, _| {});
+        }
+    }
+
     /// Payloads go to files in this directory, or stay in memory.
     pub fn keep_payloads(&mut self, cache: Option<PathBuf>) {
         self.payloads.keep_in(cache);

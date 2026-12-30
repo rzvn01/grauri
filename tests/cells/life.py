@@ -345,8 +345,15 @@ def writers():
     done = {i: [(0, 0, 0)] for i in range(n)}
     put = lambda ids, v: ok(A, "PUT", "/collections/w/points?wait=true", {"points": [{"id": i, "vector": [v, i], "payload": {"v": v}} for i in ids]})
     [put(range(at, at + 1000), 0) for at in range(0, n, 1000)]
+    failed = []
 
     def work(me):
+        try:
+            change(me)
+        except Exception as e:
+            failed.append(f"{me}: {e!r}")
+
+    def change(me):
         r, v = random.Random(me), 0
         while not end.is_set():
             v += 1
@@ -366,7 +373,10 @@ def writers():
         begin = time.monotonic()
         name = ok(A, "POST", "/collections/w/snapshots")["name"]
         made.append((begin, time.monotonic(), name))
+    # No write was refused or got lost because of a snapshot.
+    assert not failed and all(t.is_alive() for t in clients), failed
     end.set(), [t.join() for t in clients]
+    assert not failed, failed
     meanwhile = missing = changed = 0
     for begin, now, name in made:
         assert upload(ALONE, file(A, "GET", f"/collections/w/snapshots/{name}")[1], "w")[0] == 200

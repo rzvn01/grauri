@@ -126,6 +126,19 @@ impl<W: Write> Write for Careful<'_, W> {
     }
 }
 
+/// A file that is being written. What is left of it goes away, also after a panic.
+struct Unfinished(PathBuf);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        // Once it is complete, it has another name.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// How often a snapshot of everything begins if collections go away meanwhile.
+const TRIES: usize = 3;
+
 pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     if let Some(c) = collection {
         db.get(c)?;
@@ -137,19 +150,25 @@ pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     fs::create_dir_all(&dir).map_err(io)?;
     let time = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f");
     let to = dir.join(format!("{}-{time}.snapshot", collection.unwrap_or("full-snapshot")));
-    let tmp = to.with_extension("partial");
+    let Unfinished(tmp) = &Unfinished(to.with_extension("partial"));
     let write = || {
-        let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(&tmp).map_err(io)?);
+        let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(tmp).map_err(io)?);
         db.export(collection, &mut Careful { to: &mut f, db, since: 0 })?;
         f.flush().map_err(io)?;
         f.get_ref().sync_all().map_err(io)?;
-        fs::rename(&tmp, &to).map_err(io)?;
+        fs::rename(tmp, &to).map_err(io)?;
         fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(io)?;
         describe(&to).map_err(io)
     };
-    write().inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    for _ in 1..TRIES {
+        match write() {
+            // A collection with parts in several cells was deleted or replaced before it was read.
+            // The file begins with the names of all collections, so it is written again.
+            Err(ApiError::NotFound(_)) if collection.is_none() => {}
+            done => return done,
+        }
+    }
+    write()
 }
 
 pub fn list(db: &Db, collection: Option<&str>) -> ApiResult<Value> {

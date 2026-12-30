@@ -423,6 +423,10 @@ fn check_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// How long a snapshot waits for another one of the same collection in several cells, or for a
+/// change of its settings.
+const TURN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+
 /// The answer to a snapshot if its collection was gone before all parts were read.
 fn replaced(name: &str) -> ApiError {
     ApiError::NotFound(format!(
@@ -2733,7 +2737,12 @@ impl Db {
         let placed = c.placed.as_ref().expect("the caller has looked");
         let cells = placed.link(self.cells.get())?;
         // The settings stay the same until the last point is written, so that all points fit them.
-        let _one = placed.settings.lock();
+        // Whoever waits for that keeps one of the permits for changes, so nobody waits for long.
+        let _one = placed.settings.try_lock_for(TURN).ok_or_else(|| {
+            ApiError::Conflict(format!(
+                "another snapshot of `{name}` or a change of its settings is running. Try again when it is done"
+            ))
+        })?;
         let mut meta: Value = read_json(&c.meta()).expect("it was just written");
         // Where the parts are says nothing to others, and the parts give all vectors by their
         // present names.
@@ -2888,6 +2897,9 @@ impl Db {
                 let parts = n.min(parts::MOST as u64) as usize;
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 meta["placed"] = Placed::new(id, cells.choose(parts)).json();
+                if n != parts as u64 {
+                    meta["config"]["shard_number"] = json!(parts);
+                }
                 // As in the new parts.
                 meta["small"] = json!(true);
             }
@@ -3392,14 +3404,83 @@ mod tests {
         let mut settings: Value = serde_json::from_slice(&settings).unwrap();
         assert!(settings["placed"].is_null());
         settings["placed"] = db.find("c").unwrap().placed.as_ref().unwrap().json();
-        let mut forged = Vec::new();
-        frame::encode(&mut forged, kind, &serde_json::to_vec(&settings).unwrap()).unwrap();
-        forged.extend(rest);
+        let forged = |settings: &Value| {
+            let mut raw = Vec::new();
+            frame::encode(&mut raw, kind, &serde_json::to_vec(settings).unwrap()).unwrap();
+            raw.extend(rest);
+            raw
+        };
         let count = |name: &str| db.find(name).unwrap().read().count(None);
-        db.import(Some("x"), false, &mut &forged[..]).unwrap();
+        db.import(Some("x"), false, &mut &forged(&settings)[..]).unwrap();
         assert_eq!((count("x"), db.parts_held()), (50, 6));
         assert!(db.delete("x").unwrap());
         assert_eq!((count("c"), db.parts_held()), (50, 3));
+        // If the file asks for more parts than there can be, the settings say how many there are.
+        settings["config"]["shard_number"] = json!(64);
+        db.import(Some("y"), false, &mut &forged(&settings)[..]).unwrap();
+        let y = db.find("y").unwrap();
+        let meta: Value = read_json(&y.meta()).unwrap();
+        assert_eq!((count("y"), y.placed.as_ref().unwrap().cells.len()), (50, parts::MOST));
+        assert_eq!(meta["config"]["shard_number"], json!(parts::MOST));
+    }
+
+    /// Changes of a part wait while a page for a snapshot is read, so one from files is short.
+    #[test]
+    fn pages_from_files_are_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let _ = db.cells.set(Cells::here(&db, 2));
+        db.create("c", json!({"vectors": {}, "shard_number": 2, "on_disk_payload": true})).unwrap();
+        let fill = json!({"fill": "x".repeat(1000)});
+        let payload = fill.as_object().unwrap();
+        let point = |n| Point { id: PointId::Num(n), payload: payload.clone(), vectors: Vec::new() };
+        let points = (0..1500).map(point).collect();
+        db.update("c", Update::Upsert { points, mode: Mode::Upsert, only: None }).unwrap();
+        let placed = db.find("c").unwrap().placed.clone().unwrap();
+        let (cells, mut found) = (db.cells.get().unwrap(), Vec::new());
+        for i in 0..2 {
+            let part = db.hidden(&placed.name(i)).unwrap();
+            payloads(&part.parts[0]);
+            assert!(part.parts[0].read().in_files());
+            let mut after = None;
+            loop {
+                let rows = cells.rows(&placed, i, after, 1000).unwrap();
+                assert!(rows.len() <= 200, "{}", rows.len());
+                let Some((last, _)) = rows.last() else { break };
+                after = Some(*last);
+                found.extend(rows.into_iter().map(|r| r.0));
+            }
+        }
+        found.sort_unstable();
+        assert!(found == (0..1500).map(PointId::Num).collect::<Vec<_>>());
+    }
+
+    /// A second snapshot of a collection in parts does not wait for ever, and one of everything
+    /// is complete also if such a collection goes away before it is read.
+    #[test]
+    fn a_snapshot_waits_for_its_turn_and_begins_again() {
+        let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+        let [db, other] = [0, 1].map(|i| Db::open(dirs[i].path()).unwrap());
+        let _ = db.cells.set(Cells::here(&db, 3));
+        db.create("c", json!({"vectors": {}, "shard_number": 3})).unwrap();
+        db.create("one", json!({"vectors": {}, "shard_number": 1})).unwrap();
+        let placed = db.find("c").unwrap().placed.clone().unwrap();
+        let held = placed.settings.lock();
+        let late = db.export(Some("c"), &mut std::io::sink());
+        assert!(matches!(late, Err(ApiError::Conflict(m)) if m.contains("`c`")));
+        let files = || std::fs::read_dir(&db.snapshots).into_iter().flatten().flatten().count();
+        let made = std::thread::scope(|s| {
+            let made = s.spawn(|| crate::snapshot::create(&db, None));
+            until("the file has begun", || files() > 0);
+            // By now, it waits for the collection.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(db.delete("c").unwrap());
+            drop(held);
+            made.join().unwrap().unwrap()
+        });
+        assert_eq!(files(), 1, "nothing is left of the first try");
+        let raw = std::fs::read(db.snapshots.join(made["name"].as_str().unwrap())).unwrap();
+        assert_eq!(other.import(None, false, &mut &raw[..]).unwrap(), ["one"]);
     }
 
     fn until(what: &str, done: impl Fn() -> bool) {
