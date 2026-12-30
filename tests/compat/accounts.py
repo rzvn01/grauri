@@ -74,7 +74,9 @@ rules = [("GET", "/collections/a", None,                         200, 200, 200, 
          ("GET", "/keys", None,                                  200, 403, 403, 403, 403), ("POST", "/keys", {"name": "x", "role": "reader"},      200, 403, 403, 403, 403),
          ("PATCH", "/keys/none", {"name": "x"},                  404, 403, 403, 403, 403), ("POST", "/backups/restore/preview", {},            400, 403, 403, 403, 403),
          ("DELETE", "/keys/none", None,                          404, 403, 403, 403, 403), ("PUT", "/snapshots/recover", {"location": "file:///x"}, 404, 403, 403, 403, 403),
-         ("GET", "/snapshots", None,                             200, 200, 403, 200, 403), ("GET", "/info", None,                                  200, 200, 200, 200, 200)]
+         ("GET", "/snapshots", None,                             200, 200, 403, 200, 403), ("GET", "/info", None,                                  200, 200, 200, 200, 200),
+         ("GET", "/cluster", None,                               200, 200, 200, 200, 200), ("GET", "/telemetry", None,                             200, 200, 200, 200, 200),
+         ("GET", "/issues", None,                                200, 200, 200, 200, 200), ("GET", "/collections", None,                           200, 200, 200, 200, 200)]
 for method, path, body, *codes in rules:
     for (name, cookie), want in zip(people.items(), codes):
         got = send(method, path, body, cookie=cookie)[0]

@@ -260,7 +260,9 @@ impl Token {
             }
             // Version and names of models, for the dashboard.
             ("GET", ["info"]) => return Ok(None),
-            ("GET", ["collections"] | ["aliases"]) => {
+            // The same for every key.
+            ("GET", ["cluster" | "issues"]) => return Ok(None),
+            ("GET", ["collections" | "aliases" | "telemetry"]) => {
                 return Ok(Some(names.keys().map(String::as_str).collect()));
             }
             ("GET", ["collections", c, "snapshots", ..]) => {

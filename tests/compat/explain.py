@@ -218,7 +218,7 @@ done("rights and mistakes")
 # --- Limits. ---
 begin = time.time()
 s, r = ask("exact", {**Q, "id": 5, "filter": {"must": [{"is_empty": {"key": "zz"}}] * 200000}}, READ)
-assert s == 400 and b"seconds" in r and time.time() - begin < 45, (s, r[:200])
+assert s == 408 and b"seconds" in r and time.time() - begin < 45, (s, r[:200])
 s, r = ask("exact", {**Q, "id": 5, "filter": {"must": [bad] * 20000}}, READ)
 assert s == 200 and len(json.loads(r)["result"]["failed"]) == 100 and len(r) < 50000, (s, r[:200])
 long = {"key": "n", "match": {"any": list(range(10**6, 10**6 + 5000))}}

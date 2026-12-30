@@ -3,6 +3,7 @@
 the answers. usage: compare.py <reference url> <grauri url>
 GRAURI_API_KEY is sent to the second one."""
 import uuid
+import requests
 from common import *
 
 N = 1500
@@ -64,6 +65,8 @@ filters = {
     "empty": F(must=[m.IsEmptyCondition(is_empty=m.PayloadField(key="note"))]),
     "empty tags": F(must=[m.IsEmptyCondition(is_empty=m.PayloadField(key="tags"))]),
     "null": F(must=[m.IsNullCondition(is_null=m.PayloadField(key="note"))]),
+    "empty as true": F(must=[fc("tags", is_empty=True)]), "empty as false": F(must=[fc("tags", is_empty=False)]),
+    "null as true": F(must=[fc("note", is_null=True)]), "null as false": F(must=[fc("note", is_null=False)]),
     "ids": F(must=[m.HasIdCondition(has_id=[1, 2, 3, 99999])]),
     "has vector": F(must=[m.HasVectorCondition(has_vector="small")]),
     "box": F(must=[fc("where", geo_bounding_box=m.GeoBoundingBox(top_left=m.GeoPoint(lat=52, lon=8), bottom_right=m.GeoPoint(lat=47, lon=20)))]),
@@ -265,6 +268,47 @@ for k in range(5):
     same(f"recommend sparse {k}", lambda c: c.query_points("docs", query=m.RecommendQuery(recommend=m.RecommendInput(strategy="sum_scores", positive=[1, 2])), using="raw", limit=10))
 for c in (A, B):
     c.delete_collection("multi")
+
+
+def rest(c, method, path, body=None):
+    """For requests that the client does not have, so always over REST."""
+    url, key = (sys.argv[1], None) if c is A else (sys.argv[2], os.environ.get("GRAURI_API_KEY"))
+    r = requests.request(method, url + path, json=body, headers={"api-key": key} if key else {}, timeout=60)
+    if not r.ok:
+        e = RuntimeError(r.text)
+        e.status_code = r.status_code
+        raise e
+    return r.json()["result"]
+
+
+hits = lambda groups: [(g["id"], [h["id"] for h in g["hits"]]) for g in groups["groups"]]
+for name, u in (("docs", "dense"), ("dot", None), ("man", None), ("eu", None)):
+    at = f"/collections/{name}/points"
+    near = {"positive": [1, 2], "negative": [3], "using": u, "limit": 8, "with_payload": True}
+    best = {**near, "strategy": "best_score", "filter": {"must": [{"key": "n", "range": {"lt": 300}}]}, "offset": 2}
+    pairs = [{"positive": 1, "negative": 2}, {"positive": 12, "negative": 22}]
+    target = {"target": 11, "context": pairs, "using": u, "limit": 8, "with_payload": True}
+    same(f"older recommend {name}", lambda c: rest(c, "POST", at + "/recommend", near))
+    same(f"older recommend batch {name}", lambda c: [ties(x) for x in rest(c, "POST", at + "/recommend/batch", {"searches": [near, best]})])
+    same(f"older recommend groups {name}", lambda c: hits(rest(c, "POST", at + "/recommend/groups", {**near, "group_by": "city" if u else "n", "limit": 3, "group_size": 2})))
+    same(f"older discover {name}", lambda c: rest(c, "POST", at + "/discover", target))
+    same(f"older discover batch {name}", lambda c: [ties(x) for x in rest(c, "POST", at + "/discover/batch", {"searches": [target, {**target, "limit": 3}]})])
+    same(f"older context {name}", lambda c: [round(p["score"], 3) for p in rest(c, "POST", at + "/discover", {"context": pairs, "using": u, "limit": 8})])
+for what, body in (("batch without searches", {}), ("batch of no objects", {"searches": [7]})):
+    same("error: recommend " + what, lambda c: rest(c, "POST", "/collections/docs/points/recommend/batch", body))
+    same("error: discover " + what, lambda c: rest(c, "POST", "/collections/docs/points/discover/batch", body))
+same("cluster", lambda c: rest(c, "GET", "/cluster"))
+# What Qdrant finds there depends on what was asked before.
+same("issues", lambda c: list(rest(c, "GET", "/issues")))
+telemetry = lambda t: (sorted({"name", "version", "startup"} & set(t["app"])), t["collections"]["number_of_collections"], (t.get("cluster") or {}).get("enabled", False))
+same("telemetry", lambda c: telemetry(rest(c, "GET", "/telemetry")))
+same("timeout", lambda c: rest(c, "POST", "/collections/docs/points/count?timeout=5", {}))
+same("error: timeout of zero", lambda c: rest(c, "POST", "/collections/docs/points/count?timeout=0", {}))
+off = m.StrictModeConfig(enabled=False)
+same("strict mode off", lambda c: (c.delete_collection("strict"), c.create_collection("strict", vectors_config=m.VectorParams(size=4, distance=D.DOT), strict_mode_config=off))[1])
+same("strict mode still off", lambda c: c.update_collection("strict", strict_mode_config=off))
+for c in (A, B):
+    c.delete_collection("strict")
 same("alias", lambda c: c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="docs", alias_name="live"))]))
 same("search alias", lambda c: c.query_points("live", query=v1, using="dense", limit=5))
 same("aliases", lambda c: c.get_aliases())

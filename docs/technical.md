@@ -237,7 +237,7 @@ Loading took two minutes in Grauri, with the index complete about five minutes a
 
 After a start, the first searches of a quantized collection are slower, because original vectors are read from the cache directory for the first time. A local disk for `GRAURI_CACHE` helps.
 
-Many searches with `exact` at the same time in quantized collections with long vectors can be refused with status 400: they read the originals from the cache directory, and all readers together may use 256 MB for that and for large answers. Try again in a moment, or send fewer at a time.
+Many searches with `exact` at the same time in quantized collections with long vectors can be refused with status 429 and `Retry-After` (`RESOURCE_EXHAUSTED` over gRPC): they read the originals from the cache directory, and all readers together may use 256 MB for that and for large answers. Try again in a moment, or send fewer at a time.
 
 The same 256 MB hold the lists of requests that go through very many points: groups by a field that has fewer values than `limit`, and searches with an offset over nearly all points. They need at least 12 bytes for each point, so about 21 of them fit at the same time with one million points, and 4 with five million.
 
@@ -384,7 +384,7 @@ Take a snapshot, then change the version. Data written by an older version is re
 
 | Test | What it checks |
 | --- | --- |
-| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`). More writes than threads at a storage that stands still (`tests/waiting.rs`). The last two use the ports 8500 to 8505, or six others from `ORDER_PORT` on. Servers whose storage fails or whose files are damaged while they run, and what a crash leaves behind (`tests/aftermath.rs`), with ports from 8710 to 8753 |
+| `cargo test` | Units, damaged and incomplete files, memory of large requests, reading while points change. Many clients that change the same points at the same time (`tests/order.rs`), also while leaders end or stand still at every step (`tests/leaders.rs`). More writes than threads at a storage that stands still (`tests/waiting.rs`). The last two use the ports 8500 to 8505, or six others from `ORDER_PORT` on. Servers whose storage fails or whose files are damaged while they run, and what a crash leaves behind (`tests/aftermath.rs`), with ports from 8710 to 8753. What clients are told when the server has too much to do or a request takes too long (`tests/limits.rs`) |
 | `src/bin/writes` | Speed of writes through the server for several numbers of clients, points and collections, also while others search, with two versions in turns. `GRAURI_SYNC_DELAY_MS` makes each sync of a server so much slower, as on a remote storage |
 | `tests/nfs/setup.sh` | Sets up an NFS 4.1 server and two separate clients on one Linux machine (needs root) |
 | `tests/nfs/torture.py` | Kills the writer at random and at every critical step, cuts a client from the network while the other takes over, fills the disk. Every acknowledged write must be there afterwards |

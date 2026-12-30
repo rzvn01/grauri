@@ -18,6 +18,10 @@ pub enum ApiError {
     Standby,
     /// A server that Grauri depends on, such as the backup storage, failed.
     Outside(String),
+    /// Too much goes on at this moment. The same request can succeed a moment later.
+    Busy(String),
+    /// The request needed more time than it has.
+    Late(String),
 }
 
 #[derive(Debug)]

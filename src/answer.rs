@@ -1,7 +1,10 @@
 //! Sends large answers. The text is made part by part while the client reads it, and the
 //! answer counts as used memory until its end, however slow the client is.
 use crate::limits::Held;
+use crate::types::ApiError;
 use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde_json::{map, Value};
 use std::io::{Error, ErrorKind};
@@ -204,10 +207,71 @@ pub fn message(
     Ok(answer.map(|b| keep(b, held)))
 }
 
+/// Seconds after which a busy server is worth another try.
+pub const RETRY: &str = "1";
+
+/// The answer over HTTP to a request that made no mistake but came up against a limit of the
+/// server: 429 and when to try again if too much goes on, 408 if it needed too long. Clients
+/// repeat a request after 429, not after 400.
+pub fn limited(e: &ApiError, time: f64) -> Option<Response> {
+    let (code, why) = match e {
+        ApiError::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, m),
+        ApiError::Late(m) => (StatusCode::REQUEST_TIMEOUT, m),
+        _ => return None,
+    };
+    let body = serde_json::json!({"status": {"error": why}, "time": time}).to_string();
+    let mut answer = (code, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if code == StatusCode::TOO_MANY_REQUESTS {
+        answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(RETRY));
+    }
+    Some(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ApiResult;
     use serde_json::json;
+
+    /// The limits of the server are no mistake of the request, and the status says so.
+    #[test]
+    fn limits_of_the_server_have_their_own_status() {
+        use crate::limits::{borrow, run, run_for, spend, tick, ALONE};
+        let _alone = ALONE.lock();
+        // Two hold nearly all the memory for answers, and a third one comes.
+        let (busy, held) = run(true, || {
+            let _kept = (borrow(200 << 20), borrow(100 << 20));
+            let ask = || -> ApiResult<()> {
+                drop(borrow(200 << 20));
+                Ok(())
+            };
+            Ok(std::thread::spawn(move || run(true, ask).0).join().unwrap())
+        });
+        let busy = busy.unwrap().unwrap_err();
+        drop(held);
+        let answer = limited(&busy, 0.5).unwrap();
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+        // A request that has no time left.
+        let (late, _held) = run_for(Duration::ZERO, || -> ApiResult<()> {
+            loop {
+                tick(1000);
+            }
+        });
+        let late = late.unwrap_err();
+        assert!(matches!(&late, ApiError::Late(m) if m.contains("needs more than")), "{late:?}");
+        let answer = limited(&late, 0.5).unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(!answer.headers().contains_key(header::RETRY_AFTER));
+        // An answer that is too large by itself stays a mistake of the request.
+        let (large, _held) = run(true, || -> ApiResult<()> {
+            spend(usize::MAX);
+            Ok(())
+        });
+        let large = large.unwrap_err();
+        assert!(matches!(&large, ApiError::BadRequest(m) if m.contains("too large")), "{large:?}");
+        assert!(limited(&large, 0.5).is_none());
+    }
 
     #[test]
     fn the_parts_are_the_same_text() {
