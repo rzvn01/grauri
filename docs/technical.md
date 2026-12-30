@@ -311,11 +311,11 @@ Segments never change, so only those that the bucket does not have are uploaded.
 | `GET /backups/running` | Tells whether a backup, a check or a restore is running now |
 | `POST /backups/check` | Checks the newest backup now, or another one with `{"backup": "<name>"}` |
 | `POST /backups/restore` with `{"backup": "latest"}` | Restores everything, for example into a new, empty installation |
-| `{"set": "<name>"}` instead of `backup` | Restores a backup of all cells, see [below](#a-backup-of-all-cells) |
 | the same with `"collection": "docs"` | Restores one collection |
 | `{"time": "2026-01-31T10:00:00Z"}` instead of `backup` | Restores that time, see [below](#restoring-a-chosen-time) |
 | `"as": "docs-old"` in addition | Restores it under another name, next to the current one |
 | `"replace": true` | Replaces collections that exist. Without it, the request is refused |
+| `{"set": "<name>"}` instead of `backup` | Restores a backup of all cells, see [below](#a-backup-of-all-cells) |
 | `POST /backups/restore/preview` with `backup` or `time` | Changes nothing. Names the backup that would be used and the `collections` it would bring back, or says why it cannot be done, with the nearest possible times |
 
 Instead of `latest`, use a name from the list. All files are downloaded and checked before anything is changed. A collection becomes visible when it is complete. A restore needs free space in the cache directory for the whole backup. Only one runs at a time.
@@ -331,10 +331,10 @@ Watch `grauri_backup_last_success_timestamp_seconds` on the leader, for example 
 With `GRAURI_CELLS`, `POST /backups` on the front and its schedule make a **set**: one backup of each cell, all of the same moment. Every cell needs `GRAURI_BACKUP_*` settings with a folder of its own, and the same `GRAURI_BACKUP_KEEP_DAYS`.
 
 1. The front holds back changes of divided collections and waits for those that are on their way.
-2. Every cell keeps its present state and begins to store it. Then the changes go on. A write is in all of its cells or in none of them, and everything that was acknowledged before the request is there. Only a write that has failed in some of its cells is there in part, as in the data itself.
+2. Every cell keeps its present state. Then the changes go on, and if all cells have kept theirs, they begin to store it. A write is in all of its cells or in none of them, and everything that was acknowledged before the request is there. Only a write that has failed in some of its cells is there in part, as in the data itself.
 3. When all cells have stored their part, the front writes down in `sets/` which backups belong together. Only then the set exists.
 
-The answer has the name of the set in `set`, and in `backups` the backup of each cell, the front first. `GET /backups` of the front shows `set` for each backup that belongs to one. The `moment` of the parts differs by the time between the first and the last cell, but no change of a divided collection happens in between.
+The answer has the name of the set in `set`, and in `backups` the backup of each cell, the front first. `GET /backups` of the front shows `set` for each backup that belongs to one. The `moment` of the parts differs by the time between the first and the last cell, but no change that a client makes to a divided collection happens in between. If the front is just bringing parts into line after an interrupted change of settings, a set can show some parts with the new settings and others with the old ones. After a restore the front brings them into line again.
 
 To restore a set, start new servers with the same settings and send `POST /backups/restore` with `{"set": "<name>"}` to every one of them: the front first, then the other cells. Each one takes its own part. `replace` works as usual.
 
@@ -347,9 +347,11 @@ What can happen:
 - **A cell is away, fails, has no backup settings or changes its leader meanwhile.** Then there is no set. The answer names the cell.
 - **The leader of the front ends or changes.** Then there is no set, and nothing is held back any more.
 
-Without a set, `POST /backups` gives an error, but the front still makes a backup of its own data, and the answer names it. On the schedule, the set is tried again every 5 minutes, and the front makes a backup of its own data when the last one is older than `GRAURI_BACKUP_HOURS`. Parts that cells have stored for a set that was not completed stay as ordinary backups of these cells. They can be restored by their name and are removed by age.
+Without a set, `POST /backups` gives an error, but the front still makes a backup of its own data, and the answer names it. On the schedule, the set is tried again every 5 minutes, and the front makes a backup of its own data when the last one is older than `GRAURI_BACKUP_HOURS`. If a cell cannot keep its state, the other cells store nothing. If a cell fails later, the parts that others have stored stay as ordinary backups of these cells. They can be restored by their name and are removed by age.
 
-`grauri_backup_last_success_timestamp_seconds` of the front is the time of the last set, so the alert above also tells when a cell cannot take part. The other cells keep their own schedule. A part of a set counts as a backup of its cell, so they make one of their own only when no set was made for `GRAURI_BACKUP_HOURS`. Two backups that cells have made by themselves are from different moments.
+The parts of a set are removed by age too, and the newest three backups of a cell, which always stay, need not belong to a set. So if no set is completed for `GRAURI_BACKUP_KEEP_DAYS`, the last complete one is removed as well.
+
+`grauri_backup_last_success_timestamp_seconds` of the front is the time of the last set, so the alert above also tells when a cell cannot take part. The other cells keep their own schedule. A part of a set counts as a backup of its cell, so while sets are made on time, they rarely make one of their own: only if theirs is due a moment before the set. Two backups that cells have made by themselves are from different moments.
 
 All cells must have a version that knows sets. An older one makes the front say so, and nothing changes in that cell.
 
