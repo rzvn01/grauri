@@ -214,7 +214,7 @@ for _ in range(20):
 time.sleep(2)
 held = memory()
 assert held < 1300, f"memory {held} MB"
-assert send("POST", B + "/points", {"ids": [0] * 40000}, key=READ)[0] == 400, "all the memory for answers is in use"
+assert send("POST", B + "/points", {"ids": [0] * 40000}, key=READ)[0] == 429, "all the memory for answers is in use"
 assert send("POST", B + "/points/scroll", {"limit": 10}, key=READ)[0] == 200, "small answers go on"
 end = time.time() + 75
 while send("POST", B + "/points", {"ids": [0] * 40000}, key=READ)[0] != 200:
@@ -237,8 +237,9 @@ for path, body in (("/points/search/matrix/pairs", {"sample": 2000, "limit": 200
     alive(path)
 assert send("POST", B + "/points/query/groups", {"query": [1] * 8, "group_by": "t", "limit": 10, "group_size": 10**6}, key=READ)[0] == 200
 begin = time.time()
-status, r = send("POST", B + "/points/count", {"filter": {"must": [{"is_empty": {"key": "z.z.z.z.z.z.z.z"}}] * 150000}}, key=READ)
-assert status == 400 and b"seconds" in r and time.time() - begin < 45, (status, r[:200], time.time() - begin)
+# Nobody gets more time by asking for it.
+status, r = send("POST", B + "/points/count?timeout=600", {"filter": {"must": [{"is_empty": {"key": "z.z.z.z.z.z.z.z"}}] * 150000}}, key=READ)
+assert status == 408 and b"more than 30 seconds" in r and time.time() - begin < 45, (status, r[:200], time.time() - begin)
 alive("a filter with very many conditions")
 assert send("PUT", "/collections/half", {"vectors": {"size": 2, "distance": "Dot", "datatype": "float16"}})[0] == 200
 assert send("PUT", "/collections/half/points?wait=true", {"points": [{"id": 1, "vector": [1e30, 1]}]})[0] == 400

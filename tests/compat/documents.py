@@ -198,6 +198,12 @@ READS = {
     "search groups": ("POST", P + "/search/groups", {"vector": near, "limit": 9, "group_by": "g", "group_size": 2, "with_lookup": "teams"}),
     "old recommend": ("POST", P + "/recommend", {"positive": [2, 4], "negative": [8], "limit": 30}),
     "old recommend lookup": ("POST", P + "/recommend", {"positive": [2, 4], "limit": 30, "lookup_from": {"collection": "other"}}),
+    "old recommend batch": ("POST", P + "/recommend/batch", {"searches": [{"positive": [2, 4], "negative": [8], "limit": 9}, {"positive": [2], "strategy": "best_score", "limit": 9, "filter": secret}, {"positive": [2], "limit": 30, "lookup_from": {"collection": "other"}}]}),
+    "old recommend groups": ("POST", P + "/recommend/groups", {"positive": [2, 4], "limit": 20, "group_by": "g", "group_size": 4, "with_lookup": "teams", **all_}),
+    "old recommend groups secret": ("POST", P + "/recommend/groups", {"positive": [2, 4], "limit": 20, "group_by": "secret"}),
+    "old discover": ("POST", P + "/discover", {"target": 2, "context": [{"positive": 4, "negative": near}], "limit": 30, **all_}),
+    "old discover lookup": ("POST", P + "/discover", {"target": 2, "limit": 30, "lookup_from": {"collection": "other"}}),
+    "old discover batch": ("POST", P + "/discover/batch", {"searches": [{"target": near, "limit": 9, "filter": secret}, {"context": [{"positive": 4, "negative": 6}], "limit": 1000}]}),
     "exists": ("GET", "/collections/docs/exists", None),
     "aliases": ("GET", "/collections/docs/aliases", None),
     "quantized": ("POST", "/collections/small/points/query", {"query": near, "limit": 30}),
@@ -300,6 +306,10 @@ EXAMPLES = {
     "batch": lambda i: ("POST", P + "/query/batch", {"searches": [{"query": i}, {"query": near}], "on_error": "fail_query"}),
     "groups": lambda i: ("POST", P + "/query/groups", {"query": i, "group_by": "g"}),
     "old": lambda i: ("POST", P + "/recommend", {"positive": [i]}),
+    "old batch": lambda i: ("POST", P + "/recommend/batch", {"searches": [{"positive": [2]}, {"positive": [2], "negative": [i]}]}),
+    "old groups": lambda i: ("POST", P + "/recommend/groups", {"positive": [i], "group_by": "g"}),
+    "old discover": lambda i: ("POST", P + "/discover", {"target": i}),
+    "old context": lambda i: ("POST", P + "/discover/batch", {"searches": [{"context": [{"positive": 2, "negative": i}]}]}),
     "nothing": lambda i: ("POST", P + "/scroll", {"limit": 3, "offset": i}),
 }
 no_uuid = "00000000-0000-4000-8000-00000000ffff"
@@ -329,6 +339,9 @@ for key in KEYS.values():
     about = ok("GET", "/info", key=key)
     assert "memory" not in about and "disk" not in about, about
     assert [c["name"] for c in ok("GET", "/collections", key=key)["collections"]] == LIMITED
+    # Nothing about collections that the key does not have.
+    assert ok("GET", "/cluster", key=key) == {"status": "disabled"} and ok("GET", "/issues", key=key) == {"issues": []}
+    assert ok("GET", "/telemetry", key=key)["collections"] == {"number_of_collections": len(LIMITED)}
 ok("POST", "/collections/aliases", {"actions": [{"create_alias": {"collection_name": "docs", "alias_name": "way"}}, {"create_alias": {"collection_name": "docs", "alias_name": "front"}}]})
 file = ok("POST", "/collections/docs/snapshots")["name"]
 whole = ok("POST", "/snapshots")["name"]
@@ -344,8 +357,8 @@ for name, key in {**KEYS, "alias": around}.items():
             ("PUT", P_ + "/points/payload", {"payload": {"groups": "hr"}, "points": [hid]}), ("POST", P_ + "/points/payload/delete", {"keys": ["groups"], "points": [hid]}), ("POST", P_ + "/points/payload/clear", {"points": [hid]}),
             ("PUT", P_ + "/points/vectors", {"points": [{"id": hid, "vector": near}]}), ("POST", P_ + "/points/vectors/delete", {"points": [hid], "vector": ["s"]}), ("POST", P_ + "/points/batch", {"operations": [{"delete": {"points": [hid]}}]}),
             ("PUT", P_ + "/index", {"field_name": "groups", "field_schema": "keyword"}), ("DELETE", P_ + "/index/text", None), ("PUT", P_ + "/vectors/new", {"sparse": {}}), ("DELETE", P_ + "/vectors/s", None),
-            ("PUT", P_, {"vectors": {}}), ("PATCH", P_, {}), ("DELETE", P_, None), ("POST", "/collections/aliases", {"actions": []}), ("GET", P_ + "/cluster", None), ("GET", "/telemetry", None), ("GET", "/cluster", None),
-            ("POST", P_ + "/points/other", {"query": near, "id": hid}), ("POST", P_ + "/points/query/explain", {"query": near}), ("POST", P_ + "/points/discover", {"target": 2}), ("POST", P_ + "/points/new", {}), ("HEAD", P_ + "/points/1", None),
+            ("PUT", P_, {"vectors": {}}), ("PATCH", P_, {}), ("DELETE", P_, None), ("POST", "/collections/aliases", {"actions": []}), ("GET", P_ + "/cluster", None), ("DELETE", "/issues", None), ("POST", "/cluster/recover", None),
+            ("POST", P_ + "/points/other", {"query": near, "id": hid}), ("POST", P_ + "/points/query/explain", {"query": near}), ("POST", P_ + "/points/discover/groups", {"target": 2}), ("POST", P_ + "/points/new", {}), ("HEAD", P_ + "/points/1", None),
         ]:
             assert send(method, path, body, key)[0] == 403, (name, method, path)
             checked += 1
