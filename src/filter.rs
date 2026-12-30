@@ -251,24 +251,29 @@ impl Filter {
                 .unwrap_or(Found::Unknown)
         };
         // Only the shortest lists are of use. A value or word has a single one, so these come
-        // first, and collecting the others ends as soon as they are longer.
-        let (short, long): (Vec<_>, Vec<_>) = self.must.iter().partition(|c| c.has_few_lists());
+        // first, and collecting the others ends as soon as they are longer. A range may have a
+        // list for every slot, so ranges come last.
+        let (ranges, others): (Vec<_>, Vec<_>) = self.must.iter().partition(|c| c.range().is_some());
+        let (short, long): (Vec<_>, Vec<_>) = others.into_iter().partition(|c| c.has_few_lists());
         let must = short.into_iter().chain(long).fold(Found::Unknown, |found, c| {
-            let most = match (c, &found) {
-                // A range may have a list for every slot. Asking the index about each slot of
-                // the known lists takes less time than collecting so many.
-                (Cond::Field(_, Test::Range(_) | Test::Dates(_)), Found::Lists(size, _)) => {
-                    limit.min(size / 8)
-                }
-                _ => found.limit(limit),
-            };
+            let most = found.limit(limit);
             found.both(c.find(indexes, most))
         });
         let most = must.limit(limit);
         let found = must.both(any(&self.should, most));
         let most = found.limit(limit);
         let some = self.min_should.as_ref().filter(|m| m.1 > 0);
-        found.both(some.map_or(Found::Unknown, |m| any(&m.0, most)))
+        let found = found.both(some.map_or(Found::Unknown, |m| any(&m.0, most)));
+        ranges.into_iter().fold(found, |found, c| {
+            let index = c.range().and_then(|key| indexes.0.get(key));
+            let most = match &found {
+                // Asking the index about each slot of the known lists takes less time than
+                // collecting so many.
+                Found::Lists(size, _) if index.is_some_and(FieldIndex::answers) => limit.min(size / 8),
+                _ => found.limit(limit),
+            };
+            found.both(c.find(indexes, most))
+        })
     }
 
     /// What the indexes say about single slots, of which there are `slots`. Conditions that match
@@ -315,8 +320,8 @@ pub struct Plan<'a> {
 enum Leaf<'a> {
     /// A range, answered by the number of the slot.
     Numbers(Numbers<'a>),
-    /// The slots with one of the values of a match.
-    Listed(Mask),
+    /// The slots with one of the values of a match, and how long the lists were.
+    Listed(Arc<Mask>, usize),
     Sub(Plan<'a>),
     /// The payload has to be read.
     Ask,
@@ -326,9 +331,9 @@ impl Leaf<'_> {
     fn check(&self, slot: u32, replaced: &Mask) -> Option<bool> {
         match self {
             Leaf::Numbers(n) => n.check(slot),
-            Leaf::Listed(mask) if !mask.has(slot) => Some(false),
+            Leaf::Listed(mask, _) if !mask.has(slot) => Some(false),
             // The lists keep the values of a payload that was replaced.
-            Leaf::Listed(_) => (!replaced.has(slot)).then_some(true),
+            Leaf::Listed(..) => (!replaced.has(slot)).then_some(true),
             Leaf::Sub(plan) => plan.check(slot, replaced),
             Leaf::Ask => None,
         }
@@ -383,6 +388,21 @@ impl Plan<'_> {
         (!open).then_some(true)
     }
 
+    /// A mask with every slot that can pass, if one was made from lists of at most this length.
+    pub fn mask(&self, most: usize) -> Option<&Arc<Mask>> {
+        self.must.iter().find_map(|l| match l {
+            Leaf::Listed(mask, size) if *size <= most => Some(mask),
+            _ => None,
+        })
+    }
+
+    /// How many conditions `check` may ask.
+    pub fn leaves(&self) -> usize {
+        let some = self.min_should.iter().flat_map(|m| &m.0);
+        let all = self.must.iter().chain(&self.should).chain(&self.must_not).chain(some);
+        all.map(|l| if let Leaf::Sub(plan) = l { 1 + plan.leaves() } else { 1 }).sum()
+    }
+
     /// Whether every condition is a range that an index answers.
     pub fn only(&self) -> bool {
         let some = self.min_should.iter().flat_map(|m| &m.0);
@@ -400,6 +420,14 @@ impl Cond {
             Cond::Sub(f) => f.reads(),
             Cond::HasId(_) | Cond::HasVector(_) | Cond::Slice { .. } => false,
             _ => true,
+        }
+    }
+
+    /// The field, if this is a range.
+    fn range(&self) -> Option<&str> {
+        match self {
+            Cond::Field(key, Test::Range(_) | Test::Dates(_)) => Some(key),
+            _ => None,
         }
     }
 
@@ -440,7 +468,7 @@ impl Cond {
         let Some(left) = work.checked_sub(slots / 16 + 1) else { return Leaf::Ask };
         let Some((size, lists)) = index.having(test, most.min(left)) else { return Leaf::Ask };
         *work = left - size;
-        Leaf::Listed(Mask::new(slots, &lists))
+        Leaf::Listed(Arc::new(Mask::new(slots, &lists)), size)
     }
 
     fn parse(v: &Value) -> ApiResult<Cond> {
@@ -793,22 +821,31 @@ pub mod tests {
     #[test]
     fn long_lists_are_given_up_early() {
         let mut indexes = Indexes(HashMap::new(), HashMap::new());
-        for (path, kind) in [("n", "integer"), ("x", "float")] {
+        for (path, kind) in [("n", "integer"), ("x", "float"), ("y", "float")] {
             let field = Field::new(&json!(kind)).unwrap();
             let mut index = FieldIndex::new(&field);
             for slot in 0..20_000 {
-                let raw = pack(json!({"n": slot % 10, "x": slot}).as_object().unwrap());
+                let several = json!([slot, slot + 20_000]);
+                let raw = pack(json!({"n": slot % 10, "x": slot, "y": several}).as_object().unwrap());
                 index.add(slot, View::new(&raw), path, &field);
             }
             indexes.0.insert(path.to_string(), index);
         }
         let range = |below: usize| json!({"key": "x", "range": {"lt": below}});
         let value = json!({"key": "n", "match": {"value": 3}});
+        let two = json!([value, {"key": "n", "match": {"value": 4}}]);
+        let some = |conditions: Value| json!({"conditions": conditions, "min_count": 1});
+        // The index does not answer for points with several numbers, so the shorter lists count.
+        let several = json!({"key": "y", "range": {"lt": 1000}});
         for (sent, size, collected) in [
             (json!({"must": [range(15_000), value]}), 2000, 252),
             (json!({"must": [range(100), value]}), 100, 101),
+            (json!({"must": [several, value]}), 1000, 1001),
             (json!({"must": [value], "should": [range(15_000)]}), 2000, 2002),
-            (json!({"must": [value], "min_should": {"conditions": range(15_000), "min_count": 1}}), 2000, 2002),
+            (json!({"must": [value], "min_should": some(range(15_000))}), 2000, 2002),
+            (json!({"must": [range(15_000)], "should": two}), 4000, 503),
+            (json!({"must": [range(15_000)], "min_should": some(two.clone())}), 4000, 503),
+            (json!({"must": [range(15_000), {"should": two}]}), 4000, 503),
             (json!({"must": [range(15_000)]}), 15_000, 15_000),
         ] {
             let before = COLLECTED.get();
