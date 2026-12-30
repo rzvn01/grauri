@@ -491,6 +491,11 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let too_large = |m: String| reply(StatusCode::PAYLOAD_TOO_LARGE, &json!({"status": {"error": m}}));
     let headers = req.headers().clone();
     let reads = only_reads(&method, &parts);
+    // Only requests that read have a time that `timeout` can make shorter.
+    let time = match limits::asked(&args) {
+        Err(why) if reads => return reply(StatusCode::BAD_REQUEST, &json!({"status": {"error": why}})),
+        time => time.ok().flatten().filter(|_| reads),
+    };
     let (bytes, _held) = match limits::collect(req.into_body(), limit, reads).await {
         Ok(b) => b,
         Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
@@ -530,18 +535,25 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         let mut body = Some(body);
         let mut ask = || if reads { body.clone() } else { body.take() }.unwrap_or_default();
         let (v, held) =
-            limits::run_patiently(reads, || api::handle(&work.db, &who, &method, &parts, &args, ask()));
+            limits::run_patiently_for(reads, time, || api::handle(&work.db, &who, &method, &parts, &args, ask()));
         memory::done(need);
         Ok((v?, held))
     });
+    // Limits of the server are no mistake of the request: clients try again after 429.
+    let limited = |e: ApiError| {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+        let answer = answer::limited(&e, start.elapsed().as_secs_f64());
+        answer.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
     let (code, msg) = match result.await {
         Ok(Ok((v, held))) => {
             let time = start.elapsed().as_secs_f64();
-            match answer::body(json!({"result": v, "status": "ok", "time": time}), held) {
-                Ok(b) => return ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
-                Err(m) => (StatusCode::BAD_REQUEST, m),
-            }
+            return match answer::body(json!({"result": v, "status": "ok", "time": time}), held) {
+                Ok(b) => ([(header::CONTENT_TYPE, "application/json")], b).into_response(),
+                Err(m) => limited(ApiError::Busy(m)),
+            };
         }
+        Ok(Err(e @ (ApiError::Busy(_) | ApiError::Late(_)))) => return limited(e),
         Ok(Err(ApiError::BadRequest(m))) => (StatusCode::BAD_REQUEST, m),
         Ok(Err(ApiError::NotFound(m))) => (StatusCode::NOT_FOUND, m),
         Ok(Err(ApiError::Query(f))) if f.code == "bad_request" => (StatusCode::BAD_REQUEST, f.message),
@@ -741,6 +753,8 @@ async fn snapshot_file(app: Arc<App>, req: Request<Body>, path: &str, start: Ins
                 | ApiError::Outside(m)
                 | ApiError::Unauthorized(m)
                 | ApiError::Forbidden(m)
+                | ApiError::Busy(m)
+                | ApiError::Late(m)
                 | ApiError::Query(Fault { message: m, .. }),
             )) => error(StatusCode::BAD_REQUEST, m),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the server log".into()),

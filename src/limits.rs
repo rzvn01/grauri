@@ -42,6 +42,8 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Copy)]
 struct Work {
     until: Instant,
+    /// All the time that it has, for the message.
+    time: Duration,
     ticks: usize,
     bytes: usize,
     /// Part of `bytes` that is in `USED`.
@@ -107,18 +109,44 @@ pub fn at_most(limit: usize, bytes: usize) -> usize {
 /// The same, but if only the memory of others is in the way, this waits until they are done and
 /// begins again. Nothing is held meanwhile: whoever waited with the lock of a collection would
 /// hold up its changes, and with them everybody else.
-pub fn run_patiently<T>(reads: bool, mut f: impl FnMut() -> ApiResult<T>) -> (ApiResult<T>, Held) {
-    let end = Instant::now() + PATIENCE;
+pub fn run_patiently<T>(reads: bool, f: impl FnMut() -> ApiResult<T>) -> (ApiResult<T>, Held) {
+    run_patiently_for(reads, None, f)
+}
+
+/// The same for a request that asked for less time than the server gives. Its time is for all of
+/// it, waiting included.
+pub fn run_patiently_for<T>(
+    reads: bool,
+    time: Option<Duration>,
+    mut f: impl FnMut() -> ApiResult<T>,
+) -> (ApiResult<T>, Held) {
+    let begin = Instant::now();
+    let end = begin + PATIENCE;
+    let time = time.filter(|_| reads).map(|t| t.min(USUAL));
     let mut pause = Duration::from_millis(5);
     loop {
-        let (done, held) = run(reads, &mut f);
-        let busy = matches!(&done, Err(ApiError::BadRequest(m)) if m == BUSY);
-        if !busy || Instant::now() + pause > end {
+        let (done, held) = match time {
+            Some(time) => within(begin + time, time, &mut f),
+            None => run(reads, &mut f),
+        };
+        let busy = matches!(&done, Err(ApiError::Busy(_)));
+        let over = time.is_some_and(|t| begin.elapsed() + pause > t);
+        if !busy || over || Instant::now() + pause > end {
             return (done, held);
         }
         drop(held);
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(200));
+    }
+}
+
+/// The time that a request asks for with `timeout`, in whole seconds as in Qdrant. It can make
+/// the time of the server shorter, never longer.
+pub fn asked(args: &[(String, String)]) -> Result<Option<Duration>, String> {
+    let Some((_, given)) = args.iter().find(|(k, _)| k == "timeout") else { return Ok(None) };
+    match given.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Ok(Some(Duration::from_secs(seconds).min(USUAL))),
+        _ => Err("`timeout` must be a whole number of seconds, at least 1".into()),
     }
 }
 
@@ -132,9 +160,14 @@ pub fn run<T>(reads: bool, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, H
 
 /// The same for a request that has only so much time.
 pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
-    let until = Instant::now() + time.min(USUAL);
+    let time = time.min(USUAL);
+    within(Instant::now() + time, time, f)
+}
+
+/// Runs `f` until that moment at the latest. `time` is all that the request has.
+fn within<T>(until: Instant, time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResult<T>, Held) {
     // This thread can be in the middle of another request that asks a part in this process.
-    let outer = WORK.replace(Some(Work { until, ticks: 0, bytes: 0, held: 0, first: false }));
+    let outer = WORK.replace(Some(Work { until, time, ticks: 0, bytes: 0, held: 0, first: false }));
     let done = catch_unwind(AssertUnwindSafe(f));
     let held = WORK.replace(outer).map_or((0, 0, false), |w| (w.held, w.bytes, w.first));
     let held = Held { counted: held.0, size: held.1, first: held.2 };
@@ -145,10 +178,6 @@ pub fn run_for<T>(time: Duration, f: impl FnOnce() -> ApiResult<T>) -> (ApiResul
             Err(e) => resume_unwind(e),
         },
     }
-}
-
-fn stop(why: String) -> ! {
-    fail(ApiError::BadRequest(why))
 }
 
 /// Ends the request with this error, wherever it is. Only for requests that run within limits.
@@ -309,8 +338,9 @@ pub fn tick(steps: usize) {
         if w.ticks > 20_000 {
             w.ticks = 0;
             if Instant::now() > w.until {
-                let seconds = USUAL.as_secs();
-                stop(format!("the request needs more than {seconds} seconds; make it smaller"));
+                let seconds = w.time.as_secs_f64().ceil();
+                let why = format!("the request needs more than {seconds} seconds; make it smaller");
+                fail(ApiError::Late(why));
             }
         }
         cell.set(Some(w));
@@ -323,7 +353,7 @@ pub fn spend(bytes: usize) {
         let Some(mut w) = cell.get() else { return };
         w.bytes = w.bytes.saturating_add(bytes);
         if w.bytes > ONE {
-            stop("the answer would be too large; ask for fewer points at a time".into());
+            fail(ApiError::BadRequest("the answer would be too large; ask for fewer points at a time".into()));
         }
         if w.bytes > SMALL && w.bytes - w.held > (1 << 20) {
             let more = w.bytes - w.held;
@@ -332,7 +362,7 @@ pub fn spend(bytes: usize) {
             let full = is_full(more, &mut w.first);
             cell.set(Some(w));
             if full {
-                stop(BUSY.into());
+                fail(ApiError::Busy(BUSY.into()));
             }
         }
         cell.set(Some(w));
@@ -350,7 +380,7 @@ pub fn borrow(bytes: usize) -> Option<Held> {
     let held = Held { counted: bytes, size: bytes, first: false };
     if full {
         drop(held);
-        stop(BUSY.into());
+        fail(ApiError::Busy(BUSY.into()));
     }
     Some(held)
 }
@@ -638,7 +668,38 @@ mod tests {
             let other = move || run(true, ask).0;
             Ok(std::thread::spawn(other).join().unwrap())
         });
-        assert!(matches!(r.unwrap(), Err(ApiError::BadRequest(m)) if m == BUSY));
+        assert!(matches!(r.unwrap(), Err(ApiError::Busy(m)) if m == BUSY));
         drop(held);
+    }
+
+    #[test]
+    fn a_request_makes_its_time_shorter_but_never_longer() {
+        let args = |v: &str| vec![("timeout".to_string(), v.to_string())];
+        assert_eq!(asked(&[]), Ok(None));
+        assert_eq!(asked(&args("2")), Ok(Some(Duration::from_secs(2))));
+        assert_eq!(asked(&args("3600")), Ok(Some(USUAL)));
+        for wrong in ["0", "-1", "1.5", "soon", ""] {
+            assert!(asked(&args(wrong)).is_err(), "{wrong}");
+        }
+        let begin = Instant::now();
+        let work = || -> ApiResult<()> {
+            loop {
+                tick(1000);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (r, _held) = run_patiently_for(true, asked(&args("1")).unwrap(), work);
+        assert!(matches!(&r, Err(ApiError::Late(m)) if m.contains("more than 1 seconds")), "{r:?}");
+        let took = begin.elapsed();
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "{took:?}");
+        // More than the server gives is cut to that.
+        let (r, _held) = run_for(Duration::from_secs(3600), || Ok(until().unwrap() - Instant::now()));
+        assert!(r.unwrap() <= USUAL);
+        // Changes have no limit, whatever they ask for.
+        let (r, _held) = run_patiently_for(false, Some(Duration::ZERO), || {
+            tick(1_000_000);
+            Ok(())
+        });
+        assert!(r.is_ok());
     }
 }

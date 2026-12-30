@@ -144,28 +144,38 @@ impl Service {
         let _ = MADE.try_with(|m| m.borrow_mut().push(held));
         match result {
             Ok(v) => Ok((v, start.elapsed().as_secs_f64())),
-            Err(ApiError::BadRequest(m)) => Err(Status::invalid_argument(m)),
-            Err(ApiError::NotFound(m)) => Err(Status::not_found(m)),
-            Err(ApiError::Query(f)) if f.code == "bad_request" => Err(Status::invalid_argument(f.message)),
-            Err(ApiError::Query(f)) => Err(Status::not_found(f.message)),
-            Err(ApiError::Conflict(m)) => Err(Status::already_exists(m)),
-            Err(ApiError::Unauthorized(m)) => Err(Status::unauthenticated(m)),
-            Err(ApiError::Forbidden(m)) => Err(Status::permission_denied(m)),
-            Err(ApiError::Outside(m)) => Err(Status::unavailable(m)),
-            Err(ApiError::Standby) => Err(elsewhere("no")),
-            Err(ApiError::Storage(Error::Fenced | Error::Stopped(_))) if self.db.ha.is_some() => {
-                Err(elsewhere("maybe"))
+            Err(e) => Err(self.refuse(e)),
+        }
+    }
+
+    /// The status for a request that failed.
+    fn refuse(&self, e: ApiError) -> Status {
+        match e {
+            ApiError::BadRequest(m) => Status::invalid_argument(m),
+            ApiError::NotFound(m) => Status::not_found(m),
+            ApiError::Query(f) if f.code == "bad_request" => Status::invalid_argument(f.message),
+            ApiError::Query(f) => Status::not_found(f.message),
+            ApiError::Conflict(m) => Status::already_exists(m),
+            ApiError::Unauthorized(m) => Status::unauthenticated(m),
+            ApiError::Forbidden(m) => Status::permission_denied(m),
+            ApiError::Outside(m) => Status::unavailable(m),
+            // Limits of the server, no mistakes of the request: clients try again after the first.
+            ApiError::Busy(m) => Status::resource_exhausted(m),
+            ApiError::Late(m) => Status::deadline_exceeded(m),
+            ApiError::Standby => elsewhere("no"),
+            ApiError::Storage(Error::Fenced | Error::Stopped(_)) if self.db.ha.is_some() => {
+                elsewhere("maybe")
             }
-            Err(ApiError::Storage(Error::Fenced)) => {
+            ApiError::Storage(Error::Fenced) => {
                 eprintln!("{}; stopping", Error::Fenced);
                 std::process::exit(4);
             }
-            Err(ApiError::Storage(e @ (Error::Full(_) | Error::Memory(..)))) => {
-                Err(Status::resource_exhausted(e.to_string()))
+            ApiError::Storage(e @ (Error::Full(_) | Error::Memory(..))) => {
+                Status::resource_exhausted(e.to_string())
             }
-            Err(ApiError::Storage(e)) => {
+            ApiError::Storage(e) => {
                 eprintln!("write failed: {e}");
-                Err(Status::resource_exhausted(e.to_string()))
+                Status::resource_exhausted(e.to_string())
             }
         }
     }
@@ -2150,6 +2160,28 @@ mod tests {
         ] {
             let e = scroll(wrong.clone());
             assert!(matches!(e, Err(ApiError::BadRequest(_))), "{wrong}: {e:?}");
+        }
+    }
+
+    /// A busy server and a request that needed too long have codes of their own, also when the
+    /// error comes from another cell.
+    #[test]
+    fn limits_of_the_server_have_their_own_codes() {
+        use crate::wire::Wire;
+        let (_dir, s) = service();
+        for (e, code) in [
+            (ApiError::Busy("busy".into()), tonic::Code::ResourceExhausted),
+            (ApiError::Late("late".into()), tonic::Code::DeadlineExceeded),
+            (ApiError::BadRequest("the answer would be too large".into()), tonic::Code::InvalidArgument),
+        ] {
+            let mut raw = Vec::new();
+            e.put(&mut raw);
+            let sent = ApiError::read(&mut &raw[..]).unwrap();
+            assert_eq!(format!("{sent:?}"), format!("{e:?}"));
+            let text = format!("{e:?}");
+            let status = s.refuse(sent);
+            assert_eq!(status.code(), code, "{text}");
+            assert!(text.contains(status.message()), "{text}");
         }
     }
 }

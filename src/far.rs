@@ -1204,6 +1204,8 @@ impl Wire for ApiError {
             }
             ApiError::Storage(e) => (9, e.to_string()),
             ApiError::Outside(m) => (9, m.clone()),
+            ApiError::Busy(m) => (10, m.clone()),
+            ApiError::Late(m) => (11, m.clone()),
         };
         (kind, text).put(out);
     }
@@ -1229,6 +1231,8 @@ impl Wire for ApiError {
                 ApiError::Storage(Error::Memory(used, limit))
             }
             9 => ApiError::Outside(Wire::read(b)?),
+            10 => ApiError::Busy(Wire::read(b)?),
+            11 => ApiError::Late(Wire::read(b)?),
             _ => return None,
         })
     }
