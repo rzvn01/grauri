@@ -14,9 +14,16 @@ Kubernetes does. The first cell is the front.
   make      make and delete collections while leaders die: no part may stay that belongs to none
 
 Every acknowledged write must be there afterwards, a point that was deleted must be gone, and
-values never go backwards."""
+values never go backwards. Every request also brings a point with an id that is never used again:
+such a point must stay once its request was acknowledged, and be gone for good once its deleting
+was acknowledged.
+
+SEED is the seed of all choices. SABOTAGE=lose deletes one acknowledged point behind the back of
+the writers in the middle of the run, which must end with a failure that names the point."""
 import atexit, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
+# A run without a seed chooses one, so that the end can name it.
+os.environ.setdefault("SEED", str(time.time_ns()))
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
 FAULTS = sys.argv[3:] or ["front", "cell", "freeze", "away", "late", "both", "make"]
 R, KEY, BASE, WRITERS, PARTS = random.Random(int(os.environ.get("SEED", time.time_ns()))), "the-key-of-all-cells", int(os.environ.get("PORT", 7300)), 4, 6
@@ -133,24 +140,48 @@ def leader(cell, patience=40):
 
 C = "/collections/f"
 ids = lambda t: [t * 100 + i for i in range(12)]
+# Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
+# those whose deleting was acknowledged. A request without an answer leaves its point in neither.
+there, gone, FIRST, sabotage = set(), set(), 10**6, {os.environ.get("SABOTAGE")}
 
 
 def write(t):
-    r, n = random.Random(R.random()), 0
+    """Twelve points get a new value again and again. Every request also brings a point of its
+    own, and every eighth of those is deleted later."""
+    r, n, k, short = random.Random(R.random()), 0, 0, []
     while not finished.is_set():
         n += 1
         points = [{"id": i, "vector": [n, i], "payload": {"n": n}} for i in ids(t)]
         while not finished.is_set():
+            k += 1
+            new = FIRST * (t + 1) + k
             try:
-                call("PUT", C + "/points?wait=true", {"points": points})
+                call("PUT", C + "/points?wait=true", {"points": points + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]})
             except OSError as e:
                 stats["unanswered"] += 1
                 why[str(e)[:110]] = why.get(str(e)[:110], 0) + 1
                 time.sleep(0.05)
                 continue
             acked[t] = n
+            there.add(new)
+            if k % 8 == 0:
+                short.append(new)
             stats["writes"] += 1
             break
+        if short and r.random() < 0.1:
+            # From now on nobody may count on it, and after the answer it must be gone.
+            old = short.pop(r.randrange(len(short)))
+            there.discard(old)
+            while not finished.is_set():
+                try:
+                    call("POST", C + "/points/delete?wait=true", {"points": [old]})
+                except OSError:
+                    stats["unanswered"] += 1
+                    time.sleep(0.05)
+                    continue
+                gone.add(old)
+                stats["deletes"] = stats.get("deletes", 0) + 1
+                break
         time.sleep(r.uniform(0, 0.02))
 
 
@@ -213,18 +244,51 @@ def read():
         time.sleep(0.005)
 
 
+def lose(among):
+    """Deletes an acknowledged point that no writer will ask for: they delete only every eighth."""
+    lost = R.choice(sorted(i for i in among if i % 8))
+    while True:
+        try:
+            call("POST", C + "/points/delete?wait=true", {"points": [lost]})
+            break
+        except OSError:
+            time.sleep(0.1)
+    print(f"  sabotage: point {lost} was acknowledged and is now deleted behind the back of the writers", flush=True)
+
+
+def everything(i):
+    """The ids of all points that a server of the front shows, page by page."""
+    found, offset = set(), None
+    while True:
+        page = call("POST", C + "/points/scroll", {"limit": 20000, "offset": offset, "with_payload": False}, at=port(0, i))
+        found, offset = found | {p["id"] for p in page["points"]}, page["next_page_offset"]
+        if offset is None:
+            return found
+
+
 def compare(patience=40):
-    """No value may be older than what was acknowledged."""
-    floor, end = list(acked), time.time() + patience
+    """No value may be older than what was acknowledged. Both servers of the front must show every
+    acknowledged point with an id of its own, and none that was deleted. Returns how many of these
+    points it looked for."""
+    floor, must, never, end = list(acked), set(there), set(gone), time.time() + patience
+    if "lose" in sabotage and time.time() > until - SECONDS / 2:
+        sabotage.clear()
+        lose(must)
     while True:
         try:
             got = {p["id"]: p["payload"]["n"] for p in call("POST", C + "/points/scroll", {"limit": 1000})["points"] if p["id"] < 5000}
-            behind = [(i, got.get(i), floor[t]) for t in range(WRITERS) for i in ids(t) if floor[t] and got.get(i, 0) < floor[t]]
+            have = [everything(i) for i in (0, 1)]
+            # What a writer asked to delete meanwhile may be gone.
+            must &= there
+            found = {"acknowledged writes are missing (point, has, acknowledged)": [(p, got.get(p), floor[t]) for t in range(WRITERS) for p in ids(t) if floor[t] and got.get(p, 0) < floor[t]],
+                     "acknowledged points are missing (server of the front, point)": [(i, p) for i, h in enumerate(have) for p in sorted(must - h)],
+                     "deleted points are back (server of the front, point)": [(i, p) for i, h in enumerate(have) for p in sorted(never & h)]}
+            behind = "; ".join(f"{what}: {str(rows[:40])[:500]}" for what, rows in found.items() if rows)
         except OSError as e:
             behind = repr(e)
         if not behind:
-            return
-        assert time.time() < end, f"acknowledged writes are missing (point, has, acknowledged): {str(behind)[:500]}"
+            return len(must), len(never)
+        assert time.time() < end, behind
         time.sleep(0.1)
 
 
@@ -337,16 +401,19 @@ except Exception as e:
     error = f"{fault}: {type(e).__name__}: {e}"
 finished.set()
 [t.join() for t in threads if t.ident]
+checked = None
 try:
     if not error and not wrong:
-        compare()
+        checked = compare()
 except Exception as e:
     error = f"end: {type(e).__name__}: {e}"
 text = "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").read() for c in range(3) for i in (0, 1))
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
 print("  rounds:", rounds)
 [print(f"  {n} times {m}") for m, n in sorted(why.items(), key=lambda x: -x[1])[:5]]
-print(f"cells: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures")
+if checked:
+    print(f"  at the end both servers of the front showed all {checked[0]} acknowledged points with an id of their own and none of the {checked[1]} deleted ones")
+print(f"cells: {sum(rounds.values())} rounds, {stats}, {len(wrong) + bool(error)} failures, seed {os.environ['SEED']}", flush=True)
 for w in ([error] if error else []) + wrong[:5]:
     print("  " + w)
 if error or wrong:
@@ -354,5 +421,6 @@ if error or wrong:
     for c in range(3):
         for i in (0, 1):
             print(f"--- {c}-{i}\n" + "".join(open(f"{ROOT}/{c}-{i}.log", errors="replace").readlines()[-6:]))
+    print(f"cells: failed with SEED={os.environ['SEED']}", flush=True)
 clean()
 os._exit(bool(error or wrong))
