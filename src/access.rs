@@ -7,6 +7,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
@@ -37,6 +38,12 @@ pub enum Access {
     Invalid(String),
     Denied,
 }
+
+/// Requests without a key, or with one that is not valid, for the metrics.
+pub static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Sign-ins with a wrong name, password or key, also to a locked account, and wrong passwords of
+/// people who set a new one, for the metrics.
+pub static WRONG: AtomicU64 = AtomicU64::new(0);
 
 tokio::task_local! {
     /// Rights of the gRPC request that this task answers.

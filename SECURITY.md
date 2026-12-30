@@ -18,6 +18,7 @@ Readers and editors can be limited to some collections. They then see nothing of
 
 - Passwords have at least 12 characters and are stored as PBKDF2-SHA256 with 600,000 rounds. Of keys only a hash is stored, so they are shown once.
 - After 10 wrong passwords from one address, an account is locked for that address for 15 minutes, after 200 for every address. Administrators can unlock it.
+- Every sign-in leaves a line in the log (with standbys, in that of the leader): the name, the address and the result, never the password or the key. If it came through a standby and no proxy in front names the client, this is the address of the standby. `/metrics` counts wrong passwords, and requests without a valid key.
 - A session ends after 12 hours, and at once when the person signs out, the password changes or the account is disabled or deleted. Its cookie cannot be read by scripts. Use HTTPS, so that nobody on the way can read it.
 - Users and keys are stored with the data. Backups in S3 contain their hashes, but a restore brings back only collections.
 - `GRAURI_API_KEY` always works and has full access. Keep it for emergencies and automation.

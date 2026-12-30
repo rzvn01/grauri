@@ -4,7 +4,7 @@ use crate::db::Db;
 use crate::follow::Beat;
 use crate::ha::{Ha, Position};
 use crate::memory::Refused;
-use crate::server::Source;
+use crate::server::{Seen, Source};
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
@@ -65,6 +65,9 @@ fn rebuild(head: &axum::http::request::Parts, body: &Bytes) -> Request {
     *r.uri_mut() = head.uri.clone();
     *r.version_mut() = head.version;
     *r.headers_mut() = head.headers.clone();
+    if let Some(from) = head.extensions.get::<Source>() {
+        r.extensions_mut().insert(Seen(from.0));
+    }
     r
 }
 

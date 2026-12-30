@@ -22,8 +22,9 @@ const FIRST: Duration = Duration::from_secs(20);
 /// Time for the headers of a request, also counted while a connection is idle.
 const HEADERS: Duration = Duration::from_secs(75);
 const MOST: usize = 10_000;
-/// Bytes that a connection of HTTP/1 keeps until the head of a request is complete. A token for
-/// hundreds of collections fits, and a longer head is refused. Bodies pass in pieces.
+/// A connection of HTTP/1 ends if the head of a request is not complete after this many bytes. The
+/// last read can bring about as much again. A token for hundreds of collections fits. Bodies pass
+/// in pieces.
 const HEAD: usize = 64 << 10;
 /// Requests that a connection of HTTP/2 may have open at once. More of them wait at the client.
 const STREAMS: u32 = 200;
@@ -37,6 +38,11 @@ const WHOLE: Duration = Duration::from_secs(1800);
 /// The address a connection comes from.
 #[derive(Clone, Copy)]
 pub struct Source(pub IpAddr);
+
+/// The same in a request that the relay has built again, for the log. For what a standby has passed
+/// on, this is the standby.
+#[derive(Clone, Copy)]
+pub struct Seen(pub IpAddr);
 
 /// Fails if the sender stops in the middle.
 struct Timed {

@@ -129,6 +129,22 @@ impl Drop for Place {
     }
 }
 
+/// Where a request comes from. The last address was added by the server in front, if there is one.
+fn address_of(req: &Request<Body>) -> String {
+    let given = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let given = given.and_then(|v| v.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok());
+    let from = given.or_else(|| req.extensions().get::<server::Source>().map(|f| f.0));
+    from.map_or(String::new(), |ip| ip.to_string())
+}
+
+/// The same for the log, also if the relay has built the request again.
+fn seen_from(req: &Request<Body>) -> String {
+    match req.extensions().get::<server::Seen>() {
+        Some(seen) if address_of(req).is_empty() => seen.0.to_string(),
+        _ => address_of(req),
+    }
+}
+
 /// Signing in and out of the dashboard, and the own password.
 async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) -> Response {
     let say = |code: StatusCode, m: &str| reply(code, &json!({"status": {"error": m}}));
@@ -181,11 +197,7 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
         }
         return with(cookie("", 0), json!(true));
     }
-    // The last address was added by the server in front, if there is one.
-    let given = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let given = given.and_then(|v| v.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok());
-    let from = given.or_else(|| req.extensions().get::<server::Source>().map(|f| f.0));
-    let from = from.map_or(String::new(), |ip| ip.to_string());
+    let (from, seen) = (address_of(&req), seen_from(&req));
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), to_bytes(req.into_body(), 16 << 10));
     let Ok(Ok(bytes)) = body.await else {
         return say(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large or too slow");
@@ -206,6 +218,16 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
     let text = |k: &str| ask[k].as_str().unwrap_or_default().to_string();
     let (key, name, password, new) = (text("key"), text("username"), text("password"), text("new"));
     let name = name.trim().to_lowercase();
+    // For the log: who signs in and from where, without the password and without the key, also if
+    // the key was typed as the name.
+    let is_key = |k: &String| accounts::same(&k.to_lowercase(), &name);
+    let slip = name.starts_with("grk_") || app.keys.full.iter().chain(&app.keys.read_only).any(is_key);
+    let asks = match (what.as_str(), key.is_empty()) {
+        ("login", false) => Some(format!("with the API key from {seen}")),
+        ("login", true) if slip => Some(format!("with a key as the user name from {seen}")),
+        ("login", true) => Some(format!("of {:?} from {seen}", name.chars().take(64).collect::<String>())),
+        _ => None,
+    };
     let work = app.clone();
     // A session as an answer, or why there is none.
     let done = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
@@ -236,7 +258,18 @@ async fn signin(app: Arc<App>, who: Access, req: Request<Body>, what: String) ->
             _ => Err(ApiError::NotFound("unknown path".into())),
         }
     });
-    match done.await {
+    let done = done.await;
+    match (asks, &done) {
+        (Some(asks), Ok(Ok(_))) => eprintln!("sign-in {asks}: accepted"),
+        (Some(asks), Ok(Err(ApiError::Unauthorized(m)))) => {
+            grauri::access::WRONG.fetch_add(1, Ordering::Relaxed);
+            eprintln!("sign-in {asks}: refused. {m}");
+        }
+        // Another instance answers, and writes the line.
+        (_, Ok(Err(ApiError::Standby))) | (None, _) => {}
+        (Some(asks), _) => eprintln!("sign-in {asks}: failed"),
+    }
+    match done {
         Ok(Ok(session)) => with(cookie(&session, accounts::SESSION), json!(true)),
         Ok(Err(ApiError::Unauthorized(m))) => say(StatusCode::UNAUTHORIZED, &m),
         Ok(Err(ApiError::BadRequest(m))) => say(StatusCode::BAD_REQUEST, &m),
@@ -268,8 +301,9 @@ async fn with_company(app: Arc<App>, req: Request<Body>, begin: bool) -> Respons
         }
         r
     };
+    let from = seen_from(&req);
     let no = |why: Refused| {
-        eprintln!("sign-in with the company account: {}", why.1);
+        eprintln!("sign-in with the company account from {from}: refused. {}", why.1);
         go(&format!("{home}?signin={}", why.0), &[flow("", 0)])
     };
     // Only the leader can store the account, and a code works only once.
@@ -315,12 +349,13 @@ async fn with_company(app: Arc<App>, req: Request<Body>, begin: bool) -> Respons
     let done = tokio::task::spawn_blocking(move || {
         let entered = work.db.change_accounts(|a| Ok(a.enter(&who)))?;
         Ok(match entered {
-            Ok(name) => Ok(work.db.accounts.read().start(&name)?),
+            Ok(name) => Ok((work.db.accounts.read().start(&name)?, name)),
             Err(why) => Err(why),
         })
     });
     match done.await {
-        Ok(Ok(Ok(session))) => {
+        Ok(Ok(Ok((session, user)))) => {
+            eprintln!("sign-in of {user:?} with the company account from {from}: accepted");
             let name = accounts::COOKIE;
             let own = format!(
                 "{name}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
@@ -443,6 +478,7 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     };
     // Strangers are turned away before anything is read or done for them.
     if who.refused() {
+        grauri::access::REFUSED.fetch_add(1, Ordering::Relaxed);
         return who.allow(&app.db, "", &[], &Value::Null).map_or_else(refuse, |_| unreachable!());
     }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -753,6 +789,11 @@ fn metrics(app: &App) -> String {
     let mut out = format!(
         "# TYPE grauri_requests_total counter\ngrauri_requests_total {}\n# TYPE grauri_request_failures_total counter\ngrauri_request_failures_total {}\n# TYPE grauri_points gauge\n# TYPE grauri_indexed_vectors gauge\n",
         REQUESTS.load(Ordering::Relaxed), FAILURES.load(Ordering::Relaxed));
+    out += &format!(
+        "# TYPE grauri_refused_requests_total counter\ngrauri_refused_requests_total {}\n# TYPE grauri_wrong_passwords_total counter\ngrauri_wrong_passwords_total {}\n",
+        grauri::access::REFUSED.load(Ordering::Relaxed),
+        grauri::access::WRONG.load(Ordering::Relaxed)
+    );
     let pages = std::fs::read_to_string("/proc/self/statm").ok();
     if let Some(n) = pages.and_then(|s| s.split(' ').nth(1)?.parse::<u64>().ok()) {
         out += &format!(

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -641,6 +642,7 @@ impl Accounts {
         }
         if locked(username, "own") || !verify(old, &user.password) {
             count_wrong(username, "own");
+            crate::access::WRONG.fetch_add(1, Ordering::Relaxed);
             return Err(bad("the current password is wrong"));
         }
         check_password(new, username)?;

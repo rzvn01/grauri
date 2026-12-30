@@ -1700,6 +1700,9 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
             _ if web => Some(Status::permission_denied("requests of websites are refused")),
             _ => None,
         };
+        if !open && (who.refused() || matches!(who, Access::Person(_))) {
+            crate::access::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let reads = only_reads_grpc(path);
         let (limit, most) = if reads { (limit.min(READ_LIMIT), 1_000_000) } else { (limit, 8_000_000) };
         let limit = if open { HEALTH_BYTES } else { limit };

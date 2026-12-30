@@ -135,5 +135,11 @@ assert send("GET", "/users", cookie=people["ana"], port=PORTS[1])[0] == 200 and 
 name = send("POST", "/snapshots", cookie=people["ana"], port=PORTS[1])
 assert name[0] == 200, name
 assert send("POST", "/auth/logout", {}, cookie=people["ana"], port=PORTS[1])[2] == "grauri="
+# Each sign-in is in the log of the instance that leads, once and with an address, also if it came through the other one.
+text = "".join(open(f"/tmp/accounts-{p}.log").read() for p in PORTS)
+for name in ("ana", "ed", "eda", "ray", "rae"):
+    assert text.count(f'sign-in of "{name}" from 127.0.0.1: accepted') == (2 if name == "ray" else 1), (name, text[-2000:])
+assert text.count('sign-in of "ed" from 127.0.0.1: refused') == 11 and text.count("sign-in with the API key from 127.0.0.1: ") == 2, text[-2000:]
+assert not [x for x in ("long password of", "wrong 1", MAIN, "grk_") if x in text], "a password or a key in the log"
 print("accounts ok", flush=True)
 both[1].kill()
