@@ -3,11 +3,12 @@
 
 usage: crowd.py <url of the service> <minutes> [writers=32] [searchers=8] [url of pod 1] [url of pod 2] ...
        crowd.py local <grauri program> <minutes> [writers] [searchers]
-GRAURI_API_KEY is the key. The first way stops nothing itself, chaos.py can run beside it. The
-second way starts two servers on one directory, behind an address that leads every new connection
-to a server that is ready. It stops the leader after 10 seconds and then every 20 to 40 seconds,
-in turn with SIGTERM, with SIGKILL, and with SIGSTOP for longer than a takeover takes, and lets it
-run again. Each stop gets a line; "taken_over" says whether the other server led by then.
+GRAURI_API_KEY is the key. The test deletes the collection crowd and makes it again. The first way
+stops nothing itself, chaos.py can run beside it. The second way starts two servers on one
+directory, behind an address that leads every new connection to a server that is ready. It stops
+the leader after 10 seconds and then every 20 to 40 seconds, in turn with SIGTERM, with SIGKILL,
+and with SIGSTOP for longer than a takeover takes, and lets it run again. Each stop gets a line;
+"taken_over" says whether the other server led by then.
 SEED=<number> makes the changes of an earlier run again, but not at the same moments. The first
 line names the number.
 
@@ -22,19 +23,21 @@ knows what was really sent. Exit code 1 and a line "WRONG ..." at the first wron
       point back. Every writer reads its last changes again, searchers check all that they get.
   (b) A shared point shows only values that were really sent, and the counter of one writer never
       goes back between two reads with consistency=all of which the second began after the first
-      ended.
+      ended. A read that began after a change was acknowledged shows no value, of any writer, that
+      was acknowledged before this change was sent.
   (c) Every minute, or every 15 seconds in runs under 10 minutes, all clients pause. Then every
       point of every writer is compared through the service with consistency=all and with every
       pod by itself, which may take 10 minutes to be there again or to catch up. Every shared
-      point has the same value on all pods, the last acknowledged one of one of the writers.
+      point has the same value on all pods: the last acknowledged one of a writer that (b) allows.
   (d) The results of a search with a filter fulfil the filter, and no result shows a version
       that was never written.
 One line for each pause, and one for the whole run at the end:
-  changes_s, searches_s  acknowledged changes and searches in a second
+  changes_s, searches_s  acknowledged changes and searches in a second, without reads by id
   change_ms, search_ms   median, 95 %, 99 % and the longest time, sending again included
   outages, no_ack        how often no writer at all got a change acknowledged for more than a
                          second, and the longest such time; the pauses do not count
   behind                 seconds until each pod showed the same as the service, with the reading
+                         of this pod and of those before it
   memory_mb              one number for each pod
   gave_up                changes that got no answer within 30 seconds
 A failed change that took longer than two seconds gets a line that says where it waited.
@@ -42,8 +45,9 @@ A failed change that took longer than two seconds gets a line that says where it
 What this test cannot show:
   - a wrong state that its writer replaced before anybody read it
   - points that a search should have found and did not, and wrong scores
-  - that a shared point lost its newest acknowledged value, if it shows the last one of another
-    writer and all pods agree
+  - that a shared point lost its newest acknowledged value, if it shows one of another writer that
+    was under way at the same time: either of the two may be the last
+  - a wrong vector, unless its page is one of the 5 % that are read with vectors
   - faults that need a network file system, a cut network, a full disk or several cells: the
     servers of the second way share a directory of one machine
   - which stop caused what in Kubernetes: there it sees only the outages
@@ -51,10 +55,12 @@ A copy of a change that got no answer within 30 seconds can still be carried out
 changes. That looks like an older state and is no fault of the server. So if gave_up is not 0, or
 such a failed change has a line, look at the order of the changes behind WRONG first.
 
-Proof that it can fail, once after half of the time: SABOTAGE=lose deletes one point of a writer
-without telling it, SABOTAGE=back writes a deleted point again, and SABOTAGE=old sets a shared
-point back to an earlier counter of the same writer. Each such run must end with WRONG. They prove
-(a) and (b); for (c) and (d) there is no such proof."""
+Proof that it can fail, once after half of the time: SABOTAGE=back writes a deleted point again.
+In a pause, SABOTAGE=lose deletes one point of a writer without telling it, SABOTAGE=old sets a
+shared point back to an earlier counter of the same writer, and SABOTAGE=other to an older value of
+another writer. Each such run must end with WRONG. back proves (a), old and other prove (b), and
+lose proves the comparison of all points in (c); for (d) there is no such proof. Exit code 2 if the
+run was too short to carry out the sabotage."""
 import collections, functools, http.client, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.parse
 
 LOCAL = sys.argv[1] == "local"
@@ -64,8 +70,8 @@ URL, PODS = sys.argv[1], [a for a in more if not a.isdigit()]
 SEED, SABOTAGE, sabotaged = int(os.environ.get("SEED", time.time_ns() % 10**9)), os.environ.get("SABOTAGE", ""), []
 HEAD = {"content-type": "application/json", "api-key": os.environ.get("GRAURI_API_KEY", "")}
 CONNECT, ANSWER, PATIENCE, INTERVAL, DIM, SHARED, C = 3, 30, 600, 60 if MINUTES >= 10 else 15, 16, 10_000_000, "/collections/crowd"
-if SABOTAGE not in ("", "lose", "old", "back"):
-    raise SystemExit("SABOTAGE must be lose, old or back")
+if SABOTAGE not in ("", "lose", "old", "other", "back"):
+    raise SystemExit("SABOTAGE must be lose, old, other or back")
 if LOCAL:
     BIN, BASE, ROOT = sys.argv[2], int(os.environ.get("PORT", 7400)), tempfile.mkdtemp(prefix="crowd-")
     HEAD["api-key"] = "the-key-of-the-crowd"
@@ -77,8 +83,9 @@ mine, before, written = [{} for _ in range(W)], [{} for _ in range(W)], set()
 begun, acked, locks = [0] * W, [0] * W, [threading.Lock() for _ in range(W)]
 # The last changes of each writer: counter, first sent, answered, how often it was sent.
 past = [collections.deque(maxlen=400) for _ in range(W)]
-# The highest counter of each writer that a finished read with consistency=all saw on a shared point.
-high = collections.defaultdict(dict)
+# For each shared point and writer, the highest counter that was acknowledged or seen by a finished read
+# with consistency=all, and the last acknowledged change: counter, when it was sent, when it was answered.
+high, latest = collections.defaultdict(dict), collections.defaultdict(dict)
 cv, paused, resting, finished, wrong = threading.Condition(), [False], [0], threading.Event(), []
 tl, quiet, kept, behind, worst = threading.Lock(), [0.0], threading.local(), [0.0] * len(PODS), [0.0] * len(PODS)
 times, total = [{"change": collections.Counter(), "search": collections.Counter()} for _ in range(2)]
@@ -134,6 +141,9 @@ def call(method, path, body=None, pod=None, who=None):
         now = time.time()
         if status == 200:
             return json.loads(raw)["result"] if path != "/metrics" else raw.decode()
+        # The first sending can have made the collection although its answer was lost.
+        if status == 409 and (method, path) == ("PUT", C) and kept.tries > 1:
+            return None
         assert status in again_after, f"{method} {path}: {status} {raw[:300]}"
         if who and now - t > 2:
             say({"failed_after": round(now - t, 2), "step": step, "why": str(why), "request": f"{method} {path}", "who": who, "at": stamp(now)})
@@ -223,6 +233,12 @@ def look_again(w, ids):
     assert not bad, f"writer {w} read again after its change {acked[w]}, {len(bad)} wrong: {'; '.join(bad[:5])}"
 
 
+def known():
+    """What acknowledged changes and finished reads have shown of the shared points until now."""
+    with tl:
+        return {i: (dict(h), dict(latest[i])) for i, h in high.items()}
+
+
 def judge(found, floor, top, was, strict, asked=()):
     """Checks (a), (b) and (d) for the points of one answer. floor, top and was are from before the request."""
     for p in found:
@@ -231,7 +247,12 @@ def judge(found, floor, top, was, strict, asked=()):
             w, n = pay["writer"], pay["n"]
             assert 1 <= n <= begun[w] and plan(w, n) == ("shared", (i,)), f"shared point {i} shows {pay}, which nobody sent"
             if strict:
-                assert n >= top.get(i, {}).get(w, 0), f"shared point {i} went back to the counter {n} of writer {w} after a read had shown {top[i][w]}"
+                most, acks = top.get(i, ({}, {}))
+                assert n >= most.get(w, 0), f"shared point {i} went back to the counter {n} of writer {w} after {most[w]} was read or acknowledged"
+                # What was answered before another change was sent is older than that change.
+                x, (m, sent, _) = max(acks.items(), key=lambda a: a[1][1], default=(w, (0, 0, 0)))
+                own = acks.get(w, (0, 0, 0))
+                assert own[0] != n or own[2] >= sent, f"shared point {i} shows the older counter {n} of writer {w} after the counter {m} of writer {x} was acknowledged"
                 with tl:
                     high[i][w] = max(high[i].get(w, 0), n)
             continue
@@ -273,12 +294,16 @@ def writer(w):
             what = ("POST", "/points/delete?wait=true", {"points": ids}) if kind == "delete" else ("POST", "/points/payload?wait=true", {"payload": {"seen": op}, "points": ids})
         again = False
         if ids:
-            t = time.time()
+            t, sent = time.time(), time.monotonic()
             past[w].append([op, stamp(t), None, None])
             call(what[0], C + what[1], what[2], who=f"writer {w} change {op}")
             note("change", t)
             past[w][-1][2:] = stamp(time.time()), kept.tries
             again = kept.tries > 1
+            if kind == "shared":
+                with tl:
+                    high[ids[0]][w] = max(high[ids[0]].get(w, 0), op)
+                    latest[ids[0]][w] = op, sent, time.monotonic()
         with locks[w]:
             if kind == "upsert":
                 for p in rows:
@@ -296,11 +321,11 @@ def writer(w):
             acked[w] = op
         if kind != "shared":
             last.update(ids)
-        if w == 0 and SABOTAGE in ("lose", "back") and not sabotaged and time.time() - start > MINUTES * 30 and (m if SABOTAGE == "lose" else gone[0]):
+        if w == 0 and SABOTAGE == "back" and not sabotaged and time.time() - start > MINUTES * 30 and gone[0]:
             # A change that the model does not know, and the read again at once.
-            i = min(m if SABOTAGE == "lose" else gone[0])
+            i = min(gone[0])
             sabotaged.append(i)
-            call("POST", C + "/points/delete?wait=true", {"points": [i]}) if SABOTAGE == "lose" else call("PUT", C + "/points?wait=true", {"points": [row(i, gone[0][i][1])]})
+            call("PUT", C + "/points?wait=true", {"points": [row(i, gone[0][i][1])]})
             last.add(i)
             again = True
         if last and (op % 5 == 0 or again):
@@ -319,8 +344,7 @@ def searcher(s):
     while rest(r, 6 if r.random() < 0.03 else 0.1):
         strict, kind, w, g = r.random() < 0.5, r.randrange(4), r.randrange(W), r.randrange(50)
         floor = {x: snapshot(x) for x in (range(W) if kind < 2 else [w])} if strict and kind < 3 else {}
-        with tl:
-            top, was = {i: dict(h) for i, h in high.items()}, set(written)
+        top, was = known(), set(written)
         t, q = time.time(), "?consistency=all" * strict
         if kind < 2:
             body = {"query": vector(r.randrange(1 << 30)), "limit": 5, "with_payload": True}
@@ -331,7 +355,8 @@ def searcher(s):
         else:
             asked = r.sample(range(w * 1000, w * 1000 + 1000), 20) if kind == 2 else [SHARED + j for j in range(16)]
             found = call("POST", C + "/points" + q, {"ids": asked, "with_payload": True})
-        note("search", t)
+        if kind < 2:
+            note("search", t)
         judge(found, floor, top, was, strict, asked)
 
 
@@ -351,18 +376,18 @@ def scroll(pod=None):
 def compare():
     """Check (c), while all clients rest: the models, the service and every pod by itself show the same."""
     want = {i: s for m in model for i, s in m.items()}
-    with tl:
-        top = {i: dict(h) for i, h in high.items()}
+    top = known()
     got = scroll()
     own = {i: (p["v"], p.get("seen", 0)) for i, p in got.items() if i < SHARED}
     bad = [differ(i, want.get(i), own.get(i)) for i in sorted(want.keys() | own.keys()) if want.get(i) != own.get(i)]
+    bad += [f"point {i} shows {p}, its group is {i % 50}" for i, p in got.items() if i < SHARED and p.get("group") != i % 50]
     assert not bad, f"through the service, {len(bad)} wrong: {'; '.join(bad[:5])}"
     judge([{"id": i, "payload": p} for i, p in got.items() if i >= SHARED], {}, top, written, True, sorted(written))
     for i in sorted(written):
         last = sorted((w, mine[w][i]) for w in range(W) if i in mine[w])
         assert (got[i]["writer"], got[i]["n"]) in last, f"shared point {i} shows {got[i]}, the last acknowledged values (writer, counter) are {last}"
+    t = time.time()
     for k, pod in enumerate(PODS):
-        t = time.time()
         while (there := scroll(pod)) != got and time.time() - t < PATIENCE:
             time.sleep(0.2)
         behind[k] = max(behind[k], time.time() - t)
@@ -481,7 +506,10 @@ def stops():
             # Longer than a takeover takes, so the other one leads when this one goes on.
             time.sleep(r.uniform(4, 8))
         else:
-            procs[i].wait()
+            try:
+                procs[i].wait(60)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"server {i} still runs 60 seconds after {how.name}")
             time.sleep(r.uniform(0, 3))
         taken = leads(1 - i)
         procs[i].send_signal(signal.SIGCONT) if how == signal.SIGSTOP else start_server(i)
@@ -491,8 +519,18 @@ def stops():
         wait = max(0, began + r.uniform(20, 40) - time.time())
 
 
-def set_back():
-    """SABOTAGE=old: after a read saw the shared points, one gets an earlier counter of the same writer."""
+def spoil():
+    """SABOTAGE in a pause: a point is lost, or a shared point gets an older value of its writer or of another one."""
+    if SABOTAGE == "lose":
+        sabotaged.append(min(model[0]))
+        return call("POST", C + "/points/delete?wait=true", {"points": sabotaged})
+    if SABOTAGE == "other":
+        # The value that was answered first, of those that another writer replaced later.
+        old = min(((a[2], i, w, a[0]) for i, h in latest.items() for w, a in h.items() if a[2] < max(b[1] for b in h.values())), default=None)
+        if old:
+            sabotaged.append(old[1])
+            call("PUT", C + "/points?wait=true", {"points": [common(*old[1:])]})
+        return
     found = call("POST", C + "/points?consistency=all", {"ids": sorted(written), "with_payload": True})
     judge(found, {}, {}, set(), True)
     # Best one that its writer wrote at least twice, so the earlier counter was really sent.
@@ -511,7 +549,9 @@ def conduct():
     # For a moment, the other pods may show an older collection or none.
     time.sleep(1)
     for pod in PODS:
+        t = time.time()
         while scroll(pod):
+            assert time.time() - t < PATIENCE, f"{pod} still shows an earlier collection after {PATIENCE} seconds"
             time.sleep(0.2)
     again_after.discard(404)
     clients, active = [threading.Thread(target=run, args=a) for a in [(writer, w) for w in range(W)] + [(searcher, s) for s in range(S)]], 0.0
@@ -527,8 +567,8 @@ def conduct():
                     cv.wait(1)
             seconds = time.time() - since
             active += seconds
-            if SABOTAGE == "old" and not sabotaged and written and time.time() - start > MINUTES * 30:
-                set_back()
+            if SABOTAGE not in ("", "back") and not sabotaged and written and model[0] and time.time() - start > MINUTES * 30:
+                spoil()
             report(seconds, compare())
             with cv:
                 paused[0] = False
