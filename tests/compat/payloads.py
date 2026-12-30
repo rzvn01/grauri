@@ -224,6 +224,8 @@ try:
         finally:
             p.poll() is None and crash()
             subprocess.run(["umount", small])
+    else:
+        print("SKIPPED payloads: a full cache was not tested, because no small file system could be mounted (needs root)", flush=True)
 finally:
     p.poll() is None and crash()
     shutil.rmtree(data, ignore_errors=True)

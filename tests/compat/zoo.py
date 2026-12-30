@@ -5,6 +5,7 @@ The references come from zoo-reference.py."""
 import json, os, subprocess, sys, tempfile, time, warnings
 import numpy as np
 from qdrant_client import QdrantClient, models as m
+from ready import ready
 
 warnings.filterwarnings("ignore")
 binary, directory, files = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -23,7 +24,7 @@ def refused(f):
 
 
 try:
-    time.sleep(1.5)
+    ready(PORT, p)
     for file in files:
         r = json.load(open(file))
         name, size = r["model"], len(r["documents"][0])

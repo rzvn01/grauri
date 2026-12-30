@@ -109,3 +109,4 @@ finally:
     for s in servers.values():
         s.kill(), s.wait()
     subprocess.run(["umount", root])
+sys.exit(not all(good))

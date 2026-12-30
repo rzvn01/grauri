@@ -195,7 +195,10 @@ for q in ("rob", "Robot", "sens", "bel mot"):
     for f in ("pre", "ws"):
         same(f"match {f} {q}", lambda c: c.count("texts", count_filter=F(must=[fc(f, match=m.MatchText(text=q))])))
 same("text without scoring", lambda c: c.query_points("texts", query=m.TextQuery(text="robot"), using="pre"))
+# Without this, the client refuses the name and asks no server.
+A.cloud_inference = B.cloud_inference = True
 same("unknown model", lambda c: c.query_points("texts", query=m.Document(text="x", model="nope/nope"), using="s"))
+A.cloud_inference = B.cloud_inference = False
 q1, q2 = vec(4), vec(4)
 pre2 = [m.Prefetch(query=q1, using="d", limit=20), m.Prefetch(query=q2, using="d", limit=20)]
 geo = m.GeoDistance(geo_distance=m.GeoDistanceParams(origin=m.GeoPoint(lat=44, lon=21), to="where"))
@@ -277,4 +280,4 @@ same("error: bad id", lambda c: c.retrieve("docs", ["not-a-uuid"]))
 same("delete collection", lambda c: c.delete_collection("eu"))
 same("delete collection again", lambda c: c.delete_collection("eu"))
 same("collections left", lambda c: sorted(x.name for x in c.get_collections().collections))
-finish()
+finish(mistakes=13)

@@ -2,13 +2,14 @@
 """Large answers over gRPC: errors stay readable, and clients that read nothing do not fill the memory. usage: slow_clients.py <binary>"""
 import os, socket, struct, subprocess, sys, tempfile, time
 from qdrant_client import QdrantClient, models as m
+from ready import ready
 port = 8394; b = sys.argv[1]
 p = subprocess.Popen([b], env={**os.environ, "GRAURI_DATA": tempfile.mkdtemp(), "GRAURI_ADDRESS": f"127.0.0.1:{port}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port+1}"}, stdout=subprocess.DEVNULL)
 rss = lambda: int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4096 >> 20
 fr = lambda t, f, s, d=b"": struct.pack(">I", len(d))[1:] + bytes([t, f]) + struct.pack(">I", s) + d
 lit = lambda k, v: b"\0" + bytes([len(k)]) + k + bytes([len(v)]) + v
 try:
-    time.sleep(1); c = QdrantClient(url=f"http://127.0.0.1:{port}", grpc_port=port + 1, prefer_grpc=True, timeout=60)
+    ready(port, p); c = QdrantClient(url=f"http://127.0.0.1:{port}", grpc_port=port + 1, prefer_grpc=True, timeout=60)
     c.create_collection("t", vectors_config=m.VectorParams(size=8, distance="Dot")); c.upsert("t", [m.PointStruct(id=0, vector=[1] * 8, payload={"t": "x" * 2000})], wait=True)
     from qdrant_client import grpc as g
     msg = g.GetPoints(collection_name="t", ids=[g.PointId(num=0)] * 40000, with_payload=g.WithPayloadSelector(enable=True)).SerializeToString(); msg = b"\0" + struct.pack(">I", len(msg)) + msg

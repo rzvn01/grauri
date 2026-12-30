@@ -288,7 +288,7 @@ def proof():
 
 def versions():
     if not OLD:
-        return print("versions: no older binary was given")
+        return print("SKIPPED versions: backups of an older version and going back to it were not tested, because no older binary was given", flush=True)
     data = server(0, "versions", binary=OLD)
     create(0, "docs")
     put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(500)])

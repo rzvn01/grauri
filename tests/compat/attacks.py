@@ -96,19 +96,22 @@ many = [threading.Thread(target=send, args=("PUT", "/collections/a/points"), kwa
 alive("requests that need much memory")
 
 assert send("POST", "/collections/a/points/search/matrix/pairs", {"sample": 30000}, READ)[0] == 400
-slow, times = threading.Thread(target=send, args=("POST", "/collections/a/points/search/matrix/pairs", {"sample": 2000}, READ)), []
+answer, found, times = [], set(), []
+slow = threading.Thread(target=lambda: answer.append(send("POST", "/collections/a/points/search/matrix/pairs", {"sample": 2000}, READ)[0]))
 slow.start()
 while slow.is_alive():
     t = time.time()
-    send("POST", "/collections/a/points/query", {"query": [1, 1, 1, 1]})
+    found.add(send("POST", "/collections/a/points/query", {"query": [1, 1, 1, 1]})[0])
     times.append(time.time() - t)
-assert max(times, default=0) < 1, f"a search waited {max(times):.1f} s"
+# The last search may have ended after the expensive request. Only the others ran beside it.
+assert answer == [200] and found == {200} and len(times) > 1, f"the expensive request gave {answer}, and {len(times)} searches beside it {found}"
+assert max(times) < 1, f"a search waited {max(times):.1f} s"
 assert send("POST", "/collections/a/points/scroll", {"with_payload": ["a[]", "a[].b", "a.b.c"], "limit": 5}, READ)[0] == 200
 assert send("POST", "/collections/a/points/query", {"query": {"nearest": [1, 1, 1, 1], "mmr": {"diversity": 0.5}}, "limit": 2, "params": {"hnsw_ef": 10**9}}, READ)[0] == 200
 send("PUT", "/collections/a/index?wait=true", {"field_name": "t", "field_schema": {"type": "text", "tokenizer": "prefix"}})
 for i in range(3):
     send("PUT", "/collections/a/points?wait=true", {"points": [{"id": 5000 + i, "vector": {}, "payload": {"t": " ".join(chr(97 + (k + i) % 26) * 1000 + str(k) for k in range(3000))}}]}, only("prw"))
-alive("expensive requests")
+alive(f"expensive requests, {len(times)} searches beside one of them")
 
 name = json.loads(send("POST", "/collections/a/snapshots")[1])["result"]["name"]
 idle = []

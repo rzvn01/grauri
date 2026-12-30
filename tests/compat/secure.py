@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """TLS, API keys and certificate renewal. usage: secure.py <binary>   (needs openssl)"""
-import os, socket, ssl, subprocess, sys, tempfile, time
+import os, socket, ssl, subprocess, sys, tempfile, threading, time
 from qdrant_client import QdrantClient, models as m
+from ready import ready
 
 d = tempfile.mkdtemp()
 cert, key = f"{d}/tls.crt", f"{d}/tls.key"
@@ -32,7 +33,7 @@ for wrong in ({"GRAURI_API_KEY": ""}, {"GRAURI_READ_ONLY_API_KEY": "full"}, {"GR
     assert p.wait(10) == 2, wrong
 make("first")
 p = run(GRAURI_TLS_CERT=cert, GRAURI_TLS_KEY=key)
-time.sleep(1)
+ready(7601, p, cert)
 os.environ["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] = cert
 common = dict(url="https://127.0.0.1:7601", grpc_port=7602, verify=cert, check_compatibility=False)
 for grpc in (False, True):
@@ -59,6 +60,18 @@ def served():
         return t.getpeercert(True)
 
 
+said = []
+threading.Thread(target=lambda: [said.append(line) for line in p.stdout], daemon=True).start()
+
+
+def says(what):
+    """The server looks at the files once a minute, and says what it did."""
+    end = time.time() + 130
+    while not any(what in line for line in said):
+        assert time.time() < end, f"the server never said: {what}, but {said[-5:]}"
+        time.sleep(0.2)
+
+
 # A silent client must not block others.
 idle = [socket.create_connection(("127.0.0.1", 7601)) for _ in range(100)]
 t = time.time()
@@ -66,10 +79,10 @@ first = served()
 QdrantClient(**common, api_key="full").get_collections()
 assert time.time() - t < 2
 open(cert, "w").write("broken")
-time.sleep(62)
+says("certificate not reloaded")
 assert served() == first, "a broken file must not replace the certificate"
 make("second")
-time.sleep(62)
+says("certificate reloaded")
 assert served() != first, "the new certificate is not used"
 p.terminate()
 assert p.wait(15) == 0

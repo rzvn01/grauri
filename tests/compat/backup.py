@@ -4,6 +4,7 @@
 usage: backup.py <grauri binary> <https://server/bucket> <access key> <secret key> <CA file>
 The bucket must exist and be empty; it is used and changed."""
 import atexit, json, os, random, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 import boto3, requests
 from botocore.config import Config
@@ -124,15 +125,19 @@ stop.set()
 t.join()
 server(7810)
 n = wait(7810)
-# A new leader has no time of the last backup until it has asked the bucket.
-known = metric(7810, "last_success_timestamp_seconds")
-assert known is None or time.time() - known < 600, known
 for name, low, high in moments:
     for x in "ab":
         assert ask(7810, "/restore", backup=name, collection=x, replace=True)[0] == 200
     a, b = (n.retrieve(x, [1])[0].payload["n"] for x in "ab")
     assert b <= a <= b + 1 and low <= b and a <= high + 1, (a, b, low, high)
 print("backup: each one shows a single moment, also while data changes")
+# A new server does not name the time until it has asked the bucket for the last backup. That one is young enough, so it makes none of its own.
+newest, end = datetime.strptime(moments[-1][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp(), time.time() + 60
+while (last := metric(7810, "last_success_timestamp_seconds")) is None:
+    assert time.time() < end, "a new server does not know the last backup"
+    time.sleep(0.5)
+assert last == newest, f"a new server made a backup of its own: {last}, the last one was {newest:.0f}"
+print("backup: a new server knows the last one and makes none of its own")
 
 full = {x: everything(c, x) for x in ("many", "big", "empty", "a", "b")}
 time.sleep(1.1)
