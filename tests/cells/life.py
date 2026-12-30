@@ -4,8 +4,9 @@ that move to other cells, a new certificate, snapshots of collections in parts, 
 restored into new servers.
 usage: life.py <grauri binary> [part ...]
 
-Needs openssl for the certificate. The parts backup, moment, separate, away and refused need an S3 server:
-S3, S3_KEY, S3_SECRET and S3_CA. The part separate shows what happens without sets, so it has to fail."""
+Needs openssl for the certificate. The parts backup, moment, moving, separate, away and refused need an S3
+server: S3, S3_KEY, S3_SECRET and S3_CA. The part separate shows what happens without sets, so it has
+to fail."""
 import atexit, http.client, json, os, random, re, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, uuid
 
 BIN, KEY, BASE = sys.argv[1], "the-key-of-all-cells", int(os.environ.get("PORT", 7500))
@@ -796,6 +797,73 @@ def one_moment(part, back):
     assert not torn, f"batches of {size} points of which only some are there: {dict(list(torn.items())[:8])}"
     assert before <= set(found), f"missing: {sorted(before - set(found))[:8]}"
     assert len(found) < total, "the last batches were written after the backup"
+
+
+def moving():
+    """Backups of all cells while parts go from cell to cell and others write. Every one of them is
+    restored: it has each batch as a whole or not at all, and all points from before the first move."""
+    env = lambda n: stored("moving", n)
+    start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, GRAURI_SLOW_MOVE_MS="25", **env("a"))
+    ok(A, "PUT", "/collections/f", {"vectors": {"size": 2, "distance": "Dot"}, "shard_number": 3})
+    size, numbers, done, end = 12, iter(range(10**9)), set(), threading.Event()
+    put = lambda n, text: ok(A, "PUT", "/collections/f/points?wait=true", {"points": [{"id": n * size + i, "vector": [n, i], "payload": {"batch": n, "text": text}} for i in range(size)]}, timeout=100)
+    # Each part needs several pages, so there is time between the first and the last of them.
+    for _ in range(400):
+        n = next(numbers)
+        put(n, "x" * 1500), done.add(n)
+    wrong, moves = [], {"done": 0, "given up": 0}
+
+    def guarded(f):
+        def g():
+            try:
+                while not end.is_set():
+                    f()
+            except BaseException as e:
+                wrong.append(repr(e)[:400])
+        return g
+
+    def write():
+        n = next(numbers)
+        put(n, ""), done.add(n)
+        time.sleep(0.02)
+
+    def move():
+        part = moves["done"] % 3
+        there = ok(A, "GET", "/collections/f/cluster")
+        at = {s["shard_id"]: s.get("peer_id", 0) for s in there["local_shards"] + there["remote_shards"]}[part]
+        status, body = ask(A, "POST", "/collections/f/cluster", {"move_shard": {"shard_id": part, "from_peer_id": at, "to_peer_id": (at + 1) % 3}}, timeout=100)
+        assert status in (200, 409, 502), (status, body)
+        moves["done" if status == 200 else "given up"] += 1
+    all = [threading.Thread(target=guarded(f)) for f in (write, write, move)]
+    [t.start() for t in all]
+    sets, until = [], time.time() + 25
+    while time.time() < until and not wrong:
+        before = set(done)
+        status, body = ask(A, "POST", "/backups", timeout=100)
+        if status == 200:
+            sets.append((body["result"]["set"], before, moves["done"]))
+        time.sleep(0.3)
+    end.set(), [t.join() for t in all]
+    stop()
+    assert not wrong and moves["done"] >= 6 and len(sets) >= 4, (wrong, moves, len(sets))
+    kept = sets[-8:]
+    for i, (name, before, _) in enumerate(kept):
+        for n in "abd":
+            os.rename(f"{ROOT}/{n}", f"{ROOT}/old-moving-{i}-{n}")
+        start("b", B, **env("b")), start("d", D, **env("d")), start("a", A, GRAURI_CELLS=OTHERS, **env("a"))
+        [ok(p, "POST", "/backups/restore", {"set": name}) for p in (A, B, D)]
+        found, offset = {}, None
+        while True:
+            page = ok(A, "POST", "/collections/f/points/scroll", {"limit": 2000, "offset": offset, "with_payload": ["batch"]})
+            for p in page["points"]:
+                found.setdefault(p["payload"]["batch"], []).append(p["id"])
+            offset = page["next_page_offset"]
+            if offset is None:
+                break
+        stop()
+        torn = {n: len(ids) for n, ids in found.items() if len(ids) != size}
+        assert not torn and before <= set(found), f"set {name}: {len(torn)} batches of which only some points are there: {dict(list(torn.items())[:8])}, missing {sorted(before - set(found))[:8]}"
+    print(f"moving: {len(sets)} backups of all cells during {moves['done']} moves ({moves['given up']} given up); the last {len(kept)} were restored and are whole", flush=True)
 
 
 def moment():
