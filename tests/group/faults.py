@@ -584,10 +584,13 @@ def carry_out(fault):
         for _ in range(20):
             if leader() == "a":
                 break
+            # The lead goes to whoever is least behind, and a volume on NFS is slower. So nobody else is there.
             n = leader()
+            third = ({"b", "c"} - {n}).pop()
+            end(third, signal.SIGKILL)
             end(n, signal.SIGTERM)
-            start(n)
-            ready(n)
+            [start(x) for x in (n, third)]
+            [ready(x) for x in (n, third)]
         assert leader() == "a", "the server with the volume on NFS never leads"
         hang(True)
         try:
