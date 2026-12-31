@@ -13,13 +13,13 @@ export function closeToast() {
   clearTimeout(timer)
   toast.set(null)
 }
-export function notify(text: string, action?: Action) {
+export function notify(text: string, action?: Action, stays = false) {
   clearTimeout(timer)
   toast.set({ text, action, form: null })
-  timer = setTimeout(closeToast, text.length > 60 ? 8000 : 3400)
+  if (!stays) timer = setTimeout(closeToast, text.length > 60 ? 8000 : 3400)
 }
 export function report(e: unknown) {
-  if (!(e instanceof SignedOutError)) notify(messageOf(e))
+  if (!(e instanceof SignedOutError)) notify(messageOf(e), { label: 'Close', run: closeToast }, true)
 }
 
 interface Question {

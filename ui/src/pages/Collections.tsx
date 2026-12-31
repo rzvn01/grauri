@@ -8,7 +8,7 @@ import { Dialog } from '@/parts/ui/dialog'
 import { Checkbox, ErrorText, Field, Input, Select } from '@/parts/ui/form'
 import { Cell, HeadCell, inRow, Row, SecondLine, Table, TableHead } from '@/parts/ui/table'
 import { go } from '@/route'
-import { count, messageOf } from '@/words'
+import { count, messageOf, pointsText } from '@/words'
 
 export function Collections() {
   const { data, error } = useCollections()
@@ -18,7 +18,7 @@ export function Collections() {
   const shown = data?.filter((c) => (c.name + ' ' + c.aliases.join(' ')).toLowerCase().includes(find.trim().toLowerCase()))
   return (
     <>
-      <PageHeader title="Collections" about={data && `${count(data.length)} collections with ${count(data.reduce((n, c) => n + (c.info?.points_count ?? 0), 0))} points.`}>
+      <PageHeader title="Collections" about={data && `${count(data.length)} ${data.length === 1 ? 'collection' : 'collections'} with ${pointsText(data.reduce((n, c) => n + (c.info?.points_count ?? 0), 0))}.`}>
         {create && <Button variant="primary" onClick={() => setAdding(true)}><Plus />New collection</Button>}
       </PageHeader>
       <div className="relative border-b px-(--edge) py-2">

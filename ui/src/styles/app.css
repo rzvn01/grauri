@@ -20,6 +20,7 @@
   --color-hover: var(--hover);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-field: var(--field);
   --color-ink: var(--ink);
   --color-muted: var(--muted);
   --color-faint: var(--faint);
@@ -53,6 +54,7 @@
     --hover: #f4f0fb;
     --line: #dfd9ea;
     --line-strong: #bdb3d0;
+    --field: #8f83a8;
     --ink: #2d2840;
     --muted: #625b78;
     --faint: #6a6380;
@@ -78,6 +80,7 @@
     --hover: #262139;
     --line: #342e49;
     --line-strong: #51486e;
+    --field: #70658f;
     --ink: #e8e4f3;
     --muted: #a39bb9;
     --faint: #928aa9;

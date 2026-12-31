@@ -6,6 +6,7 @@ import { Badge, Nothing, PageHeader, Part, ShownOnce } from '@/parts/bits'
 import { Button } from '@/parts/ui/button'
 import { Dialog } from '@/parts/ui/dialog'
 import { ErrorText, Field, Input } from '@/parts/ui/form'
+import { RowActions } from '@/parts/ui/menu'
 import { Cell, HeadCell, Row, SecondLine, Table, TableHead } from '@/parts/ui/table'
 import { ago, messageOf, moment } from '@/words'
 import { Access, collectionsText, roleNames, RulesDialog, useAccess } from './roles'
@@ -46,11 +47,11 @@ export function Users() {
             <TableHead>
               <HeadCell>User name</HeadCell>
               <HeadCell className="max-desk:hidden">Name</HeadCell>
-              <HeadCell className="w-36">Role</HeadCell>
+              <HeadCell className="w-36 max-sm:w-20">Role</HeadCell>
               <HeadCell className="max-desk:hidden">Collections</HeadCell>
               <HeadCell className="w-44 max-sm:hidden">Status</HeadCell>
               <HeadCell className="w-36 max-desk:hidden">Last sign-in</HeadCell>
-              <HeadCell className="w-100 max-desk:w-56 max-sm:w-44"><span className="sr-only">Actions</span></HeadCell>
+              <HeadCell className="w-100 max-desk:w-28"><span className="sr-only">Actions</span></HeadCell>
             </TableHead>
             <tbody>
               {data.users.map((u) => (
@@ -62,18 +63,14 @@ export function Users() {
                   <Cell className="max-sm:hidden"><Badge tone={u.disabled || u.locked ? 'bad' : u.mustChange ? 'warn' : 'good'}>{statusOf(u)}</Badge>{u.company && <span className="ml-2 text-muted">Company</span>}</Cell>
                   <Cell className="text-muted max-desk:hidden" title={moment(u.lastLogin)}>{ago(u.lastLogin)}</Cell>
                   <Cell>
-                    <span className="flex flex-wrap justify-end gap-x-3">
-                      {u.locked && <Button variant="link" onClick={() => act(u, { unlock: true }, 'User unlocked')}>Unlock</Button>}
-                      {!!Object.keys(u.documents).length && <Button variant="link" aria-label={'Rules of ' + u.username} onClick={() => setReading(u)}>Rules</Button>}
-                      {!u.company && <Button variant="link" onClick={() => setEditing(u)}>Edit</Button>}
-                      {u.username !== own && (
-                        <>
-                          {!u.company && <Button variant="link" onClick={() => void reset(u).catch(report)}>Reset password</Button>}
-                          <Button variant="link" onClick={() => act(u, { disabled: !u.disabled }, u.disabled ? 'User enabled' : 'User disabled')}>{u.disabled ? 'Enable' : 'Disable'}</Button>
-                          <Button variant="link" onClick={() => void remove(u).catch(report)}>Delete</Button>
-                        </>
-                      )}
-                    </span>
+                    <RowActions of={u.username} narrow="desk" all={[
+                      !u.company && { name: 'Edit', run: () => setEditing(u) },
+                      u.locked && { name: 'Unlock', run: () => act(u, { unlock: true }, 'User unlocked') },
+                      !!Object.keys(u.documents).length && { name: 'Rules', run: () => setReading(u) },
+                      u.username !== own && !u.company && { name: 'Reset password', run: () => void reset(u).catch(report) },
+                      u.username !== own && { name: u.disabled ? 'Enable' : 'Disable', run: () => act(u, { disabled: !u.disabled }, u.disabled ? 'User enabled' : 'User disabled') },
+                      u.username !== own && { name: 'Delete', run: () => void remove(u).catch(report) },
+                    ]} />
                   </Cell>
                 </Row>
               ))}

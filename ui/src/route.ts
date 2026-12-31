@@ -1,6 +1,13 @@
 import { createStore, useStore } from './lib/store'
 
-const read = () => location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent)
+const decoded = (part: string) => {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    return part
+  }
+}
+const read = () => location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decoded)
 const now = createStore(read())
 addEventListener('hashchange', () => {
   now.set(read())

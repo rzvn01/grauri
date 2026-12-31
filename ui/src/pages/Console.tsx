@@ -17,8 +17,8 @@ export function Console() {
     try {
       const v: unknown = method !== 'GET' && body.trim() ? JSON.parse(body) : undefined
       const start = performance.now()
-      const result = await call(method, path[0] === '/' ? path : '/' + path, v)
-      setAnswer({ text: JSON.stringify(result, null, 2), ms: Math.round(performance.now() - start) })
+      const result = await call(method, path[0] === '/' ? path : '/' + path, v, true)
+      setAnswer({ text: typeof result === 'string' ? result : JSON.stringify(result, null, 2), ms: Math.round(performance.now() - start) })
       if (method !== 'GET') void client.invalidateQueries()
     } catch (e) {
       setAnswer({ text: messageOf(e) })

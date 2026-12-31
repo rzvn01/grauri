@@ -46,7 +46,7 @@ export function Overview() {
         <Button asChild variant="primary"><a href="#/collections"><Layers />Collections</a></Button>
       </PageHeader>
       <div className="grid sm:grid-cols-2 desk:grid-cols-4">
-        <Tile name="Points" value={count(points)} line={`in ${count(all?.length)} collections`} />
+        <Tile name="Points" value={count(points)} line={`in ${count(all?.length)} ${all?.length === 1 ? 'collection' : 'collections'}`} />
         <Tile name="Search index" value={wanted ? Math.min(100, Math.round((done / wanted) * 100)) + ' %' : 'Not needed'} line={wanted ? (building.length ? 'searches are slower until it is complete' : 'complete') : 'small collections are compared completely'} share={wanted ? Math.min(1, done / wanted) : undefined} />
         <Tile name="Memory" value={size(info?.memory)} line={info?.leader === null || !info ? 'used by the server' : `used by ${info.instance ?? 'this instance'}, which ${info.leader ? 'leads' : 'stands by'}`} />
         <Tile name="Last backup" value={!info ? '…' : !info.backups ? 'Not set up' : info.last_backup ? ago(info.last_backup) : 'None yet'} line={info?.backups ? 'to S3, only new data is uploaded' : 'GRAURI_BACKUP_URL turns them on'} bad={!!old} />

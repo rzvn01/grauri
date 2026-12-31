@@ -4,7 +4,7 @@ export type Role = 'admin' | 'editor' | 'reader'
 export interface Me { username: string; name: string; role: Role; collections: string[] | null; mustChange: boolean; company: boolean }
 /** `company`: name of the accounts from the identity provider, if there is one. */
 export interface Session { user: Me | null; open: boolean; users: boolean; company: string | null }
-export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; memory: number | null; instance: string | null; now: number; disk?: { free: number; size: number; reserve: number } | null }
+export interface Info { version: string; models: { name: string; size: number }[]; backups: boolean; last_backup: number | null; backup_hours: number | null; leader: boolean | null; own_volumes?: boolean; memory: number | null; instance: string | null; now: number; disk?: { free: number; size: number; reserve: number } | null }
 export interface DenseVector { size: number; distance: string; datatype?: string; multivector_config?: object | null; hnsw_config?: object; quantization_config?: object }
 export interface Collection {
   points_count: number
@@ -18,7 +18,7 @@ export interface Point { id: Id; score?: number; payload?: Record<string, unknow
 /** Why a point is or is not in a result, for every level of a query. */
 export interface Failed { at: string; rule: string; condition?: unknown; values?: unknown[]; needs?: number; matched?: number; conditions?: Failed[] }
 export interface Why { exists?: boolean; returned?: boolean; place?: number | null; score?: number | null; rank?: number | null; ties?: number; compared?: number; failed?: Failed[]; reason: string | null; message: string }
-export interface Snapshot { name: string; size: number; creation_time: string; of: string; path: string }
+export interface Snapshot { name: string; size: number; creation_time: string; of: string; path: string; deleted?: boolean }
 /** `moment` and `until`: every time between them can be restored. Backups of older versions do not have them. */
 export interface BackupEntry { name: string; size: number; collections: Record<string, number>; check: { time: string; result: string; problem: string | null } | null; moment?: string; until?: string }
 export interface Limits { role: Role; collections: string[] | null; documents: Record<string, unknown> }
@@ -33,7 +33,7 @@ export class NoAnswerError extends Error {}
 const at = (path: string) => '..' + path
 const head = { 'content-type': 'application/json', 'x-grauri-page': '1' }
 
-export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function call<T>(method: string, path: string, body?: unknown, asText = false): Promise<T> {
   // A browser turns such a part into the address above it, which is something else.
   if (path.split('?')[0]!.split('/').some((p) => p === '.' || p === '..')) throw Error('A name of only dots cannot be used here.')
   let r: Response
@@ -42,13 +42,23 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   } catch {
     throw new NoAnswerError('The server does not answer. It may be restarting; try again in a moment.')
   }
-  const v = (await r.json().catch(() => ({}))) as { result?: T; status?: { error?: string } }
+  if (asText && r.ok && r.headers.get('content-type') === 'application/octet-stream') {
+    void r.body?.cancel()
+    return 'The answer is a file.' as T
+  }
+  const text = await r.text().catch(() => '')
+  let v: { result?: T; status?: { error?: string } }
+  try {
+    v = JSON.parse(text)
+  } catch {
+    v = {}
+  }
   if (r.status === 401 && !path.startsWith('/auth/')) {
     void client.invalidateQueries({ queryKey: ['me'] })
     throw new SignedOutError('You are signed out.')
   }
   if (!r.ok) throw v.status?.error ? Error(v.status.error) : new NoAnswerError(`The server answered ${r.status}.`)
-  return v.result as T
+  return asText && v.result === undefined ? (text as T) : (v.result as T)
 }
 
 export async function download(path: string, name: string) {

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { cn } from '@/lib/cn'
 
 export function PageHeader({ title, about, from, children }: { title: string; about?: ReactNode; from?: { name: string; to: string }; children?: ReactNode }) {
@@ -43,8 +43,12 @@ export const Code = ({ children, className }: { children: string; className?: st
 )
 /** A secret that is shown only now. */
 export function ShownOnce({ name, secret, note, onCopy }: { name: string; secret: string; note: string; onCopy: () => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    void ref.current?.scrollIntoView({ block: 'center' })
+  }, [secret])
   return (
-    <div className="mx-(--edge) mb-4 rounded-control border border-action bg-action-soft p-3" role="status">
+    <div ref={ref} className="mx-(--edge) mb-4 rounded-control border border-action bg-action-soft p-3" role="status">
       <p className="font-semibold">{name}</p>
       <p className="my-1.5 flex flex-wrap items-center gap-3">
         <code className="rounded-control bg-pane px-2 py-1 font-mono text-[15px] wrap-anywhere select-all">{secret}</code>

@@ -1,5 +1,7 @@
+import { Ellipsis } from 'lucide-react'
 import { DropdownMenu } from 'radix-ui'
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
+import { Button } from './button'
 
 /**
  * A button that opens a short list of links. It is not modal: the page behind it stays usable, and Radix then adds no
@@ -15,6 +17,23 @@ export function Menu({ button, children }: { button: ReactNode; children: ReactN
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
+  )
+}
+export function RowActions({ of, narrow, all }: { of: string; narrow: 'sm' | 'desk'; all: (false | { name: string; run: () => void })[] }) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const [first, ...rest] = all.filter((a) => a !== false)
+  if (!first) return null
+  const [wide, small] = narrow === 'sm' ? ['max-sm:hidden', 'sm:hidden'] : ['max-desk:hidden', 'desk:hidden']
+  return (
+    <span className="flex items-center justify-end gap-x-3">
+      <Button variant="link" aria-label={`${first.name}, ${of}`} onClick={first.run}>{first.name}</Button>
+      {rest.map((a) => <Button key={a.name} variant="link" className={wide} aria-label={`${a.name}, ${of}`} onClick={a.run}>{a.name}</Button>)}
+      {!!rest.length && (
+        <Menu button={<Button ref={trigger} variant="ghost" size="icon" className={small} aria-label={'More for ' + of}><Ellipsis /></Button>}>
+          {rest.map((a) => <MenuItem key={a.name}><button type="button" onClick={() => { trigger.current?.focus(); a.run() }}>{a.name}</button></MenuItem>)}
+        </Menu>
+      )}
+    </span>
   )
 }
 export const MenuItem = ({ children }: { children: ReactNode }) => (

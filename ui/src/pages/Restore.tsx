@@ -5,7 +5,7 @@ import { start, tellEnd } from '@/jobs'
 import { Button } from '@/parts/ui/button'
 import { Dialog } from '@/parts/ui/dialog'
 import { Checkbox, ErrorText, Field, Input, Select } from '@/parts/ui/form'
-import { backupTime, count, messageOf, second, sentence } from '@/words'
+import { backupTime, messageOf, pointsText, second, sentence } from '@/words'
 import { resultOf, type Span } from './Backups'
 
 /** What the server would restore, and what is there now. */
@@ -38,7 +38,6 @@ function toLocal(iso: string) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
 }
 const timesIn = (text: string) => [...new Set(text.match(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g))].filter((t) => !Number.isNaN(Date.parse(t)))
-const pointsText = (n?: number | null) => (n == null ? 'an unknown number of points' : n === 1 ? '1 point' : `${count(n)} points`)
 const collectionsText = (n: number) => (n === 1 ? '1 collection' : `${n} collections`)
 
 /** Chooses a backup or a time, then the collections. Nothing that exists is replaced without a last question. */

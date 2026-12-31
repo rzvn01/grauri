@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronsLeft, ChevronsRight, CircleUser, DatabaseBackup, FileArchive, Info as InfoIcon, KeyRound, Layers, LayoutDashboard, LogOut, Moon, SquareTerminal, Sun, UsersRound, type LucideIcon } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { call, client, useCollections, useInfo, useRights, useSession } from '@/api'
 import { cn } from '@/lib/cn'
 import { report } from '@/messages'
@@ -35,6 +35,10 @@ export function Shell() {
   const [page = 'overview'] = useRoute()
   const { admin } = useRights()
   const { data: all } = useCollections()
+  const menu = useRef<HTMLElement>(null)
+  useEffect(() => {
+    void menu.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' })
+  }, [page])
   const fold = () => {
     setShort(!short)
     remember('menu', short ? 'long' : 'short')
@@ -45,7 +49,7 @@ export function Shell() {
         <img src="./mark.svg" alt="" className="size-7 rounded-[7px]" />
         <span className={cn(short && 'desk:sr-only')}>Grauri</span>
       </a>
-      <nav aria-label="Main" className="flex min-w-0 flex-1 gap-1 max-desk:order-last max-desk:w-full max-desk:flex-none max-desk:overflow-x-auto desk:min-h-0 desk:flex-col desk:overflow-y-auto desk:px-2">
+      <nav ref={menu} aria-label="Main" className="flex min-w-0 flex-1 gap-1 max-desk:order-last max-desk:w-full max-desk:flex-none max-desk:overflow-x-auto desk:min-h-0 desk:flex-col desk:overflow-y-auto desk:px-2">
         {groups.filter((g) => !g.admin || admin).map((g) => (
           <div key={g.name} className="flex gap-1 desk:mb-3 desk:flex-col desk:gap-0.5">
             <p className={cn('px-2.5 pb-1 text-xs text-faint max-desk:hidden', short && 'sr-only')}>{g.name}</p>
@@ -53,7 +57,7 @@ export function Shell() {
               <a key={to} href={'#/' + to} title={short ? name : undefined} aria-current={page === to ? 'page' : undefined} className={cn('flex h-8 shrink-0 items-center gap-2.5 rounded-control px-2.5 text-muted hover:bg-hover hover:text-ink aria-[current=page]:bg-action-soft aria-[current=page]:font-semibold aria-[current=page]:text-ink', short && 'desk:justify-center desk:px-0')}>
                 <Icon className="size-4 shrink-0 stroke-[1.8]" />
                 <span className={cn(short && 'desk:sr-only')}>{name}</span>
-                {to === 'collections' && !!all?.length && <span className={cn('ml-auto text-xs text-faint max-desk:hidden', short && 'hidden')}>{count(all.length)}</span>}
+                {to === 'collections' && !!all?.length && <span className={cn('ml-auto text-xs max-desk:hidden', page === to ? 'text-muted' : 'text-faint', short && 'hidden')}>{count(all.length)}</span>}
               </a>
             ))}
           </div>

@@ -6,9 +6,22 @@ Versions below 1.0 can change settings and files between two versions. Every ver
 
 ## [Unreleased]
 
+### Added
+
+- Dashboard: a snapshot can be restored where it is listed. Snapshots of deleted collections stay in the list.
+- `GET /deleted/snapshots` lists the snapshots of deleted collections, for keys and users that can read all collections.
+
+### Changed
+
+- The files of the dashboard are sent compressed to browsers that accept it: about 160 KB instead of 515 KB for script and styles.
+- Dashboard: fields have a border that is easier to see. On narrow screens, the actions of a user or a snapshot are in a menu.
+
 ### Fixed
 
 - Dashboard: a key that is held down no longer confirms a question. Questions before something is deleted begin at Cancel, and their button is red.
+- Dashboard: a new temporary password or API key is always in view, also below a long list.
+- Dashboard: without a text model, the search asks for the ID of a point. The console shows answers that are not JSON.
+- Dashboard: messages about errors stay until they are closed. The menu of a phone shows the current page. After a point is deleted, the keyboard goes on at the next one. An address that cannot be read no longer stops the start.
 
 ## [0.18.1] - 2027-01-01
 

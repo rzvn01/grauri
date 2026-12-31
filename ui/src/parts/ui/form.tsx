@@ -1,7 +1,7 @@
 import type { ComponentProps, ReactNode } from 'react'
 import { cn } from '@/lib/cn'
 
-const box = 'h-8 w-full min-w-0 rounded-control border border-line-strong bg-pane px-2.5 text-sm text-ink placeholder:text-faint disabled:opacity-45'
+const box = 'h-8 w-full min-w-0 rounded-control border border-field bg-pane px-2.5 text-sm text-ink placeholder:text-faint disabled:opacity-45'
 
 export const Input = ({ className, ...rest }: ComponentProps<'input'>) => <input {...rest} className={cn(box, className)} />
 export const Textarea = ({ className, ...rest }: ComponentProps<'textarea'>) => <textarea {...rest} className={cn(box, 'h-auto min-h-16 resize-y py-1.5', className)} />

@@ -1,4 +1,5 @@
 export const count = (n?: number | null) => (n ?? 0).toLocaleString('en')
+export const pointsText = (n?: number | null) => (n == null ? 'an unknown number of points' : n === 1 ? '1 point' : `${count(n)} points`)
 export function size(n?: number | null) {
   if (!n) return '0 KB'
   return n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.ceil(n / 1e3) + ' KB'

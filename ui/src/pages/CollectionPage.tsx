@@ -8,7 +8,7 @@ import { Button } from '@/parts/ui/button'
 import { ErrorText, Field, Input, Select, Textarea } from '@/parts/ui/form'
 import { Cell, HeadCell, Row, Table, TableHead } from '@/parts/ui/table'
 import { go } from '@/route'
-import { count, messageOf, plain } from '@/words'
+import { count, messageOf, plain, pointsText } from '@/words'
 
 /** A point to look for others like it, from any list. */
 const similar = createStore<Id | null>(null)
@@ -29,7 +29,7 @@ export function CollectionPage({ name, tab }: { name: string; tab: string }) {
   const tabs = [['search', 'Search'], ['points', 'Points'], ['settings', 'Settings']] as const
   return (
     <>
-      <PageHeader title={name} from={{ name: 'Collections', to: '#/collections' }} about={`${count(info.points_count)} points · ${vectorsOf(info).map((v) => v.text).join(' · ') || 'no vectors'}`} />
+      <PageHeader title={name} from={{ name: 'Collections', to: '#/collections' }} about={`${pointsText(info.points_count)} · ${vectorsOf(info).map((v) => v.text).join(' · ') || 'no vectors'}`} />
       <nav aria-label="Collection" className="flex shrink-0 gap-6 border-b px-(--edge)">
         {tabs.map(([to, text]) => (
           <a key={to} href={`#/collections/${encodeURIComponent(name)}/${to}`} aria-current={tab === to ? 'page' : undefined} className="-mb-px border-b-2 border-transparent py-2 text-muted hover:text-ink aria-[current=page]:border-action aria-[current=page]:font-semibold aria-[current=page]:text-ink">{text}</a>
@@ -123,11 +123,12 @@ function Search({ name, info, server }: { name: string; info: Collection; server
     run.mutate({ text: String(wanted), way })
   }, [wanted]) // Only a new wish starts a search.
   const way = ways[Math.min(how, ways.length - 1)]
+  const point = way?.text.startsWith('Like the point')
   if (!way) return <Nothing>This collection has no vectors and no text index with scoring, so there is nothing to search with. The points are under Points.</Nothing>
   return (
     <>
       <Bar onSubmit={(e) => { e.preventDefault(); if (text.trim()) run.mutate({ text, way }) }}>
-        <Field name="Search for" className="min-w-60 flex-1"><Input value={text} onChange={(e) => setText(e.target.value)} required autoComplete="off" autoFocus /></Field>
+        <Field name={point ? 'Point ID' : 'Search for'} className="min-w-60 flex-1"><Input value={text} onChange={(e) => setText(e.target.value)} required autoComplete="off" autoFocus /></Field>
         <Field name="How" className="w-76"><Select value={Math.min(how, ways.length - 1)} onChange={(e) => setHow(Number(e.target.value))}>{ways.map((w, i) => <option key={w.text} value={i}>{w.text}</option>)}</Select></Field>
         <Field name="Results" className="w-20"><Input type="number" min={1} max={200} required value={limit} onChange={(e) => setLimit(e.target.value)} /></Field>
         <Button type="submit" variant="primary" aria-disabled={run.isPending || undefined}>Search</Button>
@@ -140,7 +141,7 @@ function Search({ name, info, server }: { name: string; info: Collection; server
           <WhyNot key={JSON.stringify(run.data.body)} name={name} body={run.data.body} />
         </section>
       ) : (
-        <Nothing>{run.isPending ? 'Searching …' : way.text.startsWith('Meaning') ? 'Describe what you look for, in any language the model knows.' : 'Enter what you look for.'}</Nothing>
+        <Nothing>{run.isPending ? 'Searching …' : way.text.startsWith('Meaning') ? 'Describe what you look for, in any language the model knows.' : point ? 'Enter the ID of a point.' : 'Enter what you look for.'}</Nothing>
       )}
     </>
   )
@@ -169,11 +170,14 @@ function PointLine({ name, point: p, onGone }: { name: string; point: Point; onG
     const [full] = await call<Point[]>('POST', link(name) + '/points', { ids: [p.id], with_vector: true, with_payload: false })
     setVectors(JSON.stringify(full?.vector ?? null, null, 1).replace(/\n\s+(?=-?[\d.])/g, ' '))
   }
-  async function remove() {
+  async function remove(button: HTMLElement) {
     if (!(await ask({ title: `Delete the point ${p.id}?`, text: 'This cannot be undone.', ok: 'Delete point', danger: true }))) return
     await call('POST', link(name) + '/points/delete?wait=true', { points: [p.id] })
+    const row = button.closest('li')
+    const next = (row?.nextElementSibling ?? row?.previousElementSibling)?.querySelector<HTMLElement>('[data-delete]') ?? document.getElementById('main')
     setGone(true)
     onGone()
+    next?.focus()
     notify('Point deleted')
     await client.invalidateQueries({ queryKey: ['collections'] })
   }
@@ -187,7 +191,7 @@ function PointLine({ name, point: p, onGone }: { name: string; point: Point; onG
       <p className="flex items-start gap-3">
         <Button variant="link" onClick={() => { similar.set(p.id); go(`/collections/${encodeURIComponent(name)}/search`) }}>Find similar</Button>
         <Button variant="link" aria-expanded={vectors !== null} onClick={() => void look().catch(report)}>Vectors</Button>
-        {edit && <Button variant="link" onClick={() => void remove().catch(report)}>Delete</Button>}
+        {edit && <Button variant="link" data-delete onClick={(e) => void remove(e.currentTarget).catch(report)}>Delete</Button>}
       </p>
       {vectors !== null && <Code className="col-span-full max-h-60 border">{vectors}</Code>}
     </li>
