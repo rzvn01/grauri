@@ -1,16 +1,45 @@
 name: Build Grauri
-# Runs for version tags and when started by hand, to save minutes.
+# The tests are those of tests/run.sh. Images are made only for version tags and by hand.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: never
 jobs:
-  test:
+  rust:
+    # A private repository pays for every minute, so there it runs only when it is asked for.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: RESULTS="$RUNNER_TEMP/results" tests/run.sh fmt clippy licences rust
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: results-rust
+          path: ${{ runner.temp }}/results
+  program:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: interface
+            tests: program names attacks accounts company secure snapshots stored documents explain slow-clients codes frameworks
+          - name: qdrant
+            tests: program compare compare-grpc compare-quantized compare-on-disk features features-grpc moving payloads
+          - name: faults
+            tests: program stranger group crowd cells-life cells-faults full-leader full-pair
+          - name: nfs
+            tests: program overwrite nfs-points nfs-kill nfs-takeover nfs-failover nfs-crash
     services:
       reference:
         image: qdrant/qdrant:v1.20.3
@@ -24,34 +53,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test --release
-          cargo build --release
-      - name: Compare with Qdrant
+      - name: Build
         run: |
-          pip install -q -r tests/requirements.txt
-          export GRAURI_ADDRESS=127.0.0.1:7333 GRAURI_GRPC_ADDRESS=127.0.0.1:7334 GRAURI_DATA="$RUNNER_TEMP/data"
-          target/release/grauri & sleep 2
-          python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
-          GRPC=1 python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
-          QUANTIZED=1 python tests/compat/compare.py http://127.0.0.1:6333 http://127.0.0.1:7333
-          python tests/compat/snapshots.py http://127.0.0.1:7333
-          python tests/integrations/frameworks.py http://127.0.0.1:7333
-          kill %1
-          python tests/compat/secure.py target/release/grauri
-        env:
-          HAYSTACK_TELEMETRY_ENABLED: "False"
-          MEM0_TELEMETRY: "False"
-      - name: Crash tests on NFS
+          pip install -q -r tests/requirements.txt cryptography
+          cargo build --release --bins
+      - name: Set up NFS
+        if: matrix.name == 'nfs'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq nfs-kernel-server nfs-common iptables > /dev/null
           sudo bash tests/nfs/setup.sh
-          for mode in kill points takeover; do sudo python3 tests/nfs/torture.py target/release/torture $mode 60 3; done
-          sudo mkdir /mnt/node2/api
-          sudo "$(command -v python)" tests/compat/crash.py target/release/grauri /mnt/node2/api 60
+      - name: Test
+        run: |
+          sudo env "PATH=$PATH" GRAURI_COMMIT="$GITHUB_SHA" GRAURI_BIN=target/release/grauri PYTHON="$(command -v python)" \
+            QDRANT_URL=http://127.0.0.1:6333 NFS_DIR=/mnt/node2 RESULTS="$RUNNER_TEMP/results" tests/run.sh ${{ matrix.tests }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: results-${{ matrix.name }}
+          path: ${{ runner.temp }}/results
   dashboard:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +86,7 @@ jobs:
           (cd ui && npm ci --no-audit --no-fund && npm run build)
           test -z "$(git status --porcelain web)" || { git status --short web; exit 1; }
   chart:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +106,8 @@ jobs:
           name: grauri-chart
           path: dist/*.tgz
   image:
-    needs: [test, dashboard, chart]
+    needs: [rust, program, dashboard, chart]
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -69,6 +69,7 @@ pub fn reserve(total: u64) -> u64 {
     (total / 20).min(512 << 20).max((160 << 20).min(total / 4))
 }
 
+/// Makes sure that names of files in a directory survive a crash.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -132,6 +133,7 @@ pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Creates a file that does not exist.
 pub fn create_new(path: &Path) -> io::Result<File> {
     // The files hold password hashes. Other accounts of the computer have no use for them.
     OpenOptions::new().write(true).create_new(true).mode(0o640).open(path)

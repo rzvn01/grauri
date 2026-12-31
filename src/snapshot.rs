@@ -139,6 +139,7 @@ impl Drop for Unfinished {
 /// How often a snapshot of everything begins if collections go away meanwhile.
 const TRIES: usize = 3;
 
+/// Writes a collection, or everything, into a file.
 pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     if let Some(c) = collection {
         db.get(c)?;
@@ -171,6 +172,7 @@ pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     write()
 }
 
+/// The files of a collection, or those of everything.
 pub fn list(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     if let Some(c) = collection {
         db.get(c)?;
@@ -183,6 +185,7 @@ pub fn list(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     Ok(Value::Array(all))
 }
 
+/// Deletes a file.
 pub fn delete(db: &Db, collection: Option<&str>, file: &str) -> ApiResult<Value> {
     fs::remove_file(path(db, collection, file)?).map_err(io)?;
     Ok(json!(true))
@@ -201,6 +204,7 @@ pub fn recover(db: &Db, collection: Option<&str>, location: &str, replace: bool)
     read(db, collection, &path(db, from, file)?, replace)
 }
 
+/// Brings the contents of a file back.
 pub fn read(db: &Db, collection: Option<&str>, file: &std::path::Path, replace: bool) -> ApiResult<Value> {
     let mut f = BufReader::with_capacity(1 << 20, fs::File::open(file).map_err(io)?);
     let done = db.import(collection, replace, &mut f)?;

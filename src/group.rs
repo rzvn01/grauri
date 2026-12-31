@@ -142,6 +142,7 @@ pub struct Group {
     changed: Condvar,
 }
 
+/// Random bytes from the system.
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
     SystemRandom::new().fill(&mut out).expect("the system gives random numbers");
@@ -280,6 +281,7 @@ impl Group {
         self.raft.get().expect("the group was started")
     }
 
+    /// What the library says about the state of the group.
     pub fn metrics(&self) -> Option<RaftMetrics<Kind>> {
         use openraft::async_runtime::WatchReceiver;
         Some(self.raft.get()?.metrics().borrow_watched().clone())
@@ -323,6 +325,7 @@ impl Group {
         Some(Beat { epoch: m.current_term, address, grpc, fingerprint, ..Beat::default() })
     }
 
+    /// The address of a member, if it said one.
     pub fn where_is(&self, id: u64) -> Option<Member> {
         self.known.lock().get(&id).map(|(h, _)| h.member.clone())
     }
@@ -518,7 +521,8 @@ impl Group {
                 let _ = self.raft().trigger().purge_log(asked).await;
                 continue;
             }
-            let (free, all) = crate::fsio::room(&self.dir).unwrap_or((u64::MAX, u64::MAX));
+            // Not from the volume itself: if it does not answer, nothing would be served any more.
+            let (free, all) = self.storage.room().unwrap_or((u64::MAX, u64::MAX));
             let most = (KEEP * log::file_size()).min(all / 10);
             // Half of them stay, for members that are a little behind.
             let (size, Some(last)) = self.log.old(most / 2) else { continue };
@@ -628,6 +632,7 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Nobody waits any longer for changes of this time.
     pub(crate) fn end(&self) {
         self.over.store(true, Ordering::SeqCst);
     }

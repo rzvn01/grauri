@@ -40,6 +40,7 @@ pub struct Field {
 }
 
 impl Field {
+    /// Reads the settings of the index of a payload field.
     pub fn new(spec: &Value) -> ApiResult<Field> {
         let kind = spec.as_str().or(spec["type"].as_str()).unwrap_or("keyword").to_string();
         let analyzer = if kind == "text" { Some(Analyzer::new(spec, None)?) } else { None };
@@ -119,18 +120,21 @@ impl Numbers<'_> {
 pub struct Mask(Vec<u64>);
 
 impl Mask {
+    /// The slots in these lists.
     pub fn new(slots: usize, lists: &[&[u32]]) -> Mask {
         let mut bits = vec![0u64; slots.div_ceil(64)];
         lists.iter().flat_map(|l| l.iter()).for_each(|s| bits[*s as usize / 64] |= 1 << (s % 64));
         Mask(bits)
     }
 
+    /// Adds a slot.
     pub fn add(&mut self, slot: u32) {
         let at = slot as usize / 64;
         self.0.resize(self.0.len().max(at + 1), 0);
         self.0[at] |= 1 << (slot % 64);
     }
 
+    /// Whether a slot is in it.
     pub fn has(&self, slot: u32) -> bool {
         self.0.get(slot as usize / 64).is_some_and(|x| x >> (slot % 64) & 1 == 1)
     }
@@ -151,6 +155,7 @@ thread_local! {
 }
 
 impl<'a> Found<'a> {
+    /// The lists, or `Many` if they have more than `limit` slots together.
     pub fn of(lists: impl Iterator<Item = &'a [u32]>, limit: usize) -> Found<'a> {
         let (mut size, mut all) = (0, Vec::new());
         for l in lists {
@@ -207,6 +212,7 @@ fn whole(v: &serde_json::Number) -> Option<i64> {
 }
 
 impl FieldIndex {
+    /// Without values.
     pub fn new(field: &Field) -> FieldIndex {
         let scores = field.scored.then(Scores::default);
         FieldIndex {
@@ -250,6 +256,7 @@ impl FieldIndex {
         }
     }
 
+    /// Adds the values of a point at the path of the field.
     pub fn add(&mut self, slot: u32, payload: View, path: &str, field: &Field) {
         if let Some(a) = &field.analyzer {
             let terms = field_terms(payload, path, a);
@@ -386,6 +393,7 @@ impl FieldIndex {
         }
     }
 
+    /// The points that pass a test, if the index can tell and they are not more than `limit`.
     pub fn find(&self, test: &Test, limit: usize, analyzer: Option<&Analyzer>) -> Found<'_> {
         let list = |k: Key| self.exact.get(&k).map_or(&[][..], List::slots);
         match (test, self.kind.as_str()) {

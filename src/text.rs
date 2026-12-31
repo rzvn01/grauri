@@ -156,6 +156,7 @@ impl Analyzer {
         })
     }
 
+    /// The words of a text as they are compared.
     pub fn terms(&self, text: &str, purpose: Use) -> Vec<String> {
         let query = purpose != Use::Document;
         let mut out = Vec::new();
@@ -353,6 +354,7 @@ impl Scores {
         new
     }
 
+    /// Takes a text out of the statistics.
     pub fn remove(&mut self, slot: u32, terms: &[String]) {
         let Some(entry) = self.slots.get_mut(slot as usize).filter(|e| e.0 > 0) else { return };
         self.total -= entry.0 as u64;

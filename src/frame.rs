@@ -27,6 +27,7 @@ fn checksum(header: &[u8], payload: &[u8]) -> u32 {
     h.finalize()
 }
 
+/// Appends a frame with its checksum. `durable`: up to where the log was synced before.
 pub fn encode(out: &mut Vec<u8>, durable: u64, payload: &[u8]) -> Result<()> {
     let len = u32::try_from(payload.len()).map_err(|_| Error::TooLarge)?;
     let start = out.len();
@@ -150,6 +151,7 @@ pub fn read_log(buf: &[u8], name: &str) -> Result<(Vec<Vec<Op>>, u64)> {
     Ok((batches, end))
 }
 
+/// Changes as bytes for the log.
 pub fn encode_ops(ops: &[Op]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let len = |n: usize| u32::try_from(n).map_err(|_| Error::TooLarge);
@@ -167,6 +169,7 @@ pub fn encode_ops(ops: &[Op]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Reads what `encode_ops` made.
 pub fn decode_ops(buf: &[u8]) -> Option<Vec<Op>> {
     let mut ops = Vec::new();
     let mut at = 0;

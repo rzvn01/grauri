@@ -42,6 +42,13 @@ spec:
             severity: critical
           annotations:
             summary: Writing has ended after an error of the storage
+        - alert: GrauriStorageSilent
+          expr: grauri_storage_silent_seconds{{ $of }} > 20
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: The volume of {{ `{{ $labels.pod }}` }} does not answer
         {{- if .Values.backup.url }}
         # A new leader may not know the time. The last one that was read counts until the rule about
         # the missing time has taken over, so a restart does not end the alert.

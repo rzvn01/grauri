@@ -113,6 +113,7 @@ fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
 }
 
+/// Seconds since 1970.
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -123,6 +124,7 @@ fn random(bytes: usize) -> Vec<u8> {
     out
 }
 
+/// Bytes as hexadecimal digits.
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -344,6 +346,8 @@ impl Accounts {
         self.sign(&json!({"flow": flow, "until": now() + seconds}))
     }
 
+    /// What was kept at the start of a sign-in through a provider, if the cookie is ours and not
+    /// too old.
     pub fn flow(&self, cookie: &str) -> Option<Value> {
         self.signed(cookie)?.get("flow").cloned()
     }
@@ -439,6 +443,7 @@ impl Accounts {
         Ok(format!("{text}.{}", hex(mac.as_ref())))
     }
 
+    /// A new session for a user, as the value of the cookie.
     pub fn start(&self, username: &str) -> ApiResult<String> {
         let stamp = self.users.get(username).map(|u| u.stamp);
         self.sign(&json!({"user": username, "stamp": stamp, "until": now() + SESSION}))
@@ -470,6 +475,7 @@ impl Accounts {
         json!({"users": self.users.iter().map(one).collect::<Vec<_>>()})
     }
 
+    /// All API keys without their secrets, for the dashboard.
     pub fn list_keys(&self) -> Value {
         let one = |(id, k): (&String, &ApiKey)| {
             json!({"id": id, "name": k.name, "role": k.role,
@@ -567,6 +573,7 @@ impl Accounts {
         Ok((told, vec![stored("user", &username, &user)]))
     }
 
+    /// A new API key. Its secret is only in this answer.
     pub fn create_key(&self, ask: &Value, by: &str) -> ApiResult<(Value, Save)> {
         let name: String = ask["name"].as_str().unwrap_or_default().trim().chars().take(120).collect();
         if name.is_empty() {
@@ -641,6 +648,7 @@ impl Accounts {
         Ok(vec![stored("user", username, &User { last_login: Some(now()), ..user.clone() })])
     }
 
+    /// A new password, chosen by the person who knows the old one.
     pub fn change_password(&self, username: &str, old: &str, new: &str) -> ApiResult<Save> {
         let user = self.users.get(username).ok_or_else(|| bad("this sign-in has no password"))?;
         if user.company.is_some() {
@@ -660,10 +668,12 @@ impl Accounts {
     }
 }
 
+/// SHA-256 of a text, as hexadecimal digits.
 pub fn digest_of(text: &str) -> String {
     hex(digest::digest(&digest::SHA256, text.as_bytes()).as_ref())
 }
 
+/// Compares two secrets in a time that does not tell where they differ.
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }

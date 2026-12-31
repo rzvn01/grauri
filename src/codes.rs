@@ -71,6 +71,7 @@ fn words(b: &[u8]) -> impl Iterator<Item = u64> + '_ {
 }
 
 impl Coder {
+    /// Codes with so many bits for each dimension. `unit`: all vectors have the length 1.
     pub fn new(size: usize, bits: u8, middle: f32, unit: bool) -> Coder {
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut sign = || {
@@ -111,6 +112,7 @@ impl Coder {
         }
     }
 
+    /// A stored code with the numbers behind it.
     pub fn read<'a>(&self, row: &'a [u8]) -> Code<'a> {
         let (bytes, rest) = row.split_at(self.width());
         let mut rest = rest.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
@@ -216,6 +218,7 @@ impl Coder {
         }
     }
 
+    /// Prepares a vector for the comparison with many codes.
     pub fn query(&self, v: &[f32]) -> Query {
         let norm = v.iter().map(|x| x * x).sum();
         let v: Vec<f32> = v.iter().map(|x| x - self.middle).collect();

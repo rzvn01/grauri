@@ -85,6 +85,7 @@ fn write(row: &mut [u8], width: usize, links: &[u32]) {
 }
 
 impl Hnsw {
+    /// Without nodes. `m`: links of a node, `ef_construct`: how far an insertion looks.
     pub fn new(m: usize, ef_construct: usize) -> Self {
         let m = m.max(2);
         let row = 2 + m * 2 * 3;
@@ -101,6 +102,7 @@ impl Hnsw {
         }
     }
 
+    /// How many nodes have room.
     pub fn len(&self) -> usize {
         self.len
     }

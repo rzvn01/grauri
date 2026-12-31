@@ -61,6 +61,7 @@ pub fn encode(e: &Entry) -> Vec<u8> {
     out
 }
 
+/// Reads an entry of the common log.
 pub fn decode(raw: &[u8]) -> Option<Entry> {
     let n = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
     let head: Head = serde_json::from_slice(raw.get(4..4 + n)?).ok()?;
@@ -189,6 +190,7 @@ fn write_state(dir: &Path, s: &State) -> io::Result<()> {
 }
 
 impl Log {
+    /// Reads what is on the volume, without an end that was not synced.
     pub fn open(dir: &Path) -> Result<Log, Error> {
         fs::create_dir_all(dir)?;
         let state = read_state(dir)?;

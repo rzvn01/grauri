@@ -20,6 +20,7 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// Texts as rows of the same length, filled up with `fill`.
     pub fn new(rows: &[&[u32]], fill: u32) -> Result<Rows> {
         let lengths: Vec<usize> = rows.iter().map(|r| r.len()).collect();
         let longest = lengths.iter().copied().max().unwrap_or(0).max(1);
@@ -134,6 +135,7 @@ pub enum Act {
 }
 
 impl Act {
+    /// The activation function with this name in the file of a model.
     pub fn new(name: &str) -> std::result::Result<Act, String> {
         Ok(match name {
             "gelu" => Act::Gelu,
@@ -160,6 +162,7 @@ impl Act {
 pub struct Config<'a>(pub &'a Value);
 
 impl Config<'_> {
+    /// The first of these settings that the file of a model has.
     pub fn number(&self, names: &[&str]) -> std::result::Result<usize, String> {
         let found = names.iter().find_map(|n| self.0[*n].as_u64()).filter(|n| (1..1 << 30).contains(n));
         found.map(|n| n as usize).ok_or_else(|| format!("config.json has no {}", names[0]))
@@ -274,6 +277,7 @@ fn group(distance: i64, groups: i64) -> i64 {
 }
 
 impl Bert {
+    /// Reads the weights of a model of the BERT family.
     pub fn load(kind: &str, config: &Value, v: VarBuilder) -> std::result::Result<Bert, Fail> {
         let c = Config(config);
         c.only("position_embedding_type", &["absolute".into()])?;
@@ -406,6 +410,7 @@ fn norm_b(size: usize, epsilon: f64, bias: bool, v: VarBuilder) -> Result<LayerN
 }
 
 impl Modern {
+    /// Reads the weights of a ModernBERT model.
     pub fn load(config: &Value, v: VarBuilder) -> std::result::Result<Modern, Fail> {
         let c = Config(config);
         let size = c.number(&["hidden_size"])?;
@@ -506,6 +511,7 @@ pub struct Nomic {
 }
 
 impl Nomic {
+    /// Reads the weights of a Nomic model.
     pub fn load(config: &Value, v: VarBuilder) -> std::result::Result<Nomic, Fail> {
         let c = Config(config);
         for name in ["prenorm", "parallel_block", "causal", "qkv_proj_bias", "mlp_fc1_bias", "mlp_fc2_bias"] {
@@ -591,6 +597,7 @@ pub struct Qwen {
 }
 
 impl Qwen {
+    /// Reads the weights of a Qwen model.
     pub fn load(config: &Value, v: VarBuilder) -> std::result::Result<Qwen, Fail> {
         let c = Config(config);
         c.only("use_sliding_window", &[false.into()])?;
@@ -756,6 +763,7 @@ pub struct Captions {
 }
 
 impl Captions {
+    /// Reads the part of a CLIP or SigLIP model that is for texts.
     pub fn load(clip: bool, config: &Value, v: &VarBuilder) -> std::result::Result<Captions, Fail> {
         let t = &config["text_config"];
         let v = v.pp("text_model");
@@ -827,6 +835,7 @@ pub struct Eye {
 }
 
 impl Eye {
+    /// Reads the part of a CLIP or SigLIP model that is for pictures.
     pub fn load(clip: bool, config: &Value, v: &VarBuilder) -> std::result::Result<Eye, Fail> {
         let c = &config["vision_config"];
         let v = v.pp("vision_model");

@@ -76,6 +76,7 @@ fn text(h: &HeaderMap, name: &str) -> Option<String> {
 }
 
 impl Relay {
+    /// Sends requests of one of the two interfaces to the leader where that is necessary.
     pub fn new(db: Arc<Db>, ha: Arc<Ha>, keys: Keys, grpc: bool, limit: usize) -> Relay {
         let expected = Arc::new(Mutex::new(String::new()));
         let mut builder = Client::builder(TokioExecutor::new());
@@ -142,10 +143,11 @@ impl Relay {
         r
     }
 
+    /// Answers here, or sends the request to the leader and tries again when the leader changes.
     pub async fn handle(self, r: Request, next: Next) -> Response {
         let path = r.uri().path();
-        let own =
-            ["/", "/metrics", "/healthz", "/livez", "/readyz", "/peer", "/qdrant.Qdrant/HealthCheck"].contains(&path);
+        let own = ["/", "/metrics", "/healthz", "/livez", "/readyz", "/peer", "/qdrant.Qdrant/HealthCheck"]
+            .contains(&path);
         let mut local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;
@@ -384,6 +386,7 @@ pub fn refused(why: &Refused) -> StatusCode {
     }
 }
 
+/// The same for gRPC.
 pub fn refused_grpc(why: &Refused) -> tonic::Status {
     match why {
         Refused::Busy => tonic::Status::unavailable(why.to_string()),
@@ -550,6 +553,7 @@ struct Pinned {
 /// Instead of a fingerprint: the leader has not named one so far, which is not the same as having none.
 pub const UNKNOWN: &str = "unknown";
 
+/// SHA-256 of a certificate.
 pub fn fingerprint(cert: &CertificateDer) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, cert);
     hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()

@@ -26,6 +26,7 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Reads how pictures are prepared for a model with this side length.
     pub fn new(config: &Value, side: usize) -> Result<Plan, Fail> {
         let three = |n: &str| -> Result<[f32; 3], Fail> {
             let list = config[n].as_array().map(|l| l.iter().filter_map(|x| x.as_f64()).map(|x| x as f32));

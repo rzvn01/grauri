@@ -55,6 +55,7 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Bytes from Base64, as in addresses.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut bits, mut have) = (0u32, 0);
@@ -95,11 +96,13 @@ impl Token {
         Token { scope, exists: None, rules: None, name: String::new() }
     }
 
+    /// The same token with a name for the log.
     pub fn named(mut self, name: &str) -> Token {
         self.name = name.into();
         self
     }
 
+    /// The name for the log.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -123,6 +126,7 @@ impl Token {
         self
     }
 
+    /// The rules that hide documents.
     pub fn rules(&self) -> Option<Arc<Rules>> {
         self.rules.clone()
     }
@@ -208,6 +212,7 @@ impl Token {
         Some(token.with(&rules)).filter(|t| t.rules.is_some())
     }
 
+    /// Whether it may change anything at all.
     pub fn changes(&self) -> bool {
         match &self.scope {
             Scope::Manage | Scope::Edit => true,

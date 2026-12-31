@@ -107,6 +107,7 @@ pub(crate) fn or_else(work: impl FnOnce(), end: impl FnOnce()) {
 }
 
 impl Ha {
+    /// An instance that does not lead yet.
     pub fn new(settings: Settings) -> Ha {
         Ha {
             settings,
@@ -124,10 +125,12 @@ impl Ha {
         let _ = self.group.set(group);
     }
 
+    /// The group, if every instance has a volume of its own.
     pub fn group(&self) -> Option<&Arc<Group>> {
         self.group.get()
     }
 
+    /// Who leads, and how far this instance is.
     pub fn state(&self) -> State {
         self.state.lock().clone()
     }
@@ -155,6 +158,7 @@ impl Ha {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// Decides about the role as long as the process lives. `ready` hears once all data is loaded.
     pub(crate) fn run(&self, db: &Arc<Db>, ready: SyncSender<()>) {
         if let Some(group) = self.group.get() {
             return self.run_in_group(group, db, ready);
@@ -223,6 +227,7 @@ impl Ha {
         db.load_as_leader(false)
     }
 
+    /// The time of leading that goes on or was the last one.
     pub fn term(&self) -> Option<Arc<Term>> {
         self.term.lock().clone()
     }

@@ -94,6 +94,7 @@ pub struct Raw<'a> {
 }
 
 impl Raw<'_> {
+    /// The payload, to be read without a copy.
     pub fn view(&self) -> View<'_> {
         View::new(&self.bytes)
     }
@@ -321,6 +322,7 @@ impl Payloads {
         }
     }
 
+    /// What is stored now, to see later what came after it.
     pub fn moment(&self) -> Moment {
         Moment(self.parts.iter().map(|p| p.as_ref().map_or((0, 0), |p| (p.id, p.len()))).collect())
     }
@@ -349,6 +351,7 @@ impl Payloads {
         }
     }
 
+    /// Stores a payload. Returns its place.
     pub fn put(&mut self, raw: &[u8]) -> Place {
         if self.parts[self.open].as_ref().is_some_and(|p| p.len() >= self.full()) {
             self.close();
@@ -390,6 +393,7 @@ impl Payloads {
         }
     }
 
+    /// Gives the place of a payload back.
     pub fn free(&mut self, p: Place) {
         let part = self.parts[p.part as usize].as_mut().expect("a part with payloads exists");
         part.live -= p.len as usize;
@@ -406,6 +410,7 @@ impl Payloads {
         Some(View::new(&part.rest[at..][..p.len as usize]))
     }
 
+    /// The payload at a place, in memory or in a file.
     pub fn get(&self, p: Place) -> Read<'_> {
         self.part(p.part).get(p)
     }

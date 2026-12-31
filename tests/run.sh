@@ -236,8 +236,10 @@ t payloads "bin root py:qdrant_client py:requests" 560 $(py compat/payloads.py) 
 t full-leader "bin root" 110 $(py compat/full.py) "$GRAURI_BIN" leader
 t full-pair "bin root" 110 $(py compat/full.py) "$GRAURI_BIN" pair
 thrice overwrite "bin root" 400 $(py compat/overwrite.py) "$GRAURI_BIN"
+t leaving "bin py:numpy" 900 $(py compat/leaving.py) "$GRAURI_BIN"
 t memory "bin root py:numpy" 1800 $(py compat/memory.py) "$GRAURI_BIN"
 t group "bin root ip" 900 env GRAURI_FLUSH_BYTES=300000 GRAURI_GROUP_FILE_BYTES=100000 NET=96 $(py group/faults.py) "$GRAURI_BIN" 480
+t group-hang "bin nodes root ip iptables" 300 env HANG_DIR=/mnt/node1 HANG_NODE=node1 NET=97 $(py group/faults.py) "$GRAURI_BIN" 60 hang
 
 t versions "bin old" 560 $(py compat/versions.py) "$OLD_BIN" "$GRAURI_BIN"
 t regress "bin old py:qdrant_client" 1800 $(py compat/regress.py) "$OLD_BIN" "$GRAURI_BIN"
@@ -263,7 +265,7 @@ t zoo "bin zoo py:qdrant_client py:numpy" 1800 $(py compat/zoo.py) "$GRAURI_BIN"
 t nfs-points "torture nodes root" 180 $(py nfs/torture.py) "$TORTURE_BIN" points 90 6
 t nfs-kill "torture nodes root" 150 $(py nfs/torture.py) "$TORTURE_BIN" kill 60 6
 t nfs-takeover "torture nodes root iptables" 150 $(py nfs/torture.py) "$TORTURE_BIN" takeover 60 6
-t nfs-failover "bin nodes root iptables" 200 $(py nfs/failover.py) "$GRAURI_BIN" 100 cut freeze kill stop
+t nfs-failover "bin nodes root iptables" 260 $(py nfs/failover.py) "$GRAURI_BIN" 160 cut freeze kill stop hang
 t nfs-crash "bin nfs py:qdrant_client" 90 bash -c 'd=$(mktemp -d "$1/crash-XXXXXX") && shift && "$@" "$d" 50 && rm -rf "$d"' \
   crash "$NFS_DIR" $(py compat/crash.py) "$GRAURI_BIN"
 

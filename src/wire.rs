@@ -65,6 +65,7 @@ pub fn put_all<T: Wire>(all: &[T], out: &mut Vec<u8>) {
     all.iter().for_each(|x| x.put(out));
 }
 
+/// Appends a text with its length.
 pub fn put_text(s: &str, out: &mut Vec<u8>) {
     s.len().put(out);
     out.extend_from_slice(s.as_bytes());

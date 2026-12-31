@@ -41,6 +41,7 @@ const LARGEST: usize = 3 << 30;
 /// Parts of the contents that are sent to a new member.
 const PART: usize = 1 << 20;
 
+/// The key that signs messages, made from the API key.
 pub fn key_of(secret: &str) -> hmac::Key {
     let base = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&base, b"grauri group 1").as_ref())
@@ -313,7 +314,7 @@ impl Group {
         let mut one = self.receiving.try_lock().map_err(|_| "the contents are on their way already")?;
         // Together with what is there now, which stays until everything has come.
         let narrow = || {
-            let (free, all) = crate::fsio::room(&self.dir).ok()?;
+            let (free, all) = self.storage.room()?;
             let why =
                 "the volume has too little room to take over the contents beside what it has; make it larger";
             (free < crate::fsio::reserve(all)).then(|| format!("{why} ({} MB are free)", free >> 20))

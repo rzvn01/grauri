@@ -77,7 +77,8 @@ serviceMonitor:
   insecureSkipVerify: false
   # Labels that your Prometheus looks for.
   labels: {}
-# Alert rules for the Prometheus Operator: no leader, a missing pod, old or unproven backups, low
+# Alert rules for the Prometheus Operator: no leader, a missing pod, storage
+# that failed or does not answer, old or unproven backups, low
 # accuracy, a full volume and full memory. They are listed under "Alerts" in docs/technical.md. They
 # look for the metrics that serviceMonitor.enabled brings, with the name of the release as job.
 prometheusRule:

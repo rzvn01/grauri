@@ -51,6 +51,7 @@ type Ready = Vec<(Value, Vec<Arc<Known>>)>;
 pub struct Prepared(Ready);
 
 impl Prepared {
+    /// What was found out before a request, for all its filters.
     pub fn new(all: Ready) -> Prepared {
         Prepared(PREPARED.replace(all))
     }
@@ -129,6 +130,7 @@ fn only(obj: &Map<String, Value>, known: &[&str], what: &str) -> ApiResult<()> {
     }
 }
 
+/// A date as seconds since 1970.
 pub fn parse_date(s: &str) -> Option<f64> {
     use chrono::{DateTime, NaiveDate, NaiveDateTime};
     let micros = |t: i64| t as f64 / 1e6;
@@ -157,11 +159,13 @@ pub fn hash(id: PointId) -> u64 {
 }
 
 impl Filter {
+    /// A filter with one condition.
     pub fn parse_condition(v: &Value) -> ApiResult<Filter> {
         let sent = kept(|| serde_json::json!({ "must": [v] }));
         Ok(Filter { must: vec![Cond::parse(v)?], sent, ..Filter::default() })
     }
 
+    /// Reads a filter of a request. None if there is none.
     pub fn parse(v: Option<&Value>) -> ApiResult<Option<Filter>> {
         match v {
             None | Some(Value::Null) => Ok(None),
@@ -201,6 +205,7 @@ impl Filter {
         })
     }
 
+    /// The filter as it came, for other cells.
     pub fn sent(&self) -> &Value {
         self.sent.as_ref().expect("filters are kept as soon as there are other cells")
     }
@@ -229,6 +234,7 @@ impl Filter {
         })
     }
 
+    /// Whether a point passes, by its payload.
     pub fn matches(&self, p: &Doc, c: &Ctx) -> bool {
         tick(1 + self.must.len() + self.must_not.len() + self.should.len());
         self.must.iter().all(|x| x.matches(p, c))
@@ -574,6 +580,7 @@ fn bounds(v: &Value, conv: impl Fn(&Value) -> Option<f64>) -> ApiResult<[Option<
     Ok(out)
 }
 
+/// Whether a number is in a range: above, from, below, up to.
 pub fn inside(b: &[Option<f64>; 4], x: f64) -> bool {
     b[0].is_none_or(|v| x > v)
         && b[1].is_none_or(|v| x >= v)
@@ -713,6 +720,7 @@ fn within(ring: &[(f64, f64)], (lat, lon): (f64, f64)) -> bool {
     ring.windows(2).filter(crosses).count() % 2 == 1
 }
 
+/// Metres between two places on the earth.
 pub fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
     let half = |d: f64| (d / 2.0).sin().powi(2);

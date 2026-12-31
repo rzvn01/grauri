@@ -32,15 +32,18 @@ pub struct Fault {
 }
 
 impl Fault {
+    /// The error for a point that does not exist.
     pub fn no_point(id: PointId) -> ApiError {
         let message = format!("No point with id {} found", id.json());
         ApiError::Query(Fault { code: "point_not_found", message, point: Some(id) })
     }
 
+    /// The error for something else that does not exist.
     pub fn missing(message: String) -> ApiError {
         ApiError::Query(Fault { code: "not_found", message, point: None })
     }
 
+    /// The error for a query that makes no sense.
     pub fn unfit(message: String) -> ApiError {
         ApiError::Query(Fault { code: "bad_request", message, point: None })
     }
@@ -80,6 +83,7 @@ pub enum PointId {
 }
 
 impl PointId {
+    /// Reads an id: a number or a UUID.
     pub fn parse(v: &Value) -> ApiResult<PointId> {
         v.as_u64()
             .map(PointId::Num)
@@ -91,6 +95,7 @@ impl PointId {
             })
     }
 
+    /// The id as JSON.
     pub fn json(self) -> Value {
         match self {
             PointId::Num(n) => json!(n),
@@ -98,6 +103,7 @@ impl PointId {
         }
     }
 
+    /// Appends the id in a form that sorts like the ids.
     pub fn key(self, out: &mut Vec<u8>) {
         match self {
             PointId::Num(n) => {
@@ -111,6 +117,7 @@ impl PointId {
         }
     }
 
+    /// Reads what `key` made.
     pub fn from_key(b: &[u8]) -> Option<PointId> {
         match b.split_first()? {
             (0, n) => Some(PointId::Num(u64::from_be_bytes(n.try_into().ok()?))),
@@ -129,6 +136,7 @@ pub enum Vector {
 }
 
 impl Vector {
+    /// Reads a vector: a list of numbers, of lists, or indices with values.
     pub fn parse(v: &Value) -> ApiResult<Vector> {
         let bad = |m: &str| ApiError::BadRequest(m.into());
         let floats = |v: &Value| -> ApiResult<Vec<f32>> {
@@ -171,6 +179,7 @@ impl Vector {
         Ok(Vector::Sparse(ids, values))
     }
 
+    /// The vector as JSON.
     pub fn json(&self) -> Value {
         match self {
             Vector::Dense(v) => json!(v),
@@ -246,6 +255,7 @@ impl Vector {
         }
     }
 
+    /// How many vectors it has: more than one only for a multi-vector.
     pub fn rows(&self) -> usize {
         match self {
             Vector::Multi(size, v) => v.len() / (*size).max(1),
@@ -313,6 +323,7 @@ impl Point {
         Some(out)
     }
 
+    /// Reads a stored point.
     pub fn decode(id: PointId, mut b: &[u8]) -> Option<Point> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (head, rest) = b.split_at_checked(n)?;

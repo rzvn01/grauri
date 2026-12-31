@@ -55,6 +55,7 @@ pub struct Object {
     pub modified: String,
 }
 
+/// Bytes as hexadecimal digits.
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -79,6 +80,7 @@ fn unescape(s: &str) -> String {
 }
 
 impl S3 {
+    /// Checks the settings. Nothing is sent.
     pub fn new(settings: Settings) -> Result<S3> {
         let uri: Uri = settings.url.parse().map_err(|_| "the backup address is not a URL".to_string())?;
         let scheme =
@@ -184,10 +186,12 @@ impl S3 {
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
+    /// Stores an object.
     pub async fn put(&self, key: &str, body: Vec<u8>) -> Result<()> {
         self.send("PUT", key, &[], body.into()).await.map(drop)
     }
 
+    /// Stores a file, in parts if it is large.
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<()> {
         let io = |e: std::io::Error| format!("{}: {e}", path.display());
         let mut file = std::fs::File::open(path).map_err(io)?;
@@ -244,6 +248,7 @@ impl S3 {
         }
     }
 
+    /// Deletes an object. It is no error if there is none.
     pub async fn delete(&self, key: &str) -> Result<()> {
         self.send("DELETE", key, &[], Bytes::new()).await.map(drop)
     }
@@ -274,6 +279,7 @@ impl S3 {
     }
 }
 
+/// The usual certificate authorities, and those in the file `ca`.
 #[allow(deprecated)] // See `access.rs`.
 pub fn roots(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     let mut store = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };

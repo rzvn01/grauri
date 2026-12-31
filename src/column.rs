@@ -104,26 +104,50 @@ trait Chunk {
 impl<'a> Chunk for &'a Rows {
     type Of<T: 'static> = &'a [T];
     fn floats(self) -> &'a [f32] {
-        if let Rows::Memory(r) = self { r } else { &[] }
+        if let Rows::Memory(r) = self {
+            r
+        } else {
+            &[]
+        }
     }
     fn halves(self) -> &'a [half::f16] {
-        if let Rows::Half(r) = self { r } else { &[] }
+        if let Rows::Half(r) = self {
+            r
+        } else {
+            &[]
+        }
     }
     fn bytes(self) -> &'a [u8] {
-        if let Rows::Bytes(r) = self { r } else { &[] }
+        if let Rows::Bytes(r) = self {
+            r
+        } else {
+            &[]
+        }
     }
 }
 
 impl Chunk for Rows {
     type Of<T: 'static> = Vec<T>;
     fn floats(self) -> Vec<f32> {
-        if let Rows::Memory(r) = self { r } else { Vec::new() }
+        if let Rows::Memory(r) = self {
+            r
+        } else {
+            Vec::new()
+        }
     }
     fn halves(self) -> Vec<half::f16> {
-        if let Rows::Half(r) = self { r } else { Vec::new() }
+        if let Rows::Half(r) = self {
+            r
+        } else {
+            Vec::new()
+        }
     }
     fn bytes(self) -> Vec<u8> {
-        if let Rows::Bytes(r) = self { r } else { Vec::new() }
+        if let Rows::Bytes(r) = self {
+            r
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -341,6 +365,7 @@ impl Packer<'_> {
 }
 
 impl Column {
+    /// Without vectors.
     pub fn new(params: Params) -> Column {
         let graph = Hnsw::new(params.m, params.ef_construct);
         let coder = (params.bits > 0).then(|| {
@@ -411,6 +436,7 @@ impl Column {
         }
     }
 
+    /// Appends the vector of the next slot, or none.
     pub fn push(&mut self, v: Option<&[f32]>) {
         let (size, at) = (self.params.size, self.present.len() % CHUNK);
         if at == 0 {
@@ -548,6 +574,7 @@ impl Column {
         })
     }
 
+    /// The original vector in a slot. Fails the request if it cannot be read.
     pub fn at(&self, slot: u32) -> Cow<'_, [f32]> {
         // The request fails, and the log says why.
         self.try_at(slot).unwrap_or_else(|e| panic!("{e}"))
@@ -710,7 +737,8 @@ impl Column {
     /// Makes codes, graph and originals without the deleted points as well, so that `renumber`
     /// only has to put them in place. For a moment they are there twice.
     pub fn aside(&self, moved: &[u32], tidied: &mut Tidied) {
-        let codes = self.coder.as_ref().map_or(Vec::new(), |c| self.codes_without(c, moved, self.codes.iter()));
+        let codes =
+            self.coder.as_ref().map_or(Vec::new(), |c| self.codes_without(c, moved, self.codes.iter()));
         let rows = match &tidied.left {
             Left::New(..) => None,
             Left::Here => Some(self.rows_without(self.rows.iter(), moved)),
@@ -786,7 +814,8 @@ impl Column {
         keep(&mut self.present, moved);
         let new = |s: u32| Some(moved[s as usize]).filter(|n| *n != u32::MAX);
         self.indexed = moved[..self.indexed].iter().filter(|n| **n != u32::MAX).count();
-        self.stored = self.stored.min(self.indexed);
+        // The file has links to points that are gone, and would lose them at the next start.
+        self.stored = 0;
         let open = std::mem::take(&mut self.open);
         self.open = open.into_iter().filter_map(|(s, missing)| Some((new(s)?, missing))).collect();
         let known: HashSet<u32> = self.open.iter().map(|o| o.0).collect();

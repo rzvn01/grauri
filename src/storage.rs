@@ -86,6 +86,7 @@ impl Storage {
         self.began.lock().map_or(Duration::ZERO, |at| at.elapsed())
     }
 
+    /// Whether the storage seems to be out of reach.
     pub fn hangs(&self) -> bool {
         self.silent() > PATIENCE
     }
@@ -105,7 +106,9 @@ impl Storage {
         let behind = self.hangs() && another_reaches_it;
         if self.behind.swap(behind, Ordering::Relaxed) != behind {
             match behind {
-                true => eprintln!("the storage does not answer here, but another server reaches it; not ready"),
+                true => {
+                    eprintln!("the storage does not answer here, but another server reaches it; not ready")
+                }
                 false => println!("the storage answers again"),
             }
         }

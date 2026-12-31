@@ -89,6 +89,7 @@ fn put_object(out: &mut Vec<u8>, o: &Map<String, Value>) {
     });
 }
 
+/// A payload in its compact form.
 pub fn pack(o: &Map<String, Value>) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     put_object(&mut out, o);
@@ -166,6 +167,7 @@ impl<'a> View<'a> {
         View(raw)
     }
 
+    /// The value null.
     pub fn nothing() -> View<'static> {
         View(&[NULL])
     }
@@ -175,10 +177,12 @@ impl<'a> View<'a> {
         self.0 == other.0
     }
 
+    /// Whether it is null.
     pub fn is_null(self) -> bool {
         self.0[0] == NULL
     }
 
+    /// The value, if it is true or false.
     pub fn as_bool(self) -> Option<bool> {
         match self.0[0] {
             TRUE => Some(true),
@@ -187,6 +191,7 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The value, if it is a number.
     pub fn as_number(self) -> Option<Number> {
         let rest = &self.0[1..];
         match self.0[0] {
@@ -198,6 +203,7 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The value as a float, if it is a number.
     pub fn as_f64(self) -> Option<f64> {
         let rest = &self.0[1..];
         match self.0[0] {
@@ -210,11 +216,13 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The value, if it is a text.
     pub fn as_str(self) -> Option<&'a str> {
         (self.0[0] == TEXT)
             .then(|| std::str::from_utf8(part(&self.0[1..]).0).expect("packed texts are UTF-8"))
     }
 
+    /// The values, if it is a list.
     pub fn as_list(self) -> Option<Items<'a>> {
         (self.0[0] == LIST).then(|| Items(body(&self.0[1..]).0))
     }
@@ -224,6 +232,7 @@ impl<'a> View<'a> {
         self.as_list().unwrap_or(Items(self.0))
     }
 
+    /// Whether it is an object.
     pub fn is_object(self) -> bool {
         self.0[0] == OBJECT
     }
@@ -241,10 +250,12 @@ impl<'a> View<'a> {
         })
     }
 
+    /// The value with this key, if it is an object.
     pub fn get(self, key: &str) -> Option<View<'a>> {
         self.fields().find(|(k, _)| *k == key.as_bytes()).map(|(_, v)| v)
     }
 
+    /// Whether it equals a JSON value. 1 and 1.0 are equal.
     pub fn is(self, v: &Value) -> bool {
         match v {
             Value::Null => self.is_null(),
@@ -258,6 +269,7 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The same as JSON.
     pub fn value(self) -> Value {
         match self.0[0] {
             NULL => Value::Null,

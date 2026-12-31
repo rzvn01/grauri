@@ -196,6 +196,7 @@ async fn copy(from: &Server, to: &Server, name: &str, again: bool) -> Result<boo
     Ok(true)
 }
 
+/// Copies collections between two servers, as the arguments of the command say.
 pub async fn run(args: &[String]) -> Result<()> {
     let (options, plain): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
     let again = options.iter().any(|o| *o == "--continue");

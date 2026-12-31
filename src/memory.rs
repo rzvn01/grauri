@@ -202,6 +202,7 @@ unsafe impl Send for Pages {}
 unsafe impl Sync for Pages {}
 
 impl Pages {
+    /// Room for so many bytes. Memory is only used where something was written.
     pub fn new(size: usize) -> Pages {
         let mapped = if size > LARGE / 2 { size.max(LARGE) + LARGE } else { size.max(1) };
         let (access, kind) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
@@ -223,6 +224,7 @@ impl Pages {
         self.len += bytes;
     }
 
+    /// Appends bytes. There must be room for them.
     pub fn push(&mut self, more: &[u8]) {
         assert!(more.len() <= self.size - self.len, "there is room for it");
         // SAFETY: the target is inside of the memory, as just checked, and nobody else has it.
@@ -371,6 +373,7 @@ impl Arriving {
         }
     }
 
+    /// How many bytes are counted.
     pub fn bytes(&self) -> usize {
         self.bytes
     }

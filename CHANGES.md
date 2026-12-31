@@ -1,0 +1,62 @@
+# Changes
+
+Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
+
+## 0.18.0
+
+Upgrade all pods of an installation before you use what is new, and all cells before the first move of a part.
+
+**New**
+
+- Parts of a divided collection can be moved to another cell while clients write and search.
+- A backup that the front makes is one of all cells and shows the same moment everywhere.
+- Snapshots of divided collections.
+- A restore of everything can bring back users and API keys, with `"accounts": true`.
+- The chart can install alert rules (`prometheusRule.enabled`).
+- More of the interface of Qdrant: older recommendations and discovery in batches and groups, `/cluster`, `/telemetry`, `/issues`. A busy server answers 429 and a time limit 408.
+- `GET /` and the first line of the log name the commit. The dashboard shows the licences of all packages in the program.
+
+**Better**
+
+- When most points of a large collection are deleted, the search index stays, and searches and writes go on meanwhile. Before, the index could be thrown away and built again.
+- Two filter conditions together are a little faster.
+- Payload indexes no longer grow with every change, and new points are indexed also while clients search without a pause.
+
+**Repaired**
+
+- If the storage of one pod does not answer any more while that of another one does, the pod is not ready until it answers again. Before, it went on showing old data. In a group, such a pod did not answer at all, and if it led, nobody could write.
+- In a group, a member that cannot load its data lets another one lead.
+- A single pod whose storage failed asks for a restart, and a metric and an alert say so.
+- A standby that cannot apply a change loads its data again and never leads before that.
+- A new, empty installation no longer makes an empty backup that counts as the latest one.
+- Several cheap ways to keep the server busy without a key are closed.
+- `strict_mode_config` is refused by name when it is turned on, instead of being ignored.
+
+## 0.16.0
+
+- A standby talks to the leader encrypted and knows who answers, also without a certificate of your own.
+
+## 0.15.0
+
+- Collections can be divided over several installations, called cells.
+
+## 0.14.0
+
+- High availability with a volume for each pod: three pods agree on every change.
+- Sign in to the dashboard with an account of your company, through OpenID Connect.
+- Nine kinds of models in the server, also for pictures.
+
+## 0.13.0
+
+- Searches are about 5 % faster and need less memory. Large requests are counted and take turns.
+
+## 0.12.0 to 0.12.3
+
+- Rules for documents, and restores in steps, in the dashboard.
+- Files are merged while writes go on, and a small disk no longer fills with old versions of points.
+
+## 0.11.0 and 0.11.1
+
+- Checks that prove that a backup can be restored, and restores to a chosen time.
+- Keys, users and tokens that see only some documents of a collection.
+- Vectors and payloads on disk with short codes in memory.

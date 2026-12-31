@@ -11,6 +11,7 @@ pub enum Distance {
 }
 
 impl Distance {
+    /// The distance with this name in the interface.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "Cosine" => Distance::Cosine,
@@ -21,6 +22,7 @@ impl Distance {
         })
     }
 
+    /// Brings a vector into the form in which it is stored.
     pub fn prepare(self, v: &mut [f32]) {
         if self == Distance::Cosine {
             let norm = dot(v, v).sqrt();
@@ -30,6 +32,7 @@ impl Distance {
         }
     }
 
+    /// How similar two vectors are. More is always nearer.
     pub fn sim(self, a: &[f32], b: &[f32]) -> f32 {
         match self {
             Distance::Cosine | Distance::Dot => dot(a, b),
@@ -46,6 +49,7 @@ impl Distance {
         }
     }
 
+    /// The score that a client sees.
     pub fn score(self, sim: f32) -> f32 {
         match self {
             Distance::Cosine | Distance::CosineRaw | Distance::Dot => sim,
@@ -63,6 +67,7 @@ impl Distance {
         }
     }
 
+    /// Whether the nearest point has the smallest score.
     pub fn smaller_is_better(self) -> bool {
         matches!(self, Distance::Euclid | Distance::Manhattan)
     }

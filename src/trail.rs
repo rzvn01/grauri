@@ -61,12 +61,14 @@ struct Until {
 }
 
 impl Part {
+    /// The name of this piece of a log in the bucket.
     pub fn key(&self) -> String {
         let kind = if self.exact { "exact" } else { "blind" };
         let next = self.next.map(|n| format!("-{n:016x}")).unwrap_or_default();
         format!("logs/{:016x}/{:013}-{:013}-{:013}-{kind}{next}", self.log, self.from, self.to, self.until)
     }
 
+    /// Reads the name of a piece.
     pub fn parse(key: &str) -> Option<Part> {
         let (log, name) = key.strip_prefix("logs/")?.split_once('/')?;
         let p: Vec<&str> = name.split('-').collect();
@@ -85,6 +87,7 @@ impl Part {
 
 pub type Parts = BTreeMap<u64, Vec<Part>>;
 
+/// The pieces in a list of objects, for every log.
 pub fn parts_of(objects: &[crate::s3::Object]) -> Parts {
     let mut parts = Parts::new();
     for p in objects.iter().filter_map(|o| Part::parse(&o.key)) {
@@ -152,6 +155,7 @@ fn cut(file: &File, log: u64, from: u64, end: u64) -> Result<Vec<u8>> {
     Err(format!("the log cannot be read at byte {from}"))
 }
 
+/// The number in the first frame of a log.
 pub(crate) fn seed_of(path: &Path) -> Result<u64> {
     let mut start = [0; frame::HEADER];
     let read = File::open(path).and_then(|f| f.read_exact_at(&mut start, 0));
@@ -159,6 +163,7 @@ pub(crate) fn seed_of(path: &Path) -> Result<u64> {
     frame::seed_of(&start).ok_or_else(|| format!("{} has no number", path.display()))
 }
 
+/// A time in milliseconds as text.
 pub fn time_text(ms: u64) -> String {
     let t = chrono::DateTime::from_timestamp_millis(ms as i64).unwrap_or_default();
     t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -193,6 +198,7 @@ impl Progress {
         (self.at.is_some() && !self.broken, self.breaks)
     }
 
+    /// Notes the log at a new backup. `breaks`: how many gaps there were when it began.
     pub fn made(&mut self, log: (String, u64), breaks: u64) {
         self.made = Some(log);
         self.broken &= self.breaks != breaks;
@@ -278,10 +284,12 @@ impl Copier {
 }
 
 impl Backup {
+    /// Whether logs are copied to the bucket between backups.
     pub fn copies_logs(&self) -> bool {
         !self.plan.logs.is_zero()
     }
 
+    /// The pieces of all logs in the bucket.
     pub(crate) async fn parts(&self) -> Result<Parts> {
         Ok(parts_of(&self.s3.list("logs/").await?))
     }

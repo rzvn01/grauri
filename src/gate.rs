@@ -51,6 +51,7 @@ impl<T> Default for Gate<T> {
 }
 
 impl<T> Gate<T> {
+    /// Begins to work out a change. Others wait.
     pub fn enter(&self) -> Entry<'_, T> {
         Entry { gate: self, handed: self.entry.lock() }
     }
@@ -85,6 +86,7 @@ impl<T> Gate<T> {
         line
     }
 
+    /// How many changes were handed over to the log.
     #[cfg(test)]
     pub fn handed(&self) -> u64 {
         *self.entry.lock()
@@ -103,6 +105,7 @@ impl<'a, T> Entry<'a, T> {
         drop(self.gate.reached(*self.handed));
     }
 
+    /// Waits until no change is on its way, and keeps others out.
     pub fn quiet(self) -> Quiet<'a, T> {
         let line = self.gate.reached(*self.handed);
         Quiet { entry: self, _line: line }

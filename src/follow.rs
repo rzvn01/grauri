@@ -33,6 +33,7 @@ pub struct Beat {
 }
 
 impl Beat {
+    /// Writes the sign of life of the leader.
     pub fn write(&self, dir: &Path) -> Result<()> {
         let mut text = serde_json::to_vec(self).map_err(|e| Error::Io(e.to_string()))?;
         if text.len() > SIZE {
@@ -93,6 +94,7 @@ impl Follower {
         Ok(read_manifest(dir, None)?.is_some_and(|m| m.log.is_some()))
     }
 
+    /// Goes on at a place in the log that is known already.
     pub(crate) fn resume(
         dir: PathBuf,
         manifest: Manifest,
@@ -119,6 +121,7 @@ impl Follower {
         self.manifest.version
     }
 
+    /// The log and the place in it up to which it has read.
     pub fn position(&self) -> (String, u64) {
         (self.log.clone(), self.offset)
     }

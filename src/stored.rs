@@ -40,6 +40,7 @@ pub(crate) struct Graph {
     pub open: Vec<(u32, bool)>,
 }
 
+/// Where stored search indexes are.
 pub fn folder(dir: &Path) -> PathBuf {
     dir.join("index")
 }
@@ -77,6 +78,7 @@ pub enum Sum {
     Of(u32),
 }
 
+/// A checksum of a vector, to see whether it has changed.
 pub fn checksum(v: &[f32]) -> u32 {
     let mut h = crc32fast::Hasher::new();
     let mut raw = [0; 1024];

@@ -381,6 +381,7 @@ impl Level<'_> {
     }
 }
 
+/// Why a search finds a point or not.
 pub fn explain(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     if body["id"].is_null() {
         return Err(ApiError::BadRequest("`id` of the point to explain is required".into()));

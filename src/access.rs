@@ -175,6 +175,7 @@ impl Keys {
         Some(p)
     }
 
+    /// What the sender of these headers may do.
     pub fn check(&self, db: &Db, headers: &axum::http::HeaderMap) -> Access {
         let Some(full) = &self.full else { return Access::Full };
         let text = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
@@ -205,6 +206,7 @@ pub fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
     cookie_of(headers, accounts::COOKIE)
 }
 
+/// The value of a cookie.
 pub fn cookie_of<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
     let all = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok());
     let mut parts = all.flat_map(|v| v.split(';')).filter_map(|p| p.trim().split_once('='));
@@ -313,6 +315,7 @@ fn changed(files: &[PathBuf; 2]) -> Option<SystemTime> {
 }
 
 impl Tls {
+    /// Reads the certificate and its key, and fails if they do not fit together.
     pub fn new(cert: PathBuf, key: PathBuf) -> Result<Tls, String> {
         let files = [cert, key];
         let first = (load(&files)?, changed(&files));
@@ -356,6 +359,7 @@ pub struct Secure {
 }
 
 impl Secure {
+    /// Accepts encrypted connections on a listener.
     pub fn new(listener: TcpListener, tls: Tls) -> std::io::Result<Secure> {
         let address = listener.local_addr()?;
         Ok(Secure { listener, tls, address })
@@ -387,6 +391,7 @@ pub struct Own {
 }
 
 impl Own {
+    /// Makes a new certificate that nobody has signed, and its fingerprint.
     pub fn make() -> Result<Own, String> {
         let made = rcgen::generate_simple_self_signed(["grauri".to_string()]).map_err(|e| e.to_string())?;
         let cert = made.cert.der().clone();

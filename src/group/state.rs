@@ -24,14 +24,17 @@ pub struct At {
 }
 
 impl At {
+    /// Reads the place as it is stored.
     pub fn read(raw: &[u8]) -> Result<At, Error> {
         serde_json::from_slice(raw).map_err(|_| Error::Corrupt("the place in the common log".into()))
     }
 
+    /// The entry that stores this place together with the changes.
     pub fn write(&self) -> Op {
         Op::Put(KEY.to_vec(), serde_json::to_vec(self).expect("it is valid json"))
     }
 
+    /// The number of the last entry, 0 if there is none.
     pub fn index(&self) -> u64 {
         self.id.map_or(0, |i| i.index)
     }
@@ -74,6 +77,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, Error> + Send
 }
 
 impl Machine {
+    /// `told` is called after every change.
     pub fn new(engine: Arc<Engine>, dir: PathBuf, at: At, told: Arc<dyn Fn() + Send + Sync>) -> Machine {
         Machine { engine, dir, at, told }
     }

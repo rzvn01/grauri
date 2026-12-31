@@ -53,6 +53,7 @@ fn single(v: &Value) -> Option<f64> {
 }
 
 impl Expr {
+    /// Reads a formula.
     pub fn parse(v: &Value) -> ApiResult<Expr> {
         if let Some(x) = single(v) {
             return Ok(Expr::Number(x));
@@ -139,6 +140,7 @@ impl Expr {
         }
     }
 
+    /// The score of a point. It must be a finite number.
     pub fn score(&self, row: &Row) -> ApiResult<f32> {
         crate::limits::tick(self.size());
         let x = self.value(row)? as f32;
@@ -247,6 +249,7 @@ impl Expr {
     }
 }
 
+/// The values for missing fields, if a request gives none.
 pub fn no_defaults() -> Value {
     json!({})
 }

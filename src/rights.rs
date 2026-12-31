@@ -474,12 +474,13 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("POST", "collections/*/snapshots", Unlimited),
     ("DELETE", "collections/*/snapshots/*", Unlimited),
     ("PUT", "collections/*/snapshots/recover", Never),
-    // These three are answered in main.rs, because they send files or text.
+    // These three are answered in bin/grauri, because they send files or text.
     ("GET", "collections/*/snapshots/*", Unlimited),
     ("POST", "collections/*/snapshots/upload", Never),
     ("GET", "metrics", Never),
 ];
 
+/// What a limited key may do with this kind of request. If several fit, the strictest counts.
 pub fn decision(method: &str, path: &[&str]) -> Decision {
     let fits = |pattern: &str| {
         let parts: Vec<&str> = pattern.split('/').collect();
@@ -542,13 +543,20 @@ mod tests {
         assert!(gone.is_empty(), "these routes do not exist: {gone:?}");
     }
 
-    /// The other ways to answer: files in main.rs, and gRPC, which must use the routes.
+    /// The other ways to answer: files in bin/grauri, and gRPC, which must use the routes.
     #[test]
     fn nothing_else_reads_collections() {
         let grpc = include_str!("grpc.rs");
         assert_eq!(grpc.matches("api::handle(").count(), 1);
         assert!(!grpc.contains("db.get(") && !grpc.contains(".parts["));
-        let main = include_str!("main.rs");
+        let main = [
+            include_str!("bin/grauri/main.rs"),
+            include_str!("bin/grauri/files.rs"),
+            include_str!("bin/grauri/metrics.rs"),
+            include_str!("bin/grauri/serve.rs"),
+            include_str!("bin/grauri/signin.rs"),
+        ]
+        .concat();
         assert_eq!(main.matches("db.get(").count(), 1, "only the metrics read collections there");
         assert_eq!(main.matches("api::handle(").count(), 1);
     }

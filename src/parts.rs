@@ -61,6 +61,7 @@ pub fn usual() -> usize {
     divide()
 }
 
+/// Into how many parts a new collection is divided in this process.
 pub fn number(config: &Value) -> ApiResult<usize> {
     wanted(divide(), config)
 }
@@ -98,14 +99,17 @@ pub struct Key {
 }
 
 impl Key {
+    /// The point in a slot of a part.
     pub fn new(part: usize, slot: u32) -> Key {
         Key { part: part as u32, slot }
     }
 
+    /// The number of the part.
     pub fn part(self) -> usize {
         self.part as usize
     }
 
+    /// The slot in the part.
     pub fn slot(self) -> u32 {
         self.slot
     }
@@ -247,6 +251,7 @@ pub struct Candidates {
 }
 
 impl Candidates {
+    /// What the searches before have found, for a query that looks only at that.
     pub fn new(lists: &[Scored], with_scores: bool) -> Candidates {
         let mut out = Candidates::default();
         let mut place: HashMap<Key, u32> = HashMap::new();
@@ -365,6 +370,7 @@ pub trait Part: Sync {
 pub struct Pending(usize, Vec<Option<Held>>);
 
 impl Pending {
+    /// Counts memory for a list that grows.
     pub fn add(&mut self, bytes: usize) {
         self.0 += bytes;
         if self.0 >= 1 << 20 {
@@ -608,6 +614,7 @@ pub struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
+    /// The parts in this process.
     pub fn new(all: &'a [RwLock<Inner>]) -> Parts<'a> {
         Parts { here: all.iter().map(|p| p.read()).collect(), far: Vec::new() }
     }
@@ -694,6 +701,7 @@ impl<'a> Parts<'a> {
         self.len() == 1
     }
 
+    /// The id of a point.
     pub fn id(&self, k: Key) -> PointId {
         self.part(k.part()).id(k.slot)
     }
@@ -758,10 +766,12 @@ impl<'a> Parts<'a> {
         self.ask(ids, place, names)
     }
 
+    /// How many points pass the filter.
     pub fn count(&self, filter: Option<&Filter>) -> usize {
         self.ask_all(|p| p.count(filter)).into_iter().sum()
     }
 
+    /// All slots of all parts, also those of deleted points.
     pub fn slots(&self) -> usize {
         self.ask_all(|p| p.slots()).into_iter().sum()
     }
@@ -833,6 +843,8 @@ impl<'a> Parts<'a> {
         out
     }
 
+    /// Points in the order of a payload field. `once`: every point comes only once, whatever number
+    /// of values it has.
     pub fn ordered(&self, by: &Order, scope: &Scope, once: bool, limit: usize) -> Vec<(Key, Value)> {
         let mut rows: Vec<(f64, Key, Value)> = Vec::new();
         let own = self.scopes(scope);
@@ -968,6 +980,7 @@ impl<'a> Parts<'a> {
         self.ask(keys, |k| (k.part(), k.slot), |i, own| self.part(i).vectors(own, name))
     }
 
+    /// A vector of a point.
     pub fn vector(&self, k: Key, name: &str) -> Option<Vector> {
         self.vectors(&[k], name).pop().flatten()
     }
@@ -1002,6 +1015,7 @@ impl<'a> Parts<'a> {
         }
     }
 
+    /// Points as a request wants to see them. None for those that are gone.
     pub fn points(&self, keys: &[Key], shape: &Shape) -> Vec<Option<Map<String, Value>>> {
         let mut out = Vec::with_capacity(keys.len().min(TOGETHER));
         // Payloads in files are fetched side by side, but the system keeps only so much.
@@ -1012,6 +1026,7 @@ impl<'a> Parts<'a> {
         out
     }
 
+    /// Whether a point fails the filters, and which conditions it fails.
     pub fn failed(&self, k: Key, filters: &[&Filter], sent: &[Sent]) -> ApiResult<(bool, Vec<Value>)> {
         self.part(k.part()).failed(k.slot, filters, sent)
     }

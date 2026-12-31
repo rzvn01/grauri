@@ -289,6 +289,7 @@ impl Settings {
 }
 
 impl Company {
+    /// Checks the settings. The provider is asked at the first sign-in.
     pub fn new(mut settings: Settings) -> std::result::Result<Company, String> {
         check_address(&settings.issuer)?;
         check_address(&settings.url)?;

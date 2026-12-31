@@ -19,6 +19,7 @@ fn bad(m: impl Into<String>) -> ApiError {
     ApiError::BadRequest(m.into())
 }
 
+/// A whole number in a request, or `default` if it is not there.
 pub fn count_of(v: &Value, key: &str, default: usize) -> ApiResult<usize> {
     match &v[key] {
         Value::Null => Ok(default),
@@ -52,6 +53,7 @@ impl Wire for Shape {
 }
 
 impl Shape {
+    /// Reads what a request wants to see of each point.
     pub fn new(v: &Value, payload_default: bool) -> Shape {
         let pick = |a: &str, b: &str| v.get(a).or(v.get(b)).cloned().unwrap_or(Value::Null);
         let mut payload = match pick("with_payload", "with_payload") {
@@ -80,6 +82,7 @@ impl Shape {
         }
     }
 
+    /// A point as the request wants to see it.
     pub fn point(&self, inner: &Inner, slot: u32) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("id".into(), inner.id(slot).json());
@@ -219,6 +222,7 @@ pub struct Named {
 }
 
 impl Named {
+    /// Reads the points that a query names, everywhere in it.
     pub fn new(body: &Value) -> ApiResult<Named> {
         fn find(body: &Value, out: &mut HashSet<PointId>) -> ApiResult<()> {
             let q = &body["query"];
@@ -311,6 +315,7 @@ pub struct Request<'a> {
     pub skip: usize,
 }
 
+/// The searches in `prefetch`.
 pub fn parts_of(body: &Value) -> Vec<&Value> {
     match body.get("prefetch") {
         None | Some(Value::Null) => Vec::new(),
@@ -355,6 +360,7 @@ fn fuse_dbsf(lists: &[Scored], weights: &[f32]) -> Scored {
     sum.into_iter().collect()
 }
 
+/// Reads the settings of a search.
 pub fn search_params(v: &Value) -> ApiResult<SearchParams> {
     let p = &v["params"];
     Ok(SearchParams {
@@ -374,6 +380,35 @@ pub fn search_params(v: &Value) -> ApiResult<SearchParams> {
 /// How many points `mmr` chooses from.
 pub fn pool_of(mmr: &Value, take: usize) -> ApiResult<usize> {
     Ok(count_of(mmr, "candidates_limit", take)?.clamp(take, take.max(16_384)))
+}
+
+/// Puts the results of several searches together, by their places or by their scores.
+fn fuse(o: &Map<String, Value>, lists: &[Scored]) -> ApiResult<Scored> {
+    if lists.is_empty() {
+        return Err(bad("fusion needs at least one prefetch"));
+    }
+    let kind = if o.contains_key("dbsf") { Some("dbsf") } else { o.get("fusion").and_then(Value::as_str) };
+    Ok(match kind {
+        Some("dbsf") => {
+            let w = o.get("dbsf").map(|r| &r["weights"]).and_then(Value::as_array);
+            let w: Vec<f32> = w.into_iter().flatten().filter_map(|x| Some(x.as_f64()? as f32)).collect();
+            fuse_dbsf(lists, &w)
+        }
+        Some("rrf") | None => {
+            let k = o.get("rrf").and_then(|r| r["k"].as_f64()).unwrap_or(2.0) as f32;
+            let w = o.get("rrf").map(|r| &r["weights"]).and_then(Value::as_array);
+            let w: Vec<f32> = w.into_iter().flatten().filter_map(|x| Some(x.as_f64()? as f32)).collect();
+            fuse_rrf(lists, k, &w)
+        }
+        Some(f) => return Err(bad(format!("fusion `{f}` is not supported"))),
+    })
+}
+
+/// What a recommendation comes to.
+enum Recommended {
+    Found(Scored),
+    /// The average of the examples, to search for.
+    Near(Vector),
 }
 
 impl<'a> Request<'a> {
@@ -472,6 +507,111 @@ impl<'a> Request<'a> {
         Ok(out)
     }
 
+    /// New scores for what the searches before have found.
+    fn by_formula(
+        &self,
+        o: &Map<String, Value>,
+        among: Option<&Candidates>,
+        scope: &Scope,
+    ) -> ApiResult<Scored> {
+        let expr = Expr::parse(&o["formula"])?;
+        let defaults =
+            o.get("defaults").filter(|d| d.is_object()).cloned().unwrap_or_else(crate::formula::no_defaults);
+        let Some(of) = among else { return Err(bad("a formula needs at least one prefetch")) };
+        self.parts.formula((&expr, &o["formula"]), &defaults, scope, of)
+    }
+
+    /// Texts that contain the words, by BM25.
+    fn by_words(&self, t: &Value, corpus: Option<&Filter>, scope: &Scope, take: usize) -> ApiResult<Scored> {
+        let words = t.as_str().or(t["query"].as_str()).ok_or_else(|| bad("`text` needs a query"))?;
+        let given = &t["scoring"]["bm25"];
+        let number = |k: &str, default: f64| given[k].as_f64().unwrap_or(default) as f32;
+        let (k, b) = (number("k", 1.2), number("b", 0.75));
+        if !(k >= 0.0 && (0.0..=1.0).contains(&b)) {
+            return Err(bad("`k` must not be negative and `b` must be between 0 and 1"));
+        }
+        self.search(What::Text { words, k, b }, corpus, scope, take)
+    }
+
+    /// Points like the good examples and unlike the bad ones.
+    fn recommend(&self, r: &Value, scope: &Scope, take: usize) -> ApiResult<Recommended> {
+        if let Some(kind @ ("best_score" | "sum_scores")) = r["strategy"].as_str() {
+            let list = |k: &str| r[k].as_array().into_iter().flatten().collect::<Vec<_>>();
+            let mut examples = self.examples(&list("positive"))?;
+            let n = examples.len();
+            examples.extend(self.examples(&list("negative"))?);
+            if examples.is_empty() {
+                return Err(bad("recommend needs at least one example"));
+            }
+            let blend = if kind == "best_score" { Blend::Best(n) } else { Blend::Sum(n) };
+            return self.ranked(examples, take, scope, blend).map(Recommended::Found);
+        }
+        if !matches!(r["strategy"].as_str(), None | Some("average_vector")) {
+            return Err(bad("unknown recommend strategy"));
+        }
+        let read = |k: &str| -> ApiResult<Total> {
+            let mut sum = Total::default();
+            let list: Vec<&Value> = r[k].as_array().into_iter().flatten().collect();
+            self.each_vector(&list, |v| match v {
+                // Example vectors are averaged as given, without normalising.
+                Vector::Dense(v) => {
+                    self.parts.settings().check_size(&self.using, &v)?;
+                    sum.add(&v);
+                    Ok(())
+                }
+                _ => Err(bad("this vector needs the recommend strategy `best_score` or `sum_scores`")),
+            })?;
+            Ok(sum)
+        };
+        let (positive, negative) = (read("positive")?, read("negative")?);
+        if positive.is_empty() {
+            return Err(Fault::unfit("recommend needs at least one positive example".into()));
+        }
+        Ok(Recommended::Near(Vector::Dense(average(positive, negative))))
+    }
+
+    /// Points on the right side of pairs of examples, near a target if there is one.
+    fn discover(&self, o: &Map<String, Value>, scope: &Scope, take: usize) -> ApiResult<Scored> {
+        let (target, pairs) = match o.get("discover") {
+            Some(d) => (Some(&d["target"]), &d["context"]),
+            None => (None, &o["context"]),
+        };
+        let pairs = pairs.as_array().map_or_else(|| vec![pairs], |a| a.iter().collect());
+        let sides = pairs.into_iter().filter(|p| !p.is_null());
+        let sides = sides.flat_map(|p| [&p["positive"], &p["negative"]]);
+        let examples = self.examples(&target.into_iter().chain(sides).collect::<Vec<_>>())?;
+        let blend = if target.is_none() { Blend::Context } else { Blend::Discover };
+        self.ranked(examples, take, scope, blend)
+    }
+
+    /// Points near a target, moved by how good earlier results were.
+    fn with_feedback(&self, f: &Value, scope: &Scope, take: usize) -> ApiResult<Scored> {
+        let naive = &f["strategy"]["naive"];
+        let number = |v: &Value| v.as_f64().map(|x| x as f32);
+        let (Some(a), Some(b), Some(c)) = (number(&naive["a"]), number(&naive["b"]), number(&naive["c"]))
+        else {
+            return Err(bad("`strategy` needs `naive` with the numbers `a`, `b` and `c`"));
+        };
+        let given = f["feedback"].as_array().filter(|l| !l.is_empty());
+        let given = given.ok_or_else(|| bad("`feedback` must not be empty"))?;
+        if b < 0.0 {
+            return Err(bad("`b` must not be negative"));
+        }
+        let mut examples = self.examples(&[&f["target"]])?;
+        let mut scores = Vec::new();
+        for x in given {
+            examples.extend(self.examples(&[&x["example"]])?);
+            scores.push(number(&x["score"]).ok_or_else(|| bad("every feedback needs a `score`"))?);
+        }
+        let mut pairs = Vec::new();
+        for (i, better) in scores.iter().enumerate() {
+            spend(24 * scores.len());
+            let worse = scores.iter().enumerate().filter(|(_, x)| *x < better);
+            pairs.extend(worse.map(|(j, x)| (i + 1, j + 1, (better - x).powf(b) * c)));
+        }
+        self.ranked(examples, take, scope, Blend::Feedback(a, pairs))
+    }
+
     /// `take` results starting from the best one.
     pub fn run(&self, take: usize) -> ApiResult<Scored> {
         no(self.body, &["shard_key"])?;
@@ -518,137 +658,29 @@ impl<'a> Request<'a> {
                 }
                 _ => return Err(bad("a query is required to combine the results of `prefetch`")),
             },
-            Value::Object(o) if fuses => {
-                if branches.is_empty() {
-                    return Err(bad("fusion needs at least one prefetch"));
-                }
-                let kind = if o.contains_key("dbsf") {
-                    Some("dbsf")
-                } else {
-                    o.get("fusion").and_then(Value::as_str)
-                };
-                match kind {
-                    Some("dbsf") => {
-                        let w = o.get("dbsf").map(|r| &r["weights"]).and_then(Value::as_array);
-                        let w: Vec<f32> =
-                            w.into_iter().flatten().filter_map(|x| Some(x.as_f64()? as f32)).collect();
-                        fuse_dbsf(&lists, &w)
-                    }
-                    Some("rrf") | None => {
-                        let k = o.get("rrf").and_then(|r| r["k"].as_f64()).unwrap_or(2.0) as f32;
-                        let w = o.get("rrf").map(|r| &r["weights"]).and_then(Value::as_array);
-                        let w: Vec<f32> =
-                            w.into_iter().flatten().filter_map(|x| Some(x.as_f64()? as f32)).collect();
-                        fuse_rrf(&lists, k, &w)
-                    }
-                    Some(f) => return Err(bad(format!("fusion `{f}` is not supported"))),
-                }
-            }
+            Value::Object(o) if fuses => fuse(o, &lists)?,
             Value::Object(o) if o.contains_key("order_by") => {
                 let rows = parts.ordered(&order_of(&o["order_by"])?, &scope, true, take);
                 return Ok(rows.into_iter().map(|r| (r.0, 0.0)).collect());
             }
-            Value::Object(o) if o.contains_key("formula") => {
-                let expr = Expr::parse(&o["formula"])?;
-                let defaults = o
-                    .get("defaults")
-                    .filter(|d| d.is_object())
-                    .cloned()
-                    .unwrap_or_else(crate::formula::no_defaults);
-                let Some(of) = &among else { return Err(bad("a formula needs at least one prefetch")) };
-                parts.formula((&expr, &o["formula"]), &defaults, &scope, of)?
-            }
+            Value::Object(o) if o.contains_key("formula") => self.by_formula(o, among.as_ref(), &scope)?,
             Value::Object(o) if o.contains_key("text") && !text::is_document(query) => {
-                let t = &o["text"];
-                let words = t.as_str().or(t["query"].as_str()).ok_or_else(|| bad("`text` needs a query"))?;
-                let given = &t["scoring"]["bm25"];
-                let number = |k: &str, default: f64| given[k].as_f64().unwrap_or(default) as f32;
-                let (k, b) = (number("k", 1.2), number("b", 0.75));
-                if !(k >= 0.0 && (0.0..=1.0).contains(&b)) {
-                    return Err(bad("`k` must not be negative and `b` must be between 0 and 1"));
-                }
-                self.search(What::Text { words, k, b }, corpus, &scope, take)?
+                self.by_words(&o["text"], corpus, &scope, take)?
             }
             Value::Object(o) if o.contains_key("sample") => {
                 return Ok(parts.sample(all, self.skip, take).into_iter().map(|k| (k, 0.0)).collect());
             }
             Value::Object(o) if o.contains_key("recommend") => {
-                let r = &o["recommend"];
-                if let Some(kind @ ("best_score" | "sum_scores")) = r["strategy"].as_str() {
-                    let list = |k: &str| r[k].as_array().into_iter().flatten().collect::<Vec<_>>();
-                    let mut examples = self.examples(&list("positive"))?;
-                    let n = examples.len();
-                    examples.extend(self.examples(&list("negative"))?);
-                    if examples.is_empty() {
-                        return Err(bad("recommend needs at least one example"));
-                    }
-                    let blend = if kind == "best_score" { Blend::Best(n) } else { Blend::Sum(n) };
-                    return self.ranked(examples, take, &scope, blend);
+                match self.recommend(&o["recommend"], &scope, take)? {
+                    Recommended::Found(hits) => return Ok(hits),
+                    Recommended::Near(v) => nearest(&v)?,
                 }
-                if !matches!(r["strategy"].as_str(), None | Some("average_vector")) {
-                    return Err(bad("unknown recommend strategy"));
-                }
-                let read = |k: &str| -> ApiResult<Total> {
-                    let mut sum = Total::default();
-                    let list: Vec<&Value> = r[k].as_array().into_iter().flatten().collect();
-                    self.each_vector(&list, |v| match v {
-                        // Example vectors are averaged as given, without normalising.
-                        Vector::Dense(v) => {
-                            parts.settings().check_size(&self.using, &v)?;
-                            sum.add(&v);
-                            Ok(())
-                        }
-                        _ => {
-                            Err(bad("this vector needs the recommend strategy `best_score` or `sum_scores`"))
-                        }
-                    })?;
-                    Ok(sum)
-                };
-                let (positive, negative) = (read("positive")?, read("negative")?);
-                if positive.is_empty() {
-                    return Err(Fault::unfit("recommend needs at least one positive example".into()));
-                }
-                nearest(&Vector::Dense(average(positive, negative)))?
             }
             Value::Object(o) if o.contains_key("discover") || o.contains_key("context") => {
-                let (target, pairs) = match o.get("discover") {
-                    Some(d) => (Some(&d["target"]), &d["context"]),
-                    None => (None, &o["context"]),
-                };
-                let pairs = pairs.as_array().map_or_else(|| vec![pairs], |a| a.iter().collect());
-                let sides = pairs.into_iter().filter(|p| !p.is_null());
-                let sides = sides.flat_map(|p| [&p["positive"], &p["negative"]]);
-                let examples = self.examples(&target.into_iter().chain(sides).collect::<Vec<_>>())?;
-                let blend = if target.is_none() { Blend::Context } else { Blend::Discover };
-                return self.ranked(examples, take, &scope, blend);
+                return self.discover(o, &scope, take);
             }
             Value::Object(o) if o.contains_key("relevance_feedback") => {
-                let f = &o["relevance_feedback"];
-                let naive = &f["strategy"]["naive"];
-                let number = |v: &Value| v.as_f64().map(|x| x as f32);
-                let (Some(a), Some(b), Some(c)) =
-                    (number(&naive["a"]), number(&naive["b"]), number(&naive["c"]))
-                else {
-                    return Err(bad("`strategy` needs `naive` with the numbers `a`, `b` and `c`"));
-                };
-                let given = f["feedback"].as_array().filter(|l| !l.is_empty());
-                let given = given.ok_or_else(|| bad("`feedback` must not be empty"))?;
-                if b < 0.0 {
-                    return Err(bad("`b` must not be negative"));
-                }
-                let mut examples = self.examples(&[&f["target"]])?;
-                let mut scores = Vec::new();
-                for x in given {
-                    examples.extend(self.examples(&[&x["example"]])?);
-                    scores.push(number(&x["score"]).ok_or_else(|| bad("every feedback needs a `score`"))?);
-                }
-                let mut pairs = Vec::new();
-                for (i, better) in scores.iter().enumerate() {
-                    spend(24 * scores.len());
-                    let worse = scores.iter().enumerate().filter(|(_, x)| *x < better);
-                    pairs.extend(worse.map(|(j, x)| (i + 1, j + 1, (better - x).powf(b) * c)));
-                }
-                return self.ranked(examples, take, &scope, Blend::Feedback(a, pairs));
+                return self.with_feedback(&o["relevance_feedback"], &scope, take);
             }
             Value::Object(o) if !o.contains_key("indices") && !text::is_document(query) => {
                 let kind = o.keys().next().cloned().unwrap_or_default();
@@ -710,6 +742,7 @@ fn hits(parts: &Parts, body: &Value, (take, mode): (usize, Mode), skip: usize) -
     Request { parts, body, using, filters: Vec::new(), named, mode, skip }.run(take)
 }
 
+/// Answers a query.
 pub fn query(db: &Db, name: &str, body: &Value) -> ApiResult<Vec<Value>> {
     let c = db.get(name)?;
     let body = &*look_up(db, name, body)?;
@@ -806,6 +839,7 @@ pub fn from_search(body: &Value) -> ApiResult<Value> {
     Ok(out)
 }
 
+/// An older request for recommendations as a query.
 pub fn from_recommend(body: &Value) -> Value {
     let mut out = body.clone();
     out["query"] = json!({"recommend": {
@@ -830,6 +864,7 @@ pub fn from_discover(body: &Value) -> Value {
     out
 }
 
+/// Answers a query whose results are grouped by a payload field.
 pub fn groups(db: &Db, name: &str, body: &Value) -> ApiResult<Value> {
     let c = db.get(name)?;
     let body = &*look_up(db, name, body)?;
@@ -904,6 +939,7 @@ fn grouped(parts: &Parts, body: &Value) -> ApiResult<Value> {
     }
 }
 
+/// Points page by page.
 pub fn scroll(c: &Collection, body: &Value) -> ApiResult<Value> {
     let limit = count_of(body, "limit", 10)?;
     if limit == 0 {
@@ -941,6 +977,7 @@ pub fn scroll(c: &Collection, body: &Value) -> ApiResult<Value> {
     Ok(json!({"points": points, "next_page_offset": next.map(|k| parts.id(k).json())}))
 }
 
+/// How many points pass a filter.
 pub fn count(c: &Collection, body: &Value) -> ApiResult<Value> {
     let _prepared = prepare(&c.parts, body, true)?;
     let parts = c.read();
@@ -948,6 +985,7 @@ pub fn count(c: &Collection, body: &Value) -> ApiResult<Value> {
     Ok(json!({"count": parts.count(f.as_ref())}))
 }
 
+/// The values of a payload field with how many points have each.
 pub fn facet(c: &Collection, body: &Value) -> ApiResult<Value> {
     let key = body["key"].as_str().ok_or_else(|| bad("`key` is required"))?;
     let _prepared = prepare(&c.parts, body, true)?;

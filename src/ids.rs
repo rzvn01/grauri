@@ -134,6 +134,7 @@ impl Ids {
         self.numbers.len + self.uuids.len
     }
 
+    /// The slot of a point.
     pub fn get(&self, id: PointId) -> Option<u32> {
         match id {
             PointId::Num(n) => self.numbers.get(n),
@@ -141,6 +142,7 @@ impl Ids {
         }
     }
 
+    /// Forgets a point. Returns its slot.
     pub fn remove(&mut self, id: PointId) -> Option<u32> {
         match id {
             PointId::Num(n) => self.numbers.remove(n),
