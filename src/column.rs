@@ -947,7 +947,9 @@ mod tests {
     #[test]
     fn vectors_stay_the_same_through_every_change() {
         let dir = tempfile::tempdir().unwrap();
-        for kind in [Type::Full, Type::Half, Type::Bytes] {
+        // Without deleted points, everything is made beside the old column or in place.
+        let ways = [Type::Full, Type::Half, Type::Bytes].into_iter().flat_map(|k| [(k, true), (k, false)]);
+        for (kind, beside) in ways {
             for bits in [0, 1, 8] {
                 let new = |bits| params(bits, kind, dir.path().to_path_buf());
                 // At first, no point had this vector.
@@ -972,11 +974,14 @@ mod tests {
                         next - 1
                     })
                     .collect();
-                let tidied = c.tidy(&moved).unwrap();
+                let mut tidied = c.tidy(&moved).unwrap();
+                if beside {
+                    c.aside(&moved, &mut tidied);
+                }
                 c.renumber(&moved, tidied);
                 right = right.into_iter().enumerate().filter(|(s, _)| s % 3 > 0).map(|(_, r)| r).collect();
                 check(&c, &right);
-                assert_eq!((c.indexed, c.stored, c.graph.len()), (6000, 6000, 6000));
+                assert_eq!((c.indexed, c.stored, c.graph.len()), (6000, 0, 6000));
                 assert_eq!(c.open[..2], [(5, false), (2000, false)]);
                 for i in 0..2000 {
                     c.push(Some(&row(i)));
