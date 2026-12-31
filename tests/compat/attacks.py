@@ -18,6 +18,9 @@ def start(port, where=data, keys=True, **more):
     env = {"GRAURI_DATA": where, "GRAURI_ADDRESS": f"127.0.0.1:{port}", "GRAURI_GRPC_ADDRESS": f"127.0.0.1:{port + 1}", "GRAURI_CACHE": f"/tmp/attack-cache-{port}", **more}
     if keys:
         env.update(GRAURI_API_KEY=KEY, GRAURI_READ_ONLY_API_KEY=READ, GRAURI_TOKENS="true")
+    # glibc reserves 64 MB of addresses for each of the first threads, which it does not use here.
+    # Without this, some fifty threads reach the limit below while the server needs 160 MB.
+    env["MALLOC_ARENA_MAX"] = "2"
     limit = lambda: (resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30)), resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024)))
     p = subprocess.Popen([binary], env=env, preexec_fn=limit, stdout=subprocess.DEVNULL, stderr=open(f"/tmp/attack-{port}.log", "w"))
     atexit.register(p.kill)
