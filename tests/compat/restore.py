@@ -290,13 +290,16 @@ def versions():
     if not OLD:
         return print("SKIPPED versions: backups of an older version and going back to it were not tested, because no older binary was given", flush=True)
     data = server(0, "versions", binary=OLD)
+    # Backups name what they hold since 0.11.
+    knows = [int(x) for x in requests.get(f"http://127.0.0.1:{PORT}/").json()["build"].split(".")[:2]] >= [0, 11]
     create(0, "docs")
     put(0, "docs", [{"id": i, "vector": [i, 1], "payload": {"n": i}} for i in range(500)])
     a = backup(0)
     want = rows(0, "docs")
     stop(0, signal.SIGTERM)
     server(0, "versions", data, GRAURI_BACKUP_LOG_SECONDS="5")
-    assert call(0, "POST", "/backups/check", {"backup": a})["result"] == "not comparable"
+    result = call(0, "POST", "/backups/check", {"backup": a})["result"]
+    assert result == ("proven" if knows else "not comparable"), result
     assert call(0, "POST", "/backups/restore", {"backup": a, "collection": "docs", "as": "x"}) and rows(0, "x") == want
     b = backup(0)
     put(0, "docs", [{"id": 1, "vector": [0, 0], "payload": {"n": "later"}}])

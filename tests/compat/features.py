@@ -47,7 +47,8 @@ for k in range(8):
     same(f"idf corpus {k}", lambda c: c.query_points(DOCS, query=q, using="s", limit=20, search_params=Corpus(f)))
     same(f"idf corpus and filter {k}", lambda c: c.query_points(DOCS, query=q, using="s", limit=20, search_params=Corpus(f), query_filter=part))
     t = " ".join(R.choices(WORDS, k=2))
-    same(f"text corpus {k}", lambda c: c.query_points(DOCS, query=m.TextQuery(text=t), using="text", limit=30, search_params=Corpus(f)))
+    # All that match: which of equally good ones are the last of a shorter list is not defined.
+    same(f"text corpus {k}", lambda c: c.query_points(DOCS, query=m.TextQuery(text=t), using="text", limit=1000, search_params=Corpus(f)))
 same("idf without modifier", lambda c: c.query_points(DOCS, query=sparse(), using="raw", search_params=Corpus(part)))
 same("idf on dense", lambda c: c.query_points(DOCS, query=vec(), using="d", search_params=Corpus(part)))
 
