@@ -1021,6 +1021,7 @@ dependencies = [
  "candle-nn",
  "chrono",
  "crc32fast",
+ "flate2",
  "futures-util",
  "half",
  "http-body-util",

@@ -1,4 +1,6 @@
+use flate2::{write::GzEncoder, Compression};
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -13,6 +15,18 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+fn packed(file: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    if name.ends_with(".woff2") {
+        return Ok(None);
+    }
+    let mut to = GzEncoder::new(Vec::new(), Compression::best());
+    to.write_all(&std::fs::read(file)?)?;
+    let out = std::env::var("OUT_DIR").map_err(std::io::Error::other)?;
+    let path = PathBuf::from(out).join(name.replace('/', "-") + ".gz");
+    std::fs::write(&path, to.finish()?)?;
+    Ok(Some(path))
+}
+
 /// Puts the files of the dashboard into the program.
 fn pages() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=web");
@@ -20,10 +34,14 @@ fn pages() -> Result<(), Box<dyn std::error::Error>> {
     let mut all = Vec::new();
     files(&root, &mut all)?;
     all.sort();
-    let mut out = String::from("static PAGES: &[(&str, &[u8])] = &[\n");
+    let mut out = String::from(
+        "type Page = (&'static str, &'static [u8], Option<&'static [u8]>);\nstatic PAGES: &[Page] = &[\n",
+    );
     for p in all {
         let name = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
-        writeln!(out, "    ({name:?}, include_bytes!({:?})),", p.to_string_lossy())?;
+        let packed = packed(&p, &name)?.map(|p| format!("include_bytes!({:?})", p.to_string_lossy()));
+        let packed = packed.map_or("None".into(), |p| format!("Some({p})"));
+        writeln!(out, "    ({name:?}, include_bytes!({:?}), {packed}),", p.to_string_lossy())?;
     }
     out += "];\n";
     std::fs::write(PathBuf::from(std::env::var("OUT_DIR")?).join("pages.rs"), out)?;

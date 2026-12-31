@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Attacks with restricted keys, with tokens and without a key. Every one of them
 worked once or was close to it. usage: attacks.py <grauri binary>"""
-import atexit, base64, hashlib, hmac, http.client, json, os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import atexit, base64, gzip, hashlib, hmac, http.client, json, os, resource, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 import grpc as rpc
 
 binary, KEY, READ = sys.argv[1], "a-long-test-key", "a-read-only-key"
@@ -301,6 +301,20 @@ for o in ({"k": -1}, {"b": 2}, {"avg_len": 0}, {"k": 1e300, "avg_len": 1e300, "b
     assert send("PUT", B + "/points?wait=true", {"points": [{"id": 5, "vector": v}]})[0] == 400, o
 alive("numbers that a backup could not hold")
 assert send("PUT", B + "/index?wait=true", {"field_name": "..", "field_schema": "keyword"})[0] == 400
+
+names = ["index.html", *(f"assets/{n}" for n in os.listdir("web/assets"))]
+for name in names:
+    for path, asked, packed in ((f"/dashboard/{name}", "br, gzip", not name.endswith(".woff2")), (f"/dashboard/{name}", "gzip;q=0", False), (f"/dashboard/{name}", "", False)):
+        c = http.client.HTTPConnection("127.0.0.1", 8210, timeout=60)
+        c.request("GET", path, headers={"accept-encoding": asked})
+        r = c.getresponse()
+        content = r.read()
+        assert (r.getheader("content-encoding") == "gzip") == packed and r.getheader("vary") == "accept-encoding", (path, asked)
+        assert (gzip.decompress(content) if packed else content) == open(f"web/{name}", "rb").read(), (path, asked)
+c.request("GET", "/collections", headers={"accept-encoding": "gzip", "api-key": KEY})
+assert c.getresponse().getheader("content-encoding") is None
+c.close()
+alive("compressed files of the dashboard")
 
 # The dashboard: signing out, wrong passwords from elsewhere, and its cookie on gRPC.
 page = {"x-grauri-page": "1"}

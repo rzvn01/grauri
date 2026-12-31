@@ -21,13 +21,13 @@ pub(super) fn from_a_website(r: &Request<Body>) -> bool {
 }
 
 /// The dashboard. It uses the REST interface with the key of the person.
-pub(super) fn page(path: &str) -> Response {
+pub(super) fn page(path: &str, asked: &HeaderMap) -> Response {
     let Some(file) = path.strip_prefix("/dashboard/") else {
         // Addresses in the page are relative, so that it also works below a path.
         return (StatusCode::SEE_OTHER, [(header::LOCATION, "dashboard/")]).into_response();
     };
     let file = if file.is_empty() { "index.html" } else { file };
-    let Some((_, content)) = PAGES.iter().find(|(name, _)| *name == file) else {
+    let Some((_, content, packed)) = PAGES.iter().find(|(name, ..)| *name == file) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let kind = match file.rsplit('.').next() {
@@ -49,8 +49,21 @@ pub(super) fn page(path: &str) -> Response {
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::CACHE_CONTROL, keep),
+        (header::VARY, "accept-encoding"),
     ];
-    (head, *content).into_response()
+    match packed.filter(|_| takes_gzip(asked)) {
+        Some(packed) => (head, [(header::CONTENT_ENCODING, "gzip")], packed).into_response(),
+        None => (head, *content).into_response(),
+    }
+}
+
+fn takes_gzip(asked: &HeaderMap) -> bool {
+    let all = asked.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok());
+    all.flat_map(|v| v.split(',')).any(|v| {
+        let (name, weight) = v.split_once(';').unwrap_or((v, ""));
+        let weight = weight.trim().strip_prefix("q=").and_then(|q| q.parse::<f32>().ok());
+        name.trim().eq_ignore_ascii_case("gzip") && weight != Some(0.0)
+    })
 }
 
 pub(super) fn decode(s: &str) -> String {
@@ -62,7 +75,7 @@ pub(super) fn decode(s: &str) -> String {
 pub(super) const STOPPED_TOO_LONG: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Probes, the version and the pages of the dashboard need no key.
-fn open_to_all(app: &App, path: &str) -> Option<Response> {
+fn open_to_all(app: &App, path: &str, asked: &HeaderMap) -> Option<Response> {
     match path {
         "/readyz" if app.db.ha.as_ref().is_some_and(|h| !h.state().ready) => {
             return Some((StatusCode::SERVICE_UNAVAILABLE, "loading").into_response());
@@ -82,7 +95,7 @@ fn open_to_all(app: &App, path: &str) -> Option<Response> {
             let v = json!({"title": "grauri", "version": version, "build": build, "commit": api::COMMIT});
             return Some(reply(StatusCode::OK, &v));
         }
-        p if p == "/dashboard" || p.starts_with("/dashboard/") => return Some(page(p)),
+        p if p == "/dashboard" || p.starts_with("/dashboard/") => return Some(page(p, asked)),
         _ => {}
     }
     None
@@ -123,7 +136,7 @@ fn failure(app: &App, e: ApiError) -> Result<(StatusCode, String), Response> {
 pub(super) async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
     let start = Instant::now();
     let path = req.uri().path().to_string();
-    if let Some(answer) = open_to_all(&app, &path) {
+    if let Some(answer) = open_to_all(&app, &path, req.headers()) {
         return answer;
     }
     let who = app.keys.check(&app.db, req.headers());
