@@ -21,6 +21,8 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
             steps that were not tried: all of them need 16 rounds of this fault
   stranger  kill the leader, and somebody else has its address at once and says yes to everything;
             sometimes a standby starts just then and finds nobody else
+  unread    a file of the leader cannot be read any more and it loses the lead. Then the others die
+            in turn until it is chosen again: it must let another one lead, because it cannot
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
@@ -35,7 +37,7 @@ end with a failure that names the point."""
 import atexit, http.client, json, os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash", "stranger"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "wipe", "late", "half", "again", "two", "all", "crash", "stranger", "unread"]
 SEED = int(os.environ.get("SEED", time.time_ns()))
 NODES, WRITERS, R = ("a", "b", "c"), 4, random.Random(SEED)
 ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int(os.environ.get("NET", 77))
@@ -518,6 +520,42 @@ def carry_out(fault):
         [end(n, signal.SIGKILL) for n in NODES]
         KEY = f"another-key-{R.random()}"
         [start(n) for n in NODES]
+    elif kind == "unread":
+        # Without new files, it reads the old ones only when it loads everything again.
+        for n in NODES:
+            end(n, signal.SIGTERM)
+            start(n, GRAURI_FLUSH_BYTES="1000000000")
+            ready(n)
+        victim = leader()
+        others = [n for n in NODES if n != victim]
+        files = [x for x in os.listdir(f"{ROOT}/{victim}") if x.startswith("seg-")]
+        assert files, "the leader has no file to take away"
+        said = lambda: open(f"{ROOT}/{victim}.log", errors="replace").read().count("another member is asked to lead")
+        before = said()
+        for x in files:
+            os.rename(f"{ROOT}/{victim}/{x}", f"{ROOT}/away-{x}")
+        cut(victim, True)
+        try:
+            leader(among=others)
+        finally:
+            cut(victim, False)
+        try:
+            for i in range(20):
+                time.sleep(1)
+                dead = leader(among=others)
+                end(dead, signal.SIGKILL)
+                try:
+                    # It has the lead in every second case, and must not keep it.
+                    leader(30, [n for n in others if n != dead])
+                finally:
+                    start(dead)
+                ready(dead)
+                if said() > before:
+                    break
+            assert said() > before, "the server without its data was never chosen, so this shows nothing"
+        finally:
+            for x in files:
+                os.rename(f"{ROOT}/away-{x}", f"{ROOT}/{victim}/{x}")
     elif kind == "behind":
         end(victim, signal.SIGKILL)
         big = "x" * 200_000

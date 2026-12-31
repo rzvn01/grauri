@@ -573,6 +573,15 @@ impl Group {
         }
     }
 
+    /// Gives the lead away if this member has it. Says whether it had.
+    pub(crate) fn pass_on(&self) -> bool {
+        let leads = self.metrics().is_some_and(|m| m.current_leader == Some(self.id));
+        if leads {
+            self.hand_over();
+        }
+        leads
+    }
+
     /// How far the engine is.
     pub(crate) fn applied(&self) -> At {
         At { id: self.metrics().and_then(|m| m.last_applied), ..At::default() }

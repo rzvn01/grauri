@@ -404,6 +404,10 @@ impl Ha {
                 Err(e) => {
                     self.state.lock().ready = false;
                     eprintln!("loading: {}; trying again", e.map_or("no data".into(), |e| e.to_string()));
+                    // The others would wait for ever: they hear from it, but it cannot begin.
+                    if group.pass_on() {
+                        eprintln!("another member is asked to lead");
+                    }
                     pause(&mut time);
                     continue;
                 }
@@ -469,6 +473,9 @@ impl Ha {
         engine.follow_group(Some(turn.clone()));
         let began = db.start_leading(engine.clone());
         let status = engine.status();
+        if let Err(e) = &began {
+            eprintln!("cannot lead: {e}");
+        }
         if began.is_ok() {
             *self.term.lock() = Some(Arc::new(Term::Group(turn.clone())));
             {
@@ -517,6 +524,10 @@ impl Ha {
             }
         }
         turn.end();
+        if began.is_err() {
+            // It would only fail again, and nobody else leads meanwhile.
+            group.pass_on();
+        }
         self.state.lock().ready = false;
         eprintln!("no longer leading");
         None
