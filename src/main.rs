@@ -10,6 +10,7 @@ use grauri::company::{self, Company, Refused};
 use grauri::group::{self, Group};
 use grauri::ha::{Ha, Settings};
 use grauri::relay::{parts_of, refused, Relay, NEWEST, RETRY};
+use grauri::storage::Storage;
 use grauri::types::{ApiError, Fault};
 use grauri::{
     answer, api, copy, db::Db, far, grpc, limits, memory, models, parts, recall, s3, server, snapshot, Error,
@@ -61,6 +62,7 @@ struct App {
     limit: usize,
     /// Signing in with an account of the company.
     company: Option<Company>,
+    storage: Arc<Storage>,
 }
 
 /// Values of JSON that may be in work at the same time.
@@ -493,6 +495,10 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         "/readyz" if app.db.ha.as_ref().is_some_and(|h| !h.state().ready) => {
             return (StatusCode::SERVICE_UNAVAILABLE, "loading").into_response();
         }
+        "/readyz" if app.storage.is_behind() => {
+            let why = "the storage does not answer here, but another server reaches it";
+            return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+        }
         "/livez" if app.db.needs_restart(STOPPED_TOO_LONG) => {
             let why = "writes stopped after an earlier failure; only a restart starts them again";
             return (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
@@ -507,6 +513,12 @@ async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Response {
         _ => {}
     }
     let who = app.keys.check(&app.db, req.headers());
+    if path == "/peer" {
+        return match who {
+            Access::Full => app.storage.answer(req.headers()).into_response(),
+            _ => StatusCode::FORBIDDEN.into_response(),
+        };
+    }
     if let Some(what) = path.strip_prefix("/auth/") {
         let what = what.to_string();
         return signin(app, who, req, what).await;
@@ -880,7 +892,10 @@ fn metrics(app: &App) -> String {
             memory::reserve(limit)
         );
     }
-    if let Some((free, total, reserve)) = app.db.room() {
+    let silent = app.storage.silent().as_secs();
+    out += &format!("# TYPE grauri_storage_silent_seconds gauge\ngrauri_storage_silent_seconds {silent}\n");
+    if let Some((free, total)) = app.storage.room() {
+        let reserve = grauri::storage::reserve(total);
         out += &format!(
             "# TYPE grauri_disk_free_bytes gauge\ngrauri_disk_free_bytes {free}\n# TYPE grauri_disk_size_bytes gauge\ngrauri_disk_size_bytes {total}\n# TYPE grauri_disk_reserve_bytes gauge\ngrauri_disk_reserve_bytes {reserve}\n"
         );
@@ -888,7 +903,7 @@ fn metrics(app: &App) -> String {
     let stopped = app.db.writes_stopped().is_some() as u8;
     out += &format!("# TYPE grauri_writes_stopped gauge\ngrauri_writes_stopped {stopped}\n");
     if let Some(ha) = &app.db.ha {
-        out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", ha.state().leading as u8);
+        out += &format!("# TYPE grauri_leader gauge\ngrauri_leader {}\n", (ha.state().leading && !app.storage.is_behind()) as u8);
         if let Some(m) = ha.group().and_then(|g| g.metrics()) {
             let config = m.membership_config.membership();
             let (voters, learners) = (config.voter_ids().count(), config.non_write_voter_ids().count());
@@ -899,7 +914,7 @@ fn metrics(app: &App) -> String {
             }
         }
     }
-    if let Some(b) = app.db.backup.get().filter(|_| app.db.still_leads()) {
+    if let Some(b) = app.db.backup.get().filter(|_| !app.storage.hangs() && app.db.still_leads()) {
         for (name, kind, v) in [
             ("backup_last_success_timestamp_seconds", "gauge", b.last.load(Ordering::Relaxed).max(0) as u64),
             ("backup_failures_total", "counter", b.failures.load(Ordering::Relaxed)),
@@ -1107,6 +1122,7 @@ async fn run() {
     }
     let dir = env("GRAURI_DATA").unwrap_or_else(|| "./data".into());
     let address = env("GRAURI_ADDRESS").unwrap_or_else(|| "0.0.0.0:6333".into());
+    let storage = Storage::watch(dir.as_ref());
     let start = Instant::now();
     let grpc_address = env("GRAURI_GRPC_ADDRESS").unwrap_or_else(|| "0.0.0.0:6334".into());
     let ha = env("GRAURI_ADVERTISE").map(|host| {
@@ -1152,6 +1168,7 @@ async fn run() {
                 timeout: std::time::Duration::from_secs(seconds),
                 fingerprint: tls.as_ref().map(Tls::fingerprint).unwrap_or_default(),
                 made: made.as_ref().map(|o| o.fingerprint.clone()).unwrap_or_default(),
+                storage: storage.clone(),
             };
             let runtime = tokio::runtime::Handle::current();
             let group = Group::open(dir.as_ref(), settings, runtime);
@@ -1183,7 +1200,11 @@ async fn run() {
         let code = if matches!(e, Error::Setting(_)) { 2 } else { 3 };
         fail(format!("cannot open {dir}: {e}"), code)
     });
+    let own = ha.as_ref().map(|(_, host)| format!("{host}:{}", address.rsplit(':').next().unwrap_or("")));
     let ha = ha.map(|h| h.0);
+    if let (Some(ha), Some(own)) = (ha.clone().filter(|h| h.group().is_none()), own) {
+        tokio::spawn(storage.clone().ask_others(ha, keys.clone(), own));
+    }
     if let Some(b) = backup {
         let b = Arc::new(b);
         let _ = db.backup.set(b.clone());
@@ -1208,7 +1229,7 @@ async fn run() {
         };
         std::thread::Builder::new().name("cells".into()).spawn(tend).expect("thread starts");
     }
-    let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit, company });
+    let app = Arc::new(App { db, keys: keys.clone(), tls: tls.is_some(), limit, company, storage });
     memory::give_back();
     if let Some(limit) = memory::limit() {
         println!("{} of {} MB of memory are in use", memory::used() >> 20, limit >> 20);

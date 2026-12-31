@@ -723,11 +723,19 @@ impl Collection {
     }
 
     /// Drops the room of deleted points if that is worth it. Changes have to wait. In the
-    /// `background`, searches come first.
+    /// `background`, searches come first. Unless memory is `short`, the background does what
+    /// takes long, once the search indexes are ready for it.
     fn compact(&self, short: bool, background: bool) {
         for part in &self.parts {
             // Two statements: the first one ends the time with the lock for readers.
-            let plan = part.read().plan(short);
+            let plan = {
+                let inner = part.read();
+                let wait = if background { inner.needs_mending() } else { inner.leaves_later() };
+                if wait && !short {
+                    continue;
+                }
+                inner.plan(short)
+            };
             if let Some(plan) = plan {
                 let mut inner = if background { write_soon(part) } else { part.write() };
                 let old = inner.leave_out(plan);
@@ -736,6 +744,11 @@ impl Collection {
                 memory::freed();
             }
         }
+    }
+
+    /// Whether deleted points of a part can leave now.
+    fn can_leave(&self) -> bool {
+        self.parts.iter().any(|p| p.read().can_leave())
     }
 
     /// Whether payload indexes of a part are worth building again.
@@ -3533,7 +3546,16 @@ fn tend(
     }
     payloads(part);
     let short = memory::short(0).is_some();
-    if number == 0 && (short || c.outdated()) {
+    for _ in 0..STEPS {
+        // Changes wait for one step at a time.
+        let _hold = c.gate.hold();
+        let inner = part.read();
+        if short || c.gate.is_closed() || !inner.needs_mending() {
+            break;
+        }
+        inner.mend(threads);
+    }
+    if number == 0 && (short || c.outdated() || c.can_leave()) {
         let _hold = c.gate.hold();
         if !c.gate.is_closed() {
             c.compact(short, true);

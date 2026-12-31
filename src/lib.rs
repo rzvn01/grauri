@@ -38,6 +38,7 @@ pub mod rights;
 pub mod s3;
 pub mod server;
 pub mod snapshot;
+pub mod storage;
 pub mod stored;
 mod text;
 pub mod token;

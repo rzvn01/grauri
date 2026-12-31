@@ -282,6 +282,66 @@ impl Hnsw {
         weak
     }
 
+    /// Gives a node new links in the place of those to nodes that are `gone`: the best of those
+    /// that they lead to. Once all others have such links, the gone ones can be taken out, and
+    /// searches still find their way. `near` compares the node with others, `sim` any two nodes.
+    pub fn mend(
+        &self,
+        id: u32,
+        gone: &impl Fn(u32) -> bool,
+        near: &impl Fn(u32) -> f32,
+        sim: &impl Fn(u32, u32) -> f32,
+    ) {
+        for layer in 0..=self.top(id) {
+            let links = self.links(id, layer);
+            let (mut next, mut found): (Vec<u32>, Vec<u32>) = links.iter().partition(|n| gone(**n));
+            if next.is_empty() {
+                continue;
+            }
+            let mut seen: HashSet<u32> = links.into_iter().chain([id]).collect();
+            let own = found.len();
+            // Behind a gone node there can be more of them.
+            for _ in 0..4 {
+                let mut further = Vec::new();
+                for n in std::mem::take(&mut next) {
+                    self.each(n, layer, |x| {
+                        if seen.insert(x) {
+                            let to = if gone(x) { &mut further } else { &mut found };
+                            to.push(x);
+                        }
+                    });
+                }
+                if further.is_empty() || found.len() - own >= self.cap(layer) {
+                    break;
+                }
+                next = further;
+            }
+            let mut all: Vec<Hit> = found.into_iter().map(|n| Hit(near(n), n)).collect();
+            all.sort_unstable_by(|a, b| b.cmp(a));
+            let chosen = self.select(&all, self.cap(layer), sim);
+            self.change(id, layer, |l| *l = chosen);
+        }
+    }
+
+    /// The same as `renumber`, as a new graph beside this one.
+    pub fn renumbered(&self, moved: &[u32]) -> (Hnsw, Vec<u32>) {
+        let new = |id: u32| moved.get(id as usize).copied().filter(|n| *n != u32::MAX);
+        let len = (0..self.len as u32).rev().find_map(new).map_or(0, |id| id as usize + 1);
+        let (mut graph, mut weak) = (Hnsw::new(self.m, self.ef_construct), Vec::new());
+        graph.grow(len);
+        for old in 0..self.len as u32 {
+            let Some(id) = new(old) else { continue };
+            let (level, mut layers) = self.node(old as usize);
+            let had = layers[0].len();
+            layers.iter_mut().for_each(|l| *l = l.iter().filter_map(|n| new(*n)).collect());
+            if Hnsw::is_weak(had, layers[0].len()) {
+                weak.push(id);
+            }
+            graph.restore(id, level, layers);
+        }
+        (graph, weak)
+    }
+
     fn cap(&self, layer: usize) -> usize {
         if layer == 0 {
             self.m * 2
@@ -579,6 +639,19 @@ mod tests {
         assert!(g.blocks.len() == left.len().div_ceil(g.per));
         weak.iter().for_each(|i| insert(&g, &left, *i));
         assert!(recall(&g, &left) > 0.97);
+
+        // With new links before that, no node has to be inserted again.
+        assert!(weak.len() > left.len() / 4, "{}", weak.len());
+        let gone = |i: u32| moved[i as usize] == u32::MAX;
+        let near = |a: u32, b: u32| sim(&all[a as usize], &all[b as usize]);
+        (0..4000).step_by(3).for_each(|i| copy.mend(i, &gone, &|n| near(i, n), &near));
+        let (mut aside, weak) = copy.renumbered(&moved);
+        assert!(aside.restored(&weak.iter().copied().collect(), left.len()));
+        assert!((aside.len(), weak.len()) == (left.len(), 0), "{}", weak.len());
+        assert!(recall(&aside, &left) > 0.97, "{}", recall(&aside, &left));
+        let weak = copy.renumber(&moved);
+        assert!(copy.restored(&HashSet::new(), left.len()) && weak.is_empty());
+        assert!((0..left.len()).all(|i| aside.node(i) == copy.node(i)));
         g.grow(left.len() + 10);
         assert!((left.len()..left.len() + 10).all(|i| g.node(i).1[0].is_empty()), "nothing is left there");
         assert!(g.renumber(&vec![u32::MAX; left.len() + 10]).is_empty());

@@ -12,6 +12,7 @@ use crate::engine::{read_manifest, Engine, Error, Lead, Op, Pending};
 use crate::follow::Beat;
 use crate::frame;
 use crate::relay::{Connector, UNKNOWN};
+use crate::storage::Storage;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use net::{Hello, Links};
@@ -100,6 +101,8 @@ pub struct Settings {
     pub fingerprint: String,
     /// SHA-256 of the certificate that this pod made for itself, if it was given none.
     pub made: String,
+    /// Watches the own volume.
+    pub storage: Arc<Storage>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +123,7 @@ pub struct Group {
     client: Client<Connector, axum::body::Body>,
     fingerprint: Arc<std::sync::Mutex<String>>,
     made: String,
+    storage: Arc<Storage>,
     runtime: Handle,
     log: log::Log,
     raft: OnceLock<Raft<Kind, Machine>>,
@@ -218,6 +222,7 @@ impl Group {
             client,
             fingerprint,
             made: s.made,
+            storage: s.storage,
             runtime,
             log: log::Log::open(&own)?,
             raft: OnceLock::new(),
@@ -332,7 +337,8 @@ impl Group {
         let m = self.metrics();
         let leader = m.as_ref().and_then(|m| m.current_leader);
         let voters = m.filter(|_| leader.is_some()).map(|m| m.membership_config.voter_ids().collect());
-        let room = crate::fsio::room(&self.dir).ok();
+        // Never from the volume itself, which may not answer.
+        let room = self.storage.room();
         let short = room.filter(|(free, all)| *free < crate::fsio::reserve(*all)).map(|r| r.0);
         Hello {
             id: self.id,
@@ -345,6 +351,7 @@ impl Group {
                 true => self.fingerprint.lock().unwrap().clone(),
                 false => self.made.clone(),
             },
+            hangs: self.storage.hangs(),
         }
     }
 
@@ -377,6 +384,14 @@ impl Group {
         let mut told = Instant::now();
         loop {
             let all = self.greet().await;
+            self.storage.compare(all.iter().any(|h| !h.hangs));
+            if self.storage.is_behind() {
+                // It would go on leading from memory, and nothing could be stored any more.
+                if let Some(best) = self.successor() {
+                    println!("the volume does not answer; another member is asked to lead");
+                    let _ = self.raft().trigger().transfer_leader(best).await;
+                }
+            }
             let fresh = self.log.is_fresh();
             // Also a volume that got everything, but whose leader died before it could vote, and
             // one that comes back after another one has taken its place.
@@ -565,12 +580,20 @@ impl Group {
 
     /// Lets the best of the others lead.
     pub(crate) fn hand_over(&self) {
-        let Some(m) = self.metrics() else { return };
-        let voters: BTreeSet<u64> = m.membership_config.voter_ids().filter(|id| *id != self.id).collect();
-        let all = m.replication.iter().flatten().filter(|(id, _)| voters.contains(id));
-        if let Some((best, _)) = all.max_by_key(|(_, at)| **at) {
-            let _ = self.runtime.block_on(self.raft().trigger().transfer_leader(*best));
+        if let Some(best) = self.successor() {
+            let _ = self.runtime.block_on(self.raft().trigger().transfer_leader(best));
         }
+    }
+
+    /// The best of the others to lead. None if this member does not lead.
+    fn successor(&self) -> Option<u64> {
+        let m = self.metrics()?;
+        let voters: BTreeSet<u64> = m.membership_config.voter_ids().filter(|id| *id != self.id).collect();
+        // One whose volume does not answer would be no better.
+        let known = self.known.lock();
+        let hangs = |id: &u64| known.get(id).is_some_and(|(h, _)| h.hangs);
+        let all = m.replication.iter().flatten().filter(|(id, _)| voters.contains(id) && !hangs(id));
+        all.max_by_key(|(_, at)| **at).map(|(best, _)| *best)
     }
 
     /// Gives the lead away if this member has it. Says whether it had.

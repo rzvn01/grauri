@@ -138,6 +138,9 @@ pub struct Hello {
     /// SHA-256 of the certificate that it shows. Versions before 0.16 do not name it.
     #[serde(default)]
     pub fingerprint: String,
+    /// Its volume does not answer.
+    #[serde(default)]
+    pub hangs: bool,
 }
 
 impl Group {

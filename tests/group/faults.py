@@ -23,6 +23,9 @@ usage: faults.py <grauri binary> <seconds> [fault ...]      as root, with networ
             sometimes a standby starts just then and finds nobody else
   unread    the leader is alone for a while, but nobody else can lead, and it cannot read its files
             again: it must let another one lead
+  hang      the volume of the leader does not answer any more, but its network works: another one
+            must lead, and it must not be ready. Needs HANG_DIR, a directory on NFS, and HANG_NODE,
+            the network namespace with that mount, as tests/nfs/setup.sh makes them
   behind    kill one, write more than the others keep in their log, start it again
 
 Every acknowledged write must be on all servers afterwards. A write must be visible on the server
@@ -44,6 +47,8 @@ ROOT, KEY, BASE = tempfile.mkdtemp(prefix="group-"), "the-key-of-the-group", int
 IP = {n: f"10.{BASE}.0.{i + 1}" for i, n in enumerate(NODES)}
 SPACE = {n: f"g{BASE}{n}" for n in NODES}
 procs, wrong, removed = {}, [], set()
+if os.environ.get("HANG_DIR"):
+    os.symlink(tempfile.mkdtemp(prefix="group-", dir=os.environ["HANG_DIR"]), f"{ROOT}/a")
 acked, sent = [0] * WRITERS, [0] * WRITERS
 # Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
 # those whose deleting was acknowledged. A request without an answer leaves its point in neither.
@@ -220,6 +225,30 @@ def read(seed):
             stats["failed reads"] += 1
             time.sleep(0.1)
         time.sleep(0.01)
+
+
+def hang(on):
+    """Packets to the NFS server are dropped, all others arrive."""
+    run("ip", "netns", "exec", os.environ["HANG_NODE"], "iptables", "-w", "-A" if on else "-D", "OUTPUT", "-p", "tcp", "--dport", "2049", "-j", "DROP")
+
+
+def status(n):
+    """What the probe of Kubernetes gets, on a connection of its own."""
+    c = http.client.HTTPConnection(IP[n], 7000, timeout=3)
+    try:
+        c.request("GET", "/readyz")
+        return c.getresponse().status
+    except (OSError, http.client.HTTPException):
+        return 0
+    finally:
+        c.close()
+
+
+def becomes(what, n, patience=40):
+    until = time.time() + patience
+    while (got := status(n)) != what:
+        assert time.time() < until, f"/readyz of server {n} answers {got} and not {what}"
+        time.sleep(0.1)
 
 
 def cut(n, on):
@@ -550,6 +579,26 @@ def carry_out(fault):
             for x in files:
                 os.rename(f"{ROOT}/away-{x}", f"{ROOT}/{victim}/{x}")
             start(dead)
+    elif kind == "hang":
+        # Only this one has its volume there.
+        for _ in range(20):
+            if leader() == "a":
+                break
+            n = leader()
+            end(n, signal.SIGTERM)
+            start(n)
+            ready(n)
+        assert leader() == "a", "the server with the volume on NFS never leads"
+        hang(True)
+        try:
+            becomes(503, "a")
+            leader(40, ["b", "c"])
+            before = list(acked)
+            time.sleep(8)
+            assert any(a > b for a, b in zip(acked, before)), "nobody can write while one volume of three hangs"
+            assert [status(n) for n in ("b", "c")] == [200, 200], "the servers with volumes that work are not ready"
+        finally:
+            hang(False)
     elif kind == "behind":
         end(victim, signal.SIGKILL)
         big = "x" * 200_000

@@ -1,5 +1,5 @@
 //! In-memory view of one collection. All durable state lives in the engine.
-use crate::column::{Column, Tidied};
+use crate::column::{Column, Gone, Tidied};
 use crate::distance::Distance;
 use crate::filter::{Ctx, Doc, Filter, Indexes, Known, Payload, Plan as Said, Prepared};
 use crate::hnsw::{Among, Hit, Hnsw};
@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -110,12 +111,24 @@ pub struct Params {
 #[derive(Default)]
 struct Sparse {
     idf: bool,
-    lists: HashMap<u32, Vec<(u32, f32)>>,
+    lists: Lists,
     /// Live points per term; the lists may still name deleted ones.
     counts: HashMap<u32, usize>,
     vectors: Vec<Option<(Vec<u32>, Vec<f32>)>>,
     /// Live points with at least one term.
     live: usize,
+}
+
+impl Sparse {
+    fn lists_without(&self, moved: &[u32]) -> Lists {
+        let new = |(slot, x): &(u32, f32)| Some((moved[*slot as usize], *x)).filter(|n| n.0 != u32::MAX);
+        let all = self.lists.iter().map(|(term, list)| {
+            let mut list: Vec<_> = list.iter().filter_map(new).collect();
+            list.shrink_to_fit();
+            (*term, list)
+        });
+        all.filter(|(_, list)| !list.is_empty()).collect()
+    }
 }
 
 struct Multi {
@@ -175,6 +188,10 @@ pub struct Inner {
     /// When something in the cache could not be read or written, so that deleted points keep
     /// their room.
     stuck: Option<Instant>,
+    /// Before deleted points leave, the search indexes get links around them: up to this slot,
+    /// and how many points were deleted when the last slot was reached.
+    mending: AtomicUsize,
+    mended: AtomicUsize,
 }
 
 /// How to leave out deleted points: the new number of every slot, and what depends on them.
@@ -182,8 +199,16 @@ pub struct Plan {
     /// None if the slots keep their numbers and only the payload indexes are built again.
     moved: Option<Vec<u32>>,
     vectors: Vec<Tidied>,
+    /// The lists of sparse vectors, if there was room to make them beside the old ones.
+    lists: Vec<Lists>,
     indexes: HashMap<String, FieldIndex>,
 }
+
+/// The points that have a term, with its weight.
+type Lists = HashMap<u32, Vec<(u32, f32)>>;
+
+/// What a collection had before deleted points left. Freeing it takes a while.
+pub type Old = (HashMap<String, FieldIndex>, Vec<Gone>, Vec<Lists>);
 
 pub enum Change {
     Put(Point),
@@ -267,6 +292,8 @@ impl Inner {
             replaced: Mask::default(),
             stale: 0,
             stuck: None,
+            mending: AtomicUsize::new(0),
+            mended: AtomicUsize::new(0),
         }
     }
 
@@ -687,6 +714,56 @@ impl Inner {
         Some(self.plan_for(Some(self.slots.iter().map(number).collect())))
     }
 
+    /// Whether deleted points are the majority, so that their room is worth something.
+    fn crowded(&self) -> bool {
+        let (dead, live) = (self.slots.len() - self.ids.len(), self.ids.len());
+        dead >= 5000 / self.share && dead >= live && self.stuck.is_none_or(|at| at.elapsed() >= AGAIN)
+    }
+
+    fn has_graph(&self) -> bool {
+        self.dense.values().any(|d| d.indexed > 0)
+    }
+
+    /// Whether `leave_out` is for the background: it takes long, or the search indexes need new
+    /// links before.
+    pub fn leaves_later(&self) -> bool {
+        self.crowded() && (self.has_graph() || self.slots.len() >= 20_000)
+    }
+
+    /// Whether the search indexes need new links before deleted points leave. A few that were
+    /// deleted since then do no harm.
+    pub fn needs_mending(&self) -> bool {
+        let (dead, then) = (self.slots.len() - self.ids.len(), self.mended.load(Relaxed));
+        self.crowded() && self.has_graph() && (then == 0 || dead > then + then / 4)
+    }
+
+    /// Whether deleted points can leave now.
+    pub fn can_leave(&self) -> bool {
+        self.crowded() && !self.needs_mending()
+    }
+
+    /// Gives the next points links around deleted ones, with several threads. Runs beside
+    /// searches. No point may change meanwhile.
+    pub fn mend(&self, threads: usize) {
+        let (from, all) = (self.mending.load(Relaxed), self.slots.len());
+        let end = (from + 256 * threads).min(all);
+        let (next, gone) = (AtomicUsize::new(from), |slot: u32| !self.live(slot));
+        let work = || loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= end {
+                break;
+            }
+            for d in self.dense.values().filter(|d| self.live(i as u32) && i < d.indexed && d.present[i]) {
+                d.mend(i as u32, &gone);
+            }
+        };
+        std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(work))));
+        if end == all {
+            self.mended.store(all - self.ids.len(), Relaxed);
+        }
+        self.mending.store(if end == all { 0 } else { end }, Relaxed);
+    }
+
     /// Whether the payload indexes are worth building again: a quarter as many payloads as
     /// there are points left old values in them, or one of them grew by a quarter.
     pub fn outdated(&self) -> bool {
@@ -721,33 +798,51 @@ impl Inner {
             failed.map_or(Ok(()), Err)?;
         }
         let indexes = all.into_iter().map(|(path, _, i)| (path.clone(), i)).collect();
-        Ok(Plan { moved, vectors, indexes })
+        let mut lists = Vec::new();
+        if let Some(moved) = &moved {
+            // All of it may be there twice for a moment. Without the room for that, searches wait.
+            let points = self.ids.len();
+            let terms = self.sparse.values().flat_map(|x| x.counts.values()).sum::<usize>();
+            let cost = self.dense.values().map(|d| d.aside_cost(points)).sum::<usize>() + terms * 8;
+            if memory::short(cost).is_none() {
+                self.dense.values().zip(&mut vectors).for_each(|(d, v)| d.aside(moved, v));
+                lists = self.sparse.values().map(|x| x.lists_without(moved)).collect();
+            }
+        }
+        Ok(Plan { moved, vectors, lists, indexes })
     }
 
     /// Takes the deleted points out. What is left moves together, and the search index stays.
-    /// The payload indexes are new, without values of payloads that were replaced. Returns the
-    /// old ones: it takes a while until they are gone, and searches need not wait for that.
-    pub fn leave_out(&mut self, plan: Result<Plan, String>) -> HashMap<String, FieldIndex> {
-        let Plan { moved, vectors, indexes } = match plan {
+    /// The payload indexes are new, without values of payloads that were replaced. Returns what
+    /// was there before: it takes a while until it is gone, and searches need not wait for that.
+    pub fn leave_out(&mut self, plan: Result<Plan, String>) -> Old {
+        let Plan { moved, vectors, lists, indexes } = match plan {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("deleted points and old values in payload indexes keep their room: {e}");
                 self.stuck = Some(Instant::now());
-                return HashMap::new();
+                return Old::default();
             }
         };
         self.stuck = None;
-        let old = std::mem::replace(&mut self.indexes.0, indexes);
+        let mut old = (std::mem::replace(&mut self.indexes.0, indexes), Vec::new(), Vec::new());
         (self.replaced, self.stale) = (Mask::default(), 0);
         let Some(moved) = moved else { return old };
         for (d, v) in self.dense.values_mut().zip(vectors) {
-            d.renumber(&moved, v);
+            old.1.push(d.renumber(&moved, v));
         }
+        (self.mending, self.mended) = Default::default();
         for x in self.multi.values_mut() {
             keep(&mut x.vectors, &moved);
         }
+        let mut lists = lists.into_iter();
         for x in self.sparse.values_mut() {
             keep(&mut x.vectors, &moved);
+            x.counts.retain(|_, n| *n > 0);
+            if let Some(new) = lists.next() {
+                old.2.push(std::mem::replace(&mut x.lists, new));
+                continue;
+            }
             x.lists.retain(|_, list| {
                 list.retain_mut(|(slot, _)| {
                     *slot = moved[*slot as usize];
@@ -756,7 +851,6 @@ impl Inner {
                 list.shrink_to_fit();
                 !list.is_empty()
             });
-            x.counts.retain(|_, n| *n > 0);
         }
         self.ids.renumber(&moved);
         keep(&mut self.slots, &moved);

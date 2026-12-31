@@ -145,7 +145,7 @@ impl Relay {
     pub async fn handle(self, r: Request, next: Next) -> Response {
         let path = r.uri().path();
         let own =
-            ["/", "/metrics", "/healthz", "/livez", "/readyz", "/qdrant.Qdrant/HealthCheck"].contains(&path);
+            ["/", "/metrics", "/healthz", "/livez", "/readyz", "/peer", "/qdrant.Qdrant/HealthCheck"].contains(&path);
         let mut local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;

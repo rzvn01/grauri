@@ -9,6 +9,9 @@ usage: failover.py <grauri binary> <seconds> [fault ...]
   freeze    halt the leader's process, then let it continue
   cut       drop all packets of the leader's node, then restore them
   standby   kill the standby and start it again
+  hang      the volume of one server does not answer any more, but its network works: it must not
+            be ready while the other one is. Then the same for both: both must be ready again,
+            because nothing can change that they do not know
 
 Every acknowledged write must be on both servers afterwards, a write must be
 visible on the server that acknowledged it, and values never go backwards.
@@ -24,7 +27,7 @@ names the point."""
 import atexit, http.client, json, os, random, signal, subprocess, sys, threading, time
 
 BIN, SECONDS = sys.argv[1], int(sys.argv[2])
-FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby"]
+FAULTS = sys.argv[3:] or ["kill", "stop", "freeze", "cut", "standby", "hang"]
 SEED = int(os.environ.get("SEED", time.time_ns()))
 NODES, WRITERS, R = (1, 2), 4, random.Random(SEED)
 NAME = f"failover-{os.getpid()}"
@@ -178,6 +181,30 @@ def cut(n, on):
         subprocess.run(["ip", "netns", "exec", f"node{n}", "iptables", "-w", "-A" if on else "-D", chain, flag, "eth0", "-j", "DROP"], check=True)
 
 
+def hang(n, on):
+    """Packets to the NFS server are dropped, all others arrive."""
+    subprocess.run(["ip", "netns", "exec", f"node{n}", "iptables", "-w", "-A" if on else "-D", "OUTPUT", "-p", "tcp", "--dport", "2049", "-j", "DROP"], check=True)
+
+
+def status(n):
+    """What the probe of Kubernetes gets, on a connection of its own."""
+    c = connect(n, 3)
+    try:
+        c.request("GET", "/readyz")
+        return c.getresponse().status
+    except (OSError, http.client.HTTPException):
+        return 0
+    finally:
+        c.close()
+
+
+def becomes(what, n, patience=40):
+    until = time.time() + patience
+    while (got := status(n)) != what:
+        assert time.time() < until, f"/readyz of server {n} answers {got} and not {what}"
+        time.sleep(0.1)
+
+
 def own(n, body, patience=15):
     """A page of what a server has itself. With this header, a standby that is behind what was
     written through it refuses the request. Without it, the leader would answer in its place."""
@@ -269,6 +296,24 @@ try:
             p.send_signal(signal.SIGSTOP)
             time.sleep(R.uniform(4, 7))
             p.send_signal(signal.SIGCONT)
+        elif fault == "hang":
+            # Sometimes the standby. It has nothing to hand over, but would show old data.
+            victim = R.choice(NODES)
+            other = NODES[0] + NODES[1] - victim
+            hung = []
+            try:
+                for n in (victim, other):
+                    hang(n, True)
+                    hung.append(n)
+                    if n == victim:
+                        becomes(503, victim)
+                        assert status(other) == 200, "the server with a volume that works is not ready"
+                    else:
+                        becomes(200, victim)
+                        time.sleep(15)
+                        assert [status(x) for x in NODES] == [200, 200], "nobody reaches the volume, so all should answer"
+            finally:
+                [hang(n, False) for n in hung]
         else:
             cut(victim, True)
             try:

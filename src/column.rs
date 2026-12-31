@@ -83,6 +83,50 @@ impl From<Broken> for String {
     }
 }
 
+/// What a column had before deleted points were left out. Freeing it takes a while, so that is
+/// for a moment at which nobody waits.
+#[derive(Default)]
+pub struct Gone {
+    rows: Vec<Rows>,
+    codes: Vec<Pages>,
+    graph: Option<Hnsw>,
+    cache: Option<Cache>,
+}
+
+/// A chunk of originals that is lent or given away.
+trait Chunk {
+    type Of<T: 'static>: std::ops::Deref<Target = [T]>;
+    fn floats(self) -> Self::Of<f32>;
+    fn halves(self) -> Self::Of<half::f16>;
+    fn bytes(self) -> Self::Of<u8>;
+}
+
+impl<'a> Chunk for &'a Rows {
+    type Of<T: 'static> = &'a [T];
+    fn floats(self) -> &'a [f32] {
+        if let Rows::Memory(r) = self { r } else { &[] }
+    }
+    fn halves(self) -> &'a [half::f16] {
+        if let Rows::Half(r) = self { r } else { &[] }
+    }
+    fn bytes(self) -> &'a [u8] {
+        if let Rows::Bytes(r) = self { r } else { &[] }
+    }
+}
+
+impl Chunk for Rows {
+    type Of<T: 'static> = Vec<T>;
+    fn floats(self) -> Vec<f32> {
+        if let Rows::Memory(r) = self { r } else { Vec::new() }
+    }
+    fn halves(self) -> Vec<half::f16> {
+        if let Rows::Half(r) = self { r } else { Vec::new() }
+    }
+    fn bytes(self) -> Vec<u8> {
+        if let Rows::Bytes(r) = self { r } else { Vec::new() }
+    }
+}
+
 struct Cache {
     file: File,
     path: PathBuf,
@@ -100,6 +144,18 @@ pub struct Tidied {
     /// New slots of originals that are lost, and old ones of those that nobody knew of.
     damaged: HashSet<u32>,
     pub found: Vec<u32>,
+    /// The rest, if there was room to make it beside the old one.
+    aside: Option<Aside>,
+}
+
+/// What a column has without deleted points, made while searches go on in the old one.
+struct Aside {
+    /// None if the originals are not in memory.
+    rows: Option<Vec<Rows>>,
+    codes: Vec<Pages>,
+    graph: Hnsw,
+    /// Its nodes with few links.
+    weak: Vec<u32>,
 }
 
 enum Left {
@@ -173,8 +229,8 @@ fn checked(row: &[f32]) -> Result<&[f32], Broken> {
 
 /// Leaves out rows that are gone. One chunk at a time is copied, so that this needs hardly
 /// any memory. Chunks without a vector are empty.
-fn squeeze<T: Copy>(
-    chunks: Vec<Vec<T>>,
+fn squeeze<T: Copy, C: std::ops::Deref<Target = [T]>>(
+    chunks: impl Iterator<Item = C>,
     width: usize,
     moved: &[u32],
     present: &[bool],
@@ -182,7 +238,7 @@ fn squeeze<T: Copy>(
 ) -> Vec<Vec<T>> {
     let left = moved.iter().filter(|new| **new != u32::MAX).count();
     let mut out: Vec<Vec<T>> = (0..left.div_ceil(CHUNK)).map(|_| Vec::new()).collect();
-    for ((chunk, moved), present) in chunks.into_iter().zip(moved.chunks(CHUNK)).zip(present.chunks(CHUNK)) {
+    for ((chunk, moved), present) in chunks.zip(moved.chunks(CHUNK)).zip(present.chunks(CHUNK)) {
         for (i, new) in moved.iter().enumerate().filter(|(i, new)| **new != u32::MAX && present[*i]) {
             let (to, at) = (&mut out[*new as usize / CHUNK], *new as usize % CHUNK);
             if to.is_empty() {
@@ -599,7 +655,7 @@ impl Column {
         let mut damaged: HashSet<u32> = self.damaged.iter().filter_map(new).collect();
         let mut found = Vec::new();
         if self.coder.is_none() {
-            return Ok(Tidied { left: Left::Here, damaged, found });
+            return Ok(Tidied { left: Left::Here, damaged, found, aside: None });
         }
         let left = moved.iter().filter(|new| **new != u32::MAX).count();
         let (to, now, cache) = (Vec::new(), Vec::new(), None);
@@ -635,39 +691,96 @@ impl Column {
             p.close()?;
         }
         let left = if p.here { Left::Here } else { Left::New(p.to, p.cache, p.full) };
-        Ok(Tidied { left, damaged, found })
+        Ok(Tidied { left, damaged, found, aside: None })
     }
 
-    /// The second step, which cannot fail.
-    pub fn renumber(&mut self, moved: &[u32], tidied: Tidied) {
-        let size = self.params.size;
-        if let Some(c) = &self.coder {
-            let row = c.row();
-            let all = moved.chunks(self.per).zip(self.present.chunks(self.per));
-            for (chunk, (moved, present)) in std::mem::take(&mut self.codes).into_iter().zip(all) {
-                for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
-                    let code = present[i].then(|| &chunk[i * row..][..row]);
-                    add_code(&mut self.codes, self.per, *new as usize, row, code);
-                }
+    /// Bytes that `aside` needs for so many points.
+    pub fn aside_cost(&self, points: usize) -> usize {
+        let row = match self.params.kind {
+            _ if self.in_file() => 0,
+            Type::Full => 4,
+            Type::Half => 2,
+            Type::Bytes => 1,
+        } * self.params.size;
+        let code = self.coder.as_ref().map_or(0, Coder::row);
+        let graph = if self.graph.len() == 0 { 0 } else { Hnsw::estimate(self.params.m, points) };
+        points * (row + code) + graph
+    }
+
+    /// Makes codes, graph and originals without the deleted points as well, so that `renumber`
+    /// only has to put them in place. For a moment they are there twice.
+    pub fn aside(&self, moved: &[u32], tidied: &mut Tidied) {
+        let codes = self.coder.as_ref().map_or(Vec::new(), |c| self.codes_without(c, moved, self.codes.iter()));
+        let rows = match &tidied.left {
+            Left::New(..) => None,
+            Left::Here => Some(self.rows_without(self.rows.iter(), moved)),
+        };
+        let (graph, weak) = self.graph.renumbered(moved);
+        tidied.aside = Some(Aside { rows, codes, graph, weak });
+    }
+
+    fn codes_without<C>(&self, coder: &Coder, moved: &[u32], old: impl Iterator<Item = C>) -> Vec<Pages>
+    where
+        C: std::borrow::Borrow<Pages>,
+    {
+        let (row, mut codes) = (coder.row(), Vec::new());
+        let all = moved.chunks(self.per).zip(self.present.chunks(self.per));
+        for (chunk, (moved, present)) in old.zip(all) {
+            let chunk: &[u8] = chunk.borrow();
+            for (i, new) in moved.iter().enumerate().filter(|(_, new)| **new != u32::MAX) {
+                let code = present[i].then(|| &chunk[i * row..][..row]);
+                add_code(&mut codes, self.per, *new as usize, row, code);
             }
         }
-        self.damaged = tidied.damaged;
-        if let Left::New(rows, cache, full) = tidied.left {
-            (self.rows, self.cache, self.cache_failed) = (rows, cache, full);
+        codes
+    }
+
+    /// Originals in memory without those of deleted points. Chunks that are given away are freed
+    /// one after the other.
+    fn rows_without<R: Chunk>(&self, old: impl Iterator<Item = R>, moved: &[u32]) -> Vec<Rows> {
+        macro_rules! squeezed {
+            ($kind:ident, $take:ident, $zero:expr) => {{
+                let all = squeeze(old.map(R::$take), self.params.size, moved, &self.present, $zero);
+                all.into_iter().map(|r| if r.is_empty() { Rows::Absent } else { Rows::$kind(r) }).collect()
+            }};
+        }
+        match self.params.kind {
+            Type::Half if self.coder.is_none() => squeezed!(Half, halves, half::f16::ZERO),
+            Type::Bytes if self.coder.is_none() => squeezed!(Bytes, bytes, 0),
+            _ => squeezed!(Memory, floats, 0.0),
+        }
+    }
+
+    /// The second step, which cannot fail. Returns what is not needed any more.
+    pub fn renumber(&mut self, moved: &[u32], tidied: Tidied) -> Gone {
+        let Tidied { left, damaged, aside, .. } = tidied;
+        self.damaged = damaged;
+        let mut gone = Gone::default();
+        let (rows, weak) = match aside {
+            Some(new) => {
+                gone.codes = std::mem::replace(&mut self.codes, new.codes);
+                gone.graph = Some(std::mem::replace(&mut self.graph, new.graph));
+                (new.rows, new.weak)
+            }
+            None => {
+                let old = std::mem::take(&mut self.codes).into_iter();
+                self.codes = self.coder.as_ref().map_or(Vec::new(), |c| self.codes_without(c, moved, old));
+                (None, self.graph.renumber(moved))
+            }
+        };
+        if let Left::New(rows, cache, full) = left {
+            gone.rows = std::mem::replace(&mut self.rows, rows);
+            gone.cache = std::mem::replace(&mut self.cache, cache);
+            self.cache_failed = full;
         } else {
             self.cache_failed = self.coder.is_some();
-            macro_rules! squeezed {
-                ($kind:ident, $zero:expr) => {{
-                    let all = std::mem::take(&mut self.rows).into_iter();
-                    let all = all.map(|r| if let Rows::$kind(r) = r { r } else { Vec::new() }).collect();
-                    let all = squeeze(all, size, moved, &self.present, $zero).into_iter();
-                    all.map(|r| if r.is_empty() { Rows::Absent } else { Rows::$kind(r) }).collect()
-                }};
-            }
-            self.rows = match self.params.kind {
-                Type::Half if self.coder.is_none() => squeezed!(Half, half::f16::ZERO),
-                Type::Bytes if self.coder.is_none() => squeezed!(Bytes, 0),
-                _ => squeezed!(Memory, 0.0),
+            let old = std::mem::take(&mut self.rows);
+            self.rows = match rows {
+                Some(new) => {
+                    gone.rows = old;
+                    new
+                }
+                None => self.rows_without(old.into_iter(), moved),
             };
         }
         keep(&mut self.present, moved);
@@ -679,7 +792,6 @@ impl Column {
         let known: HashSet<u32> = self.open.iter().map(|o| o.0).collect();
         // Only vectors that should be in the graph count. Other slots have no links either.
         let inside = |s: &u32| (*s as usize) < self.indexed && self.present[*s as usize];
-        let weak = self.graph.renumber(moved);
         let weak: Vec<u32> = weak.into_iter().filter(|s| inside(s) && !known.contains(s)).collect();
         self.open.extend(weak.into_iter().map(|s| (s, false)));
         let missing = self.open.iter().filter(|o| o.1 && inside(&o.0)).count();
@@ -689,6 +801,7 @@ impl Column {
             // Searches could miss too much until all of these are inserted again.
             self.forget_graph();
         }
+        gone
     }
 
     fn code<'a>(&'a self, c: &Coder, slot: u32) -> Code<'a> {
@@ -736,6 +849,15 @@ impl Column {
             Ok(own) => self.graph.insert(slot, &self.compare(&own), &sim),
             // Its code is less exact, but always there.
             Err(_) => self.graph.insert(slot, &|other| self.sim(slot, other), &sim),
+        }
+    }
+
+    /// Gives a node of the index new links in the place of those to points that are `gone`.
+    pub fn mend(&self, slot: u32, gone: &impl Fn(u32) -> bool) {
+        let sim = |a: u32, b: u32| self.sim(a, b);
+        match self.try_at(slot) {
+            Ok(own) => self.graph.mend(slot, gone, &self.compare(&own), &sim),
+            Err(_) => self.graph.mend(slot, gone, &|other| self.sim(slot, other), &sim),
         }
     }
 
