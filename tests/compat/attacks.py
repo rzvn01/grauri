@@ -443,10 +443,22 @@ second = json.loads(send("POST", "/collections/again/snapshots", key=mine)[1])["
 content = send("GET", f"/collections/again/snapshots/{second}", key=mine)[1]
 assert secret not in content and content.count(struct.pack("<2f", 1, 2)) == 2, "removed vectors in a snapshot"
 assert upload("again2", content)[0] == 200 and json.loads(send("GET", "/collections/again2/points/1")[1])["result"]["vector"] == {"kept": [1, 2]}
+gone = lambda key: [(s["collection"], s["name"]) for s in json.loads(send("GET", "/deleted/snapshots", key=key)[1])["result"]]
+assert gone(KEY) == []
 assert send("DELETE", "/collections/again")[0] == 200
 assert send("GET", f"/collections/again/snapshots/{first}", key=mine)[0] == 404
+for name in (".hidden.snapshot", "x.partial"):
+    open(f"{data}/snapshots/again/{name}", "w").close()
+os.mkdir(f"{data}/snapshots/.other")
+open(f"{data}/snapshots/.other/x.snapshot", "w").close()
+assert gone(KEY) == [("again", first), ("again", second)] == gone(READ), gone(KEY)
+os.remove(f"{data}/snapshots/again/.hidden.snapshot")
+code, told = send("GET", "/deleted/snapshots", key=mine)
+assert code == 403 and b"again" not in told, "the names of deleted collections"
+assert send("GET", "/deleted/snapshots", key=None)[0] == 401
 assert send("PUT", "/collections/again", old)[0] == 200
 third = json.loads(send("POST", "/collections/again/snapshots", key=mine)[1])["result"]["name"]
+assert gone(KEY) == [] and send("GET", "/deleted/snapshots", key=mine)[0] == 403
 assert files(mine) == [third] and files(KEY) == [first, second, third] == files(READ), (files(mine), files(KEY))
 assert send("GET", f"/collections/again/snapshots/{first}", key=mine)[0] == 404 == send("DELETE", f"/collections/again/snapshots/{first}", key=mine)[0]
 assert send("GET", f"/collections/again/snapshots/{third}", key=mine)[0] == 200 == send("GET", f"/collections/again/snapshots/{first}")[0]

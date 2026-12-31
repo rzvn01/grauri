@@ -131,7 +131,7 @@ pub struct Db {
     /// before all other locks.
     pub(crate) hold: RwLock<()>,
     /// How often everything was loaded. Meanwhile, collections seem to be missing.
-    loads: AtomicUsize,
+    pub(crate) loads: AtomicUsize,
     /// Parts in a cell that seem to belong to nothing there, and since when.
     orphans: Mutex<BTreeMap<(usize, String), Instant>>,
     /// Restores that are running, and how many have ended.

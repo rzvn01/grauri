@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 fn io(e: std::io::Error) -> ApiError {
     ApiError::Storage(e.into())
@@ -172,16 +173,44 @@ pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     write()
 }
 
+fn files_in(dir: &std::path::Path) -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let files =
+        entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "snapshot"));
+    let mut all: Vec<Value> = files.filter_map(|p| describe(&p).ok()).collect();
+    all.sort_by_key(|v| v["name"].as_str().map(String::from));
+    all
+}
+
 /// The files of a collection, or those of everything.
 pub fn list(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
     if let Some(c) = collection {
         db.get(c)?;
     }
-    let Ok(entries) = fs::read_dir(folder(db, collection)?) else { return Ok(json!([])) };
-    let files =
-        entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "snapshot"));
-    let mut all: Vec<Value> = files.filter_map(|p| describe(&p).ok()).collect();
-    all.sort_by_key(|v| v["name"].as_str().map(String::from));
+    Ok(Value::Array(files_in(&folder(db, collection)?)))
+}
+
+pub fn deleted(db: &Db) -> ApiResult<Value> {
+    let loads = db.loads.load(Ordering::SeqCst);
+    if db.ha.as_ref().is_some_and(|h| !h.state().ready) {
+        return Err(ApiError::Standby);
+    }
+    let entries = fs::read_dir(&db.snapshots).into_iter().flatten().flatten();
+    let mut names: Vec<String> = entries.filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.retain(|n| !n.starts_with('.') && matches!(db.find(n), Err(ApiError::NotFound(_))));
+    names.sort();
+    let mut all = Vec::new();
+    for name in names {
+        for mut file in files_in(&db.snapshots.join(&name)) {
+            if !file["name"].as_str().is_some_and(|n| n.starts_with('.')) {
+                file["collection"] = json!(name);
+                all.push(file);
+            }
+        }
+    }
+    if db.loads.load(Ordering::SeqCst) != loads {
+        return Err(ApiError::Standby);
+    }
     Ok(Value::Array(all))
 }
 

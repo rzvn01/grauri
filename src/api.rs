@@ -295,7 +295,8 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
                 "version": env!("CARGO_PKG_VERSION"), "models": crate::models::list(),
                 "backups": last.is_some(), "last_backup": last.filter(|t| *t > 0),
                 "backup_hours": db.backup.get().map(|b| b.plan.every.as_secs() / 3600),
-                "leader": db.ha.as_ref().map(|ha| ha.state().leading), "memory": pages.map(|n| n * 4096),
+                "leader": db.ha.as_ref().map(|ha| ha.state().leading),
+                "own_volumes": db.ha.as_ref().is_some_and(|ha| ha.group().is_some()), "memory": pages.map(|n| n * 4096),
                 "instance": std::env::var("HOSTNAME").ok(), "now": crate::accounts::now(),
                 "disk": db.room().map(|(free, size, reserve)| json!({"free": free, "size": size, "reserve": reserve}))})
         }
@@ -454,6 +455,7 @@ fn route(db: &Db, method: &str, path: &[&str], args: &[(String, String)], body: 
         ("POST", ["backups", "restore"]) => backup(db)?.restore(db, &body)?,
         ("POST", ["backups", "restore", "preview"]) => backup(db)?.preview(&body)?,
         ("GET", ["snapshots"]) => snapshot::list(db, None)?,
+        ("GET", ["deleted", "snapshots"]) => snapshot::deleted(db)?,
         ("POST", ["snapshots"]) => snapshot::create(db, None)?,
         ("DELETE", ["snapshots", file]) => snapshot::delete(db, None, file)?,
         ("PUT", ["snapshots", "recover"]) => {

@@ -118,6 +118,7 @@ impl Relay {
         // Only the leader knows which accounts are locked, and what it does with backups.
         let path = r.uri().path();
         path == "/users"
+            || path == "/deleted/snapshots"
             || path.starts_with("/backups")
             // And which part it moves.
             || path.ends_with("/cluster")

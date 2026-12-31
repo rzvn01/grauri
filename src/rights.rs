@@ -466,6 +466,7 @@ const ROUTES: &[(&str, &str, Decision)] = &[
     ("POST", "backups/restore", Never),
     ("POST", "backups/restore/preview", Never),
     ("GET", "snapshots", Never),
+    ("GET", "deleted/snapshots", Never),
     ("POST", "snapshots", Never),
     ("DELETE", "snapshots/*", Never),
     ("PUT", "snapshots/recover", Never),

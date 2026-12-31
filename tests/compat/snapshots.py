@@ -42,6 +42,17 @@ for bad in (data[:-1], data[: len(data) // 2], data[:500] + bytes([data[500] ^ 1
 assert everything("snap2") == before, "a rejected snapshot changed data"
 for p in ("..%2f..%2fOWNER", "..%2fsnap%2f" + s.name, "OWNER"):
     assert requests.get(f"{url}/collections/snap/snapshots/{p}").status_code == 404
+gone = lambda: [(x["collection"], x["name"]) for x in requests.get(f"{url}/deleted/snapshots").json()["result"] if x["collection"] == "snap"]
+assert gone() == []
+c.delete_collection("snap")
+assert gone() == [("snap", s.name)]
+assert requests.get(f"{url}/collections/snap/snapshots/{s.name}").content == data
+r = requests.put(f"{url}/collections/snap/snapshots/recover", json={"location": s.name})
+assert r.status_code == 200 and everything("snap") == before and gone() == [], r.text
+extra = c.create_snapshot("snap").name
+c.delete_collection("snap")
+assert requests.delete(f"{url}/collections/snap/snapshots/{extra}").json()["result"] is True and gone() == [("snap", s.name)]
+assert requests.put(f"{url}/collections/snap/snapshots/recover", json={"location": s.name}).status_code == 200
 assert c.delete_snapshot("snap", s.name) and c.list_snapshots("snap") == []
 # All collections in one file, also while data changes.
 c.update_collection_aliases([m.CreateAliasOperation(create_alias=m.CreateAlias(collection_name="snap", alias_name="nick"))])

@@ -436,6 +436,8 @@ Create a snapshot of a collection with `POST /collections/{name}/snapshots`. The
 
 Restore it with `PUT /collections/{name}/snapshots/recover` and `{"location": "file:///data/snapshots/{name}/{file}"}`, or upload a file to `POST /collections/{name}/snapshots/upload` as the form field `snapshot`. The collection is replaced only when the whole file has been checked and stored.
 
+The files stay when the collection is deleted. `GET /deleted/snapshots` lists those of collections that do not exist any more, each with its `collection`. They can be downloaded, restored and deleted at the same addresses as before. Only keys and users that can read all collections get this list.
+
 A collection in several cells is read part by part, see [Collections over several machines](#collections-over-several-machines).
 
 A storage snapshot of the whole volume works as well. Copying the directory with `cp` while Grauri runs does not.

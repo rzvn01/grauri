@@ -75,6 +75,7 @@ rules = [("GET", "/collections/a", None,                         200, 200, 200, 
          ("PATCH", "/keys/none", {"name": "x"},                  404, 403, 403, 403, 403), ("POST", "/backups/restore/preview", {},            400, 403, 403, 403, 403),
          ("DELETE", "/keys/none", None,                          404, 403, 403, 403, 403), ("PUT", "/snapshots/recover", {"location": "file:///x"}, 404, 403, 403, 403, 403),
          ("GET", "/snapshots", None,                             200, 200, 403, 200, 403), ("GET", "/info", None,                                  200, 200, 200, 200, 200),
+         ("GET", "/deleted/snapshots", None,                     200, 200, 403, 200, 403), ("GET", "/snapshots/none.snapshot", None,               404, 404, 403, 404, 403),
          ("GET", "/cluster", None,                               200, 200, 200, 200, 200), ("GET", "/telemetry", None,                             200, 200, 200, 200, 200),
          ("GET", "/issues", None,                                200, 200, 200, 200, 200), ("GET", "/collections", None,                           200, 200, 200, 200, 200)]
 for method, path, body, *codes in rules:
