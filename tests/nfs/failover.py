@@ -11,7 +11,8 @@ usage: failover.py <grauri binary> <seconds> [fault ...]
   standby   kill the standby and start it again
   hang      the volume of one server does not answer any more, but its network works: it must not
             be ready while the other one is. Then the same for both: both must be ready again,
-            because nothing can change that they do not know
+            because nothing can change that they do not know. In every second round, the other one
+            was started a moment before
 
 Every acknowledged write must be on both servers afterwards, a write must be
 visible on the server that acknowledged it, and values never go backwards.
@@ -310,6 +311,12 @@ try:
             victim = R.choice(NODES)
             other = NODES[0] + NODES[1] - victim
             hung = []
+            if rounds["hang"] % 2 == 0:
+                # The other one has just started, with a certificate that nobody has seen before.
+                procs[other].kill()
+                procs[other].wait()
+                start(other)
+                ready(other)
             try:
                 for n in (victim, other):
                     hang(n, True)

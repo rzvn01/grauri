@@ -8,7 +8,7 @@
 use crate::access::Keys;
 use crate::fsio;
 use crate::ha::Ha;
-use crate::relay::{Connector, UNKNOWN};
+use crate::relay::{Connector, ANYBODY, UNKNOWN};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -114,38 +114,49 @@ impl Storage {
         }
     }
 
+    /// Whether the storage hangs, for others.
+    pub fn said(&self) -> String {
+        serde_json::json!({ "hangs": self.hangs() }).to_string()
+    }
+
+    /// Asks this server from now on, with the certificate that it has now.
+    fn remember(&self, peer: Peer) {
+        let mut peers = self.peers.lock();
+        if peers.len() < MOST || peers.contains_key(&peer.address) {
+            peers.insert(peer.address.clone(), (peer, Instant::now()));
+        }
+    }
+
     /// The answer to another server that asks, and that is asked from now on as well.
     pub fn answer(&self, headers: &HeaderMap) -> String {
         let peer = headers.get(PEER).and_then(|v| serde_json::from_slice::<Peer>(v.as_bytes()).ok());
         if let Some(peer) = peer.filter(|p| !p.address.is_empty()) {
-            let mut peers = self.peers.lock();
-            if peers.len() < MOST || peers.contains_key(&peer.address) {
-                peers.insert(peer.address.clone(), (peer, Instant::now()));
-            }
+            self.remember(peer);
         }
-        serde_json::json!({ "hangs": self.hangs() }).to_string()
+        self.said()
     }
 
     /// Asks the leader and everybody who has asked this server, again and again. For servers
     /// that share a directory: those of a group tell each other anyway.
     pub async fn ask_others(self: Arc<Storage>, ha: Arc<Ha>, keys: Keys, address: String) {
         loop {
-            tokio::time::sleep(ROUND).await;
             let me = Peer {
                 address: address.clone(),
                 fingerprint: ha.fingerprint.lock().clone(),
                 hangs: self.hangs(),
             };
+            // A leader is remembered: whoever takes over from it goes on asking it. So it learns the
+            // certificate of the new leader, also if its own storage hangs from then on. A server
+            // makes a new certificate at every start. What is known from a storage that hangs is old.
+            let leader = ha.state().leader.filter(|b| b.address != address && !me.hangs);
+            if let Some(b) = leader {
+                self.remember(Peer { address: b.address, fingerprint: b.fingerprint, hangs: false });
+            }
             let mut others: Vec<Peer> = {
                 let mut peers = self.peers.lock();
                 peers.retain(|_, (_, at)| at.elapsed() < FORGET);
                 peers.values().map(|(p, _)| p.clone()).collect()
             };
-            if let Some(b) = ha.state().leader {
-                if !others.iter().any(|p| p.address == b.address) {
-                    others.push(Peer { address: b.address, fingerprint: b.fingerprint, hangs: false });
-                }
-            }
             let strict = ha.strict.load(Ordering::Relaxed);
             others.retain(|p| {
                 p.address != address && p.fingerprint != UNKNOWN && !(strict && p.fingerprint.is_empty())
@@ -153,34 +164,46 @@ impl Storage {
             let asked = others.iter().map(|p| ask(p, &me, &keys));
             let answers = futures_util::future::join_all(asked).await;
             self.compare(answers.into_iter().flatten().any(|hangs| !hangs));
+            tokio::time::sleep(ROUND).await;
         }
     }
 }
 
-/// Whether the storage of another server hangs. None if it does not say.
+/// Whether the storage of another server hangs. None if it does not say. If this server cannot
+/// prove whom it asks, it asks without its key and says nothing about itself: the other one can have
+/// a new certificate since its last start, and a storage that hangs does not tell it. A stranger who
+/// answers can only make a server not ready whose storage is out of reach.
 async fn ask(peer: &Peer, me: &Peer, keys: &Keys) -> Option<bool> {
+    let known = question(peer, "/peer", Some((me, keys)));
+    match tokio::time::timeout(ANSWER, known).await.ok().flatten() {
+        None if me.hangs => tokio::time::timeout(ANSWER, question(peer, "/storage", None)).await.ok()?,
+        answer => answer,
+    }
+}
+
+async fn question(peer: &Peer, path: &str, with: Option<(&Peer, &Keys)>) -> Option<bool> {
     #[derive(Deserialize)]
     struct Answer {
         hangs: bool,
     }
     let scheme = if peer.fingerprint.is_empty() { "http" } else { "https" };
-    let expected = Arc::new(std::sync::Mutex::new(peer.fingerprint.clone()));
+    let whom = if with.is_some() { &peer.fingerprint } else { ANYBODY };
+    let expected = if peer.fingerprint.is_empty() { "" } else { whom };
+    let expected = Arc::new(std::sync::Mutex::new(expected.to_string()));
     let client = Client::builder(TokioExecutor::new()).build(Connector { expected, grpc: false });
-    let mut request = Request::get(format!("{scheme}://{}/peer", peer.address))
-        .header(PEER, HeaderValue::from_str(&serde_json::to_string(me).ok()?).ok()?);
-    if let Some(key) = &keys.full {
-        request = request.header("api-key", key);
-    }
-    let request = request.body(Body::empty()).ok()?;
-    let work = async {
-        let answer = client.request(request).await.ok()?;
-        if answer.status() != StatusCode::OK {
-            return None;
+    let mut request = Request::get(format!("{scheme}://{}{path}", peer.address));
+    if let Some((me, keys)) = with {
+        request = request.header(PEER, HeaderValue::from_str(&serde_json::to_string(me).ok()?).ok()?);
+        if let Some(key) = &keys.full {
+            request = request.header("api-key", key);
         }
-        let body = Limited::new(answer.into_body(), 1 << 10).collect().await.ok()?.to_bytes();
-        serde_json::from_slice::<Answer>(&body).ok().map(|a| a.hangs)
-    };
-    tokio::time::timeout(ANSWER, work).await.ok()?
+    }
+    let answer = client.request(request.body(Body::empty()).ok()?).await.ok()?;
+    if answer.status() != StatusCode::OK {
+        return None;
+    }
+    let body = Limited::new(answer.into_body(), 1 << 10).collect().await.ok()?.to_bytes();
+    serde_json::from_slice::<Answer>(&body).ok().map(|a| a.hangs)
 }
 
 #[cfg(test)]
@@ -213,5 +236,10 @@ mod tests {
         }
         s.answer(&HeaderMap::new());
         assert_eq!(s.peers.lock().len(), MOST);
+        // One that is known has a new certificate after a start.
+        let again = Peer { address: "server-3:6333".into(), fingerprint: "new".into(), hangs: false };
+        s.remember(again);
+        let peers = s.peers.lock();
+        assert_eq!((peers.len(), &*peers["server-3:6333"].0.fingerprint), (MOST, "new"));
     }
 }

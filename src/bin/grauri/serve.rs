@@ -76,6 +76,7 @@ fn open_to_all(app: &App, path: &str) -> Option<Response> {
             return Some((StatusCode::SERVICE_UNAVAILABLE, why).into_response());
         }
         "/healthz" | "/livez" | "/readyz" => return Some("ok".into_response()),
+        "/storage" => return Some(app.storage.said().into_response()),
         "/" => {
             let (version, build) = (api::API_LEVEL, env!("CARGO_PKG_VERSION"));
             let v = json!({"title": "grauri", "version": version, "build": build, "commit": api::COMMIT});

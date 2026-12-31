@@ -5,6 +5,7 @@ Versions below 1.0 can change settings and files between two versions. Every ver
 ## 0.18.1
 
 - The room of deleted points is given back also while points change without a pause. In 0.18.0, that never came to an end on machines with few processors, and memory grew.
+- A pod whose volume hangs just after another pod was started is recognised too. In 0.18.0 it could stay ready with old data.
 - On some NFS servers a takeover could fail with "File exists". Files that are there are opened as such now, a new file is recognised as the own one when the server names it only the second time, and errors name the file.
 - The first version with a public container image.
 

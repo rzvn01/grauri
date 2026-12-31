@@ -146,8 +146,17 @@ impl Relay {
     /// Answers here, or sends the request to the leader and tries again when the leader changes.
     pub async fn handle(self, r: Request, next: Next) -> Response {
         let path = r.uri().path();
-        let own = ["/", "/metrics", "/healthz", "/livez", "/readyz", "/peer", "/qdrant.Qdrant/HealthCheck"]
-            .contains(&path);
+        let own = [
+            "/",
+            "/metrics",
+            "/healthz",
+            "/livez",
+            "/readyz",
+            "/peer",
+            "/storage",
+            "/qdrant.Qdrant/HealthCheck",
+        ]
+        .contains(&path);
         let mut local = self.reads(&r) && !self.strict(&r) && self.ha.state().current();
         // Messages of gRPC can ask for the newest state in a field, see `Service::newest`.
         let ask = local && self.grpc;
@@ -552,6 +561,8 @@ struct Pinned {
 
 /// Instead of a fingerprint: the leader has not named one so far, which is not the same as having none.
 pub const UNKNOWN: &str = "unknown";
+/// In its place, for a question that may go to anybody. No key may be sent with it.
+pub const ANYBODY: &str = "anybody";
 
 /// SHA-256 of a certificate.
 pub fn fingerprint(cert: &CertificateDer) -> String {
@@ -570,7 +581,7 @@ impl ServerCertVerifier for Pinned {
     ) -> Result<ServerCertVerified, rustls::Error> {
         // During a renewal, two of them are right.
         let own = fingerprint(cert);
-        if self.expected.split(',').any(|e| e == own) {
+        if self.expected == ANYBODY || self.expected.split(',').any(|e| e == own) {
             return Ok(ServerCertVerified::assertion());
         }
         Err(rustls::Error::General("this is not the certificate of the leader".into()))
