@@ -211,6 +211,7 @@ beside=(bash "$self" --beside 7333); G=http://127.0.0.1:7333
 t program "bin commit" 60 echo "$line"
 t fmt "cargo-fmt" 600 cargo fmt --check
 t clippy "cargo-clippy" 7200 cargo clippy --all-targets -- -D warnings
+t licences "cargo" 300 $PYTHON licenses.py --check
 t rust "cargo" 21600 bash "$self" --rust "$RESULTS/rust.txt"
 
 t names "bin py:qdrant_client" 600 $(py compat/names.py) "$GRAURI_BIN" "$work/names"

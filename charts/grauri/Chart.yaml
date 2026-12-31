@@ -2,5 +2,7 @@ apiVersion: v2
 name: grauri
 description: Vector database that runs on network file systems
 type: application
+home: https://grauri.com
+sources: [https://github.com/rzvn01/grauri]
 version: 0.17.0
 appVersion: "0.17.0"

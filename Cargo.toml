@@ -4,6 +4,9 @@ version = "0.17.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vector database designed for network file systems"
+repository = "https://github.com/rzvn01/grauri"
+homepage = "https://grauri.com"
+publish = false
 
 [dependencies]
 axum = { version = "0.8", features = ["http2", "multipart"] }
