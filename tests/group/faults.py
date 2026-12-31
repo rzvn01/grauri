@@ -596,9 +596,11 @@ def carry_out(fault):
         try:
             becomes(503, "a")
             leader(40, ["b", "c"])
-            before = list(acked)
-            time.sleep(8)
-            assert any(a > b for a, b in zip(acked, before)), "nobody can write while one volume of three hangs"
+            # Asked directly: the writers can all wait for an answer of the server that hangs.
+            for i, n in enumerate(("b", "c")):
+                new = FIRST * (WRITERS + 2) + rounds["hang"] * 10 + i
+                call(n, "PUT", C + "/points?wait=true", {"points": [{"id": new, "vector": [1, 1], "payload": {"n": 0}}]}, timeout=10)
+                there.add(new)
             assert [status(n) for n in ("b", "c")] == [200, 200], "the servers with volumes that work are not ready"
         finally:
             hang(False)
