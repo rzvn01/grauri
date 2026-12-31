@@ -28,7 +28,7 @@ export function Keys() {
     await reload()
   }
   async function remove(k: ApiKey) {
-    if (!(await ask({ title: `Delete the key "${k.name}"?`, text: 'Applications that use it stop working at once.', ok: 'Delete key' }))) return
+    if (!(await ask({ title: `Delete the key "${k.name}"?`, text: 'Applications that use it stop working at once.', ok: 'Delete key', danger: true }))) return
     await call('DELETE', '/keys/' + encodeURIComponent(k.id))
     notify('Key deleted')
     await reload()

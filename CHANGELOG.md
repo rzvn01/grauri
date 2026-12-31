@@ -4,6 +4,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
 
+## [Unreleased]
+
+### Fixed
+
+- Dashboard: a key that is held down no longer confirms a question. Questions before something is deleted begin at Cancel, and their button is red.
+
 ## [0.18.1] - 2027-01-01
 
 ### Added

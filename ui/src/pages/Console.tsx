@@ -13,7 +13,7 @@ export function Console() {
   const [answer, setAnswer] = useState<{ text: string; ms?: number } | null>(null)
   async function send(e: SyntheticEvent) {
     e.preventDefault()
-    if (method === 'DELETE' && !(await ask({ title: 'Send this request?', text: `DELETE ${path}`, ok: 'Send' }))) return
+    if (method === 'DELETE' && !(await ask({ title: 'Send this request?', text: `DELETE ${path}`, ok: 'Send', danger: true }))) return
     try {
       const v: unknown = method !== 'GET' && body.trim() ? JSON.parse(body) : undefined
       const start = performance.now()

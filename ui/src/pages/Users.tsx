@@ -31,7 +31,7 @@ export function Users() {
   }
   const remove = async (u: Account) => {
     const text = u.company ? 'They are signed out at once, but can sign in again with the company account. Disable the user to keep them out.' : 'They are signed out at once.'
-    if (await ask({ title: `Delete ${u.username}?`, text, ok: 'Delete user' })) await change({ action: 'delete', username: u.username }, 'User deleted')
+    if (await ask({ title: `Delete ${u.username}?`, text, ok: 'Delete user', danger: true })) await change({ action: 'delete', username: u.username }, 'User deleted')
   }
   const own = session?.user?.username
   return (

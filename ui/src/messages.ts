@@ -27,6 +27,7 @@ interface Question {
   text?: string
   ok: string
   only?: true
+  danger?: true
   fields?: { name: string; label: string; type?: 'text' | 'email' | 'checkbox'; maxLength?: number }[]
 }
 export type Answer = Partial<Record<string, string>>

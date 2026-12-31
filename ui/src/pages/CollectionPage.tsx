@@ -170,7 +170,7 @@ function PointLine({ name, point: p, onGone }: { name: string; point: Point; onG
     setVectors(JSON.stringify(full?.vector ?? null, null, 1).replace(/\n\s+(?=-?[\d.])/g, ' '))
   }
   async function remove() {
-    if (!(await ask({ title: `Delete the point ${p.id}?`, text: 'This cannot be undone.', ok: 'Delete point' }))) return
+    if (!(await ask({ title: `Delete the point ${p.id}?`, text: 'This cannot be undone.', ok: 'Delete point', danger: true }))) return
     await call('POST', link(name) + '/points/delete?wait=true', { points: [p.id] })
     setGone(true)
     onGone()
@@ -255,12 +255,12 @@ function Settings({ name, info }: { name: string; info: Collection }) {
     }
   }
   async function removeIndex(field: string) {
-    if (!(await ask({ title: `Remove the index on ${field}?`, text: 'Filters on it still work, but slower.', ok: 'Remove index' }))) return
+    if (!(await ask({ title: `Remove the index on ${field}?`, text: 'Filters on it still work, but slower.', ok: 'Remove index', danger: true }))) return
     await call('DELETE', `${link(name)}/index/${encodeURIComponent(field)}?wait=true`)
     await reload()
   }
   async function remove() {
-    if (!(await ask({ title: `Delete ${name}?`, text: `All ${count(info.points_count)} points are deleted. Snapshots and backups stay.`, ok: 'Delete collection' }))) return
+    if (!(await ask({ title: `Delete ${name}?`, text: `All ${count(info.points_count)} points are deleted. Snapshots and backups stay.`, ok: 'Delete collection', danger: true }))) return
     await call('DELETE', link(name))
     notify(`${name} was deleted`)
     go('/collections')

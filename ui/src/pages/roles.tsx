@@ -39,7 +39,7 @@ export function useAccess(old?: Limits) {
       const collections = role === 'admin' ? null : chosen
       if (!apply) {
         const then = role === 'admin' ? 'An administrator sees and changes everything.' : `${who} then ${role === 'editor' ? 'sees and changes' : 'sees'} all documents of ${collections ? several(collections) : 'all collections'}.`
-        if (names.length && !(await ask({ title: names.length === 1 ? 'Remove the rule?' : `Remove ${names.length} rules?`, text: `The ${names.length === 1 ? 'rule' : 'rules'} for ${several(names)} cannot stay: ${lostWhy(role)} ${then}`, ok: names.length === 1 ? 'Remove the rule' : 'Remove the rules' }))) return null
+        if (names.length && !(await ask({ title: names.length === 1 ? 'Remove the rule?' : `Remove ${names.length} rules?`, text: `The ${names.length === 1 ? 'rule' : 'rules'} for ${several(names)} cannot stay: ${lostWhy(role)} ${then}`, ok: names.length === 1 ? 'Remove the rule' : 'Remove the rules', danger: true }))) return null
         return { role, collections, documents: {} }
       }
       const kept = names.filter((n) => chosen.includes(n))

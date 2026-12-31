@@ -27,7 +27,7 @@ export function Snapshots() {
   const reload = () => client.invalidateQueries({ queryKey: ['snapshots'] })
   const create = useMutation({ mutationFn: () => call<{ name: string }>('POST', chosen), onSuccess: (s) => { notify(`${s.name} was created`); void reload() }, onError: report })
   async function remove(s: Snapshot) {
-    if (!(await ask({ title: 'Delete this snapshot?', text: s.name, ok: 'Delete snapshot' }))) return
+    if (!(await ask({ title: 'Delete this snapshot?', text: s.name, ok: 'Delete snapshot', danger: true }))) return
     await call('DELETE', `${s.path}/${encodeURIComponent(s.name)}`)
     notify('Snapshot deleted')
     await reload()

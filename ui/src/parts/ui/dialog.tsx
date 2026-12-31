@@ -1,9 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, type ComponentProps } from 'react'
+import { useEffect, useLayoutEffect, useRef, type ComponentProps, type KeyboardEvent } from 'react'
 import { cn } from '@/lib/cn'
 import { createStore } from '@/lib/store'
 
 /** The open dialogs, the last one on top. A message has to be inside the top one to be seen and clicked. */
 export const openDialogs = createStore<HTMLDialogElement[]>([])
+
+const ignoreHeld = (e: KeyboardEvent) => {
+  const pressed = e.key === 'Enter' ? ':not(textarea)' : e.key === ' ' && 'button'
+  if (e.repeat && pressed && (e.target as Element).matches(pressed)) e.preventDefault()
+}
 
 /**
  * The browser's own dialog. The field marked data-autofocus, or else the first one, gets the keyboard; the
@@ -31,5 +36,5 @@ export function Dialog({ onClose, className, ...rest }: Omit<ComponentProps<'dia
       el.close()
     }
   }, [])
-  return <dialog {...rest} ref={ref} className={cn('m-auto max-h-[calc(100dvh-32px)] w-full max-w-[600px] overflow-auto border border-line-strong bg-pane text-ink', className)} />
+  return <dialog {...rest} ref={ref} onKeyDown={ignoreHeld} className={cn('m-auto max-h-[calc(100dvh-32px)] w-full max-w-[600px] overflow-auto border border-line-strong bg-pane text-ink', className)} />
 }
