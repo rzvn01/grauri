@@ -56,7 +56,17 @@ impl Cell {
             .spawn()
             .unwrap();
         let end = Instant::now() + Duration::from_secs(20);
-        while std::net::TcpStream::connect(&address).is_err() {
+        // A connection alone says nothing: a program that another test is just starting has the ports
+        // that were tried here for a moment, and drops whoever connects then.
+        let answers = || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(&address).ok()?;
+            s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").ok()?;
+            let mut all = String::new();
+            s.read_to_string(&mut all).ok()?;
+            all.starts_with("HTTP/1.1 200").then_some(())
+        };
+        while answers().is_none() {
             assert!(Instant::now() < end, "the cell does not start");
             std::thread::sleep(Duration::from_millis(20));
         }

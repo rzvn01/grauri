@@ -4,7 +4,22 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
+
+/// An address that nobody uses. The system gives ports from 32768 on to connections, so one from
+/// there could be taken again before the server has it.
+fn free_address() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let first = std::process::id() % 12_000;
+    loop {
+        let port = 20_000 + (first + NEXT.fetch_add(1, SeqCst)) % 12_000;
+        let address = format!("127.0.0.1:{port}");
+        if TcpListener::bind(&address).is_ok() {
+            return address;
+        }
+    }
+}
 
 struct Server {
     process: Child,
@@ -22,10 +37,7 @@ impl Server {
     /// The memory in MB that it may use, 0 for no limit.
     fn with_memory(mb: &str) -> Server {
         let dir = tempfile::tempdir().unwrap();
-        // Both are taken before one of them is free again, so they differ.
-        let free = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-        let [address, grpc] = free.each_ref().map(|l| l.local_addr().unwrap().to_string());
-        drop(free);
+        let (address, grpc) = (free_address(), free_address());
         let mut process = Command::new(env!("CARGO_BIN_EXE_grauri"))
             .env("GRAURI_DATA", dir.path())
             .env("GRAURI_ADDRESS", &address)
@@ -37,7 +49,16 @@ impl Server {
             .spawn()
             .unwrap();
         let end = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(&address).is_err() {
+        // A connection alone says nothing: a program that another test is just starting has the ports
+        // that were tried here for a moment, and drops whoever connects then.
+        let answers = || {
+            let mut s = TcpStream::connect(&address).ok()?;
+            s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").ok()?;
+            let mut all = String::new();
+            s.read_to_string(&mut all).ok()?;
+            all.starts_with("HTTP/1.1 200").then_some(())
+        };
+        while answers().is_none() {
             assert!(Instant::now() < end, "the server does not start");
             std::thread::sleep(Duration::from_millis(20));
         }

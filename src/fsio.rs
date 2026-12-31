@@ -138,11 +138,11 @@ fn named(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// Makes a folder and those above it, if they are missing. On NFS, a folder that another computer
-/// has just made can be there for the request that wants to make it, and not yet for the next one
-/// that looks at it. So it is looked at again for a while.
+/// Makes a folder and those above it, if they are missing. On NFS, this computer can remember for
+/// a while that a folder is missing which another one has just made: the server says that it is
+/// there, and a look at it says that it is not. Reading the folder above it ends that.
 pub fn make_folder(path: &Path) -> io::Result<()> {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let seen = match fs::metadata(path) {
             Ok(m) if m.is_dir() => return Ok(()),
@@ -154,7 +154,9 @@ pub fn make_folder(path: &Path) -> io::Result<()> {
                 if std::time::Instant::now() > end {
                     return Err(io::Error::new(e.kind(), format!("{}: {e}, but {seen}", path.display())));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let above = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                fs::read_dir(above).map_err(|e| named(above, e))?.for_each(drop);
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             done => return done.map_err(|e| named(path, e)),
         }
