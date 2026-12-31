@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://grauri.com/docs/about
+    about: Installation, settings and troubleshooting
+  - name: Report a vulnerability
+    url: https://github.com/rzvn01/grauri/security
+    about: Please report security problems privately

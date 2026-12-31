@@ -1,6 +1,8 @@
 # Grauri
 
-A vector database that keeps its data safe on network file systems (NFS). It speaks the REST and gRPC interfaces of Qdrant 1.20, so existing clients and frameworks work without changes.
+[![Build](https://github.com/rzvn01/grauri/actions/workflows/build.yml/badge.svg)](https://github.com/rzvn01/grauri/actions/workflows/build.yml) [![License](https://img.shields.io/badge/license-Apache%202.0-6d3fc8)](LICENSE)
+
+A vector database that keeps its data safe on network file systems (NFS). It is an independent database written in Rust, with a REST and a gRPC API. The API is compatible with Qdrant clients, so you can use the client libraries and frameworks that exist already.
 
 *Grauri* is Romanian for starlings. In a flock, each bird follows its nearest neighbours.
 
@@ -20,13 +22,17 @@ A vector database that keeps its data safe on network file systems (NFS). It spe
 
 Every pod of an installation serves all of its data. A collection with a `shard_number` can be divided over [several installations](docs/technical.md#collections-over-several-machines). Vectors and payloads are in memory, or [in files](docs/technical.md#vectors-on-disk) with short codes in memory.
 
-## Try it
+## Quickstart
+
+With Docker:
 
 ```sh
 git clone https://github.com/rzvn01/grauri.git
 cd grauri
 docker compose up
 ```
+
+Then use any client for Qdrant, here the one for Python (`pip install qdrant-client`):
 
 ```python
 from qdrant_client import QdrantClient, models
@@ -39,22 +45,26 @@ print(client.query_points("test", query=[0.2, 0.8, 0.1]).points)
 
 This setup has no API key, so keep it on your own computer.
 
-## Install
+## Installation
 
 - Kubernetes: `helm install grauri charts/grauri --wait` starts two pods on one shared volume. Several pods need storage that several nodes can mount at the same time (ReadWriteMany, for example NFS); on other storage, add `--set replicas=1`. With `--wait`, helm says so if the pods do not get ready, for example because the volume cannot be mounted
 - With `--set storage.perPod=true,replicas=3,existingSecret=grauri-keys`, three pods have a volume each, on any storage; make the secret first, with an entry `api-key`. Options are in [values.yaml](charts/grauri/values.yaml)
 - Without `existingSecret`, the chart makes an API key. It is in the secret with the name of the release, in the entry `api-key`: `kubectl get secret grauri -o jsonpath='{.data.api-key}' | base64 -d`. `helm install` prints this command at the end
-- The documentation is at [grauri.com](https://grauri.com)
-- [All settings](docs/settings.md)
-- [What works and what differs from Qdrant](docs/compatibility.md)
-- [Technical notes](docs/technical.md): storage, memory, backups and limits
 
-## Development
+## Documentation
 
-`cargo test` runs the unit tests. The [technical notes](docs/technical.md#tests) describe the crash tests on real NFS and the comparison with Qdrant.
+The full documentation is at **[grauri.com](https://grauri.com/docs/about)**. In this repository:
 
-To report a security problem, see [SECURITY.md](SECURITY.md).
+- [Settings](docs/settings.md)
+- [Compatibility with Qdrant](docs/compatibility.md)
+- [Access and encryption](docs/access.md)
+- [Technical notes](docs/technical.md): storage, memory, backups, limits and tests
+- [Changelog](CHANGELOG.md)
 
-## Licence
+## Contributing
 
-[Apache License 2.0](LICENSE). Grauri is an independent project and not affiliated with Qdrant Solutions GmbH. [NOTICE](NOTICE) lists the files that come from Qdrant.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug, build and test. Please report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+[Apache License 2.0](LICENSE). Grauri is an independent project: it is not a fork of Qdrant and not affiliated with Qdrant Solutions GmbH. [NOTICE](NOTICE) lists the files that come from Qdrant.

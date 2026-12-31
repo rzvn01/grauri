@@ -121,7 +121,7 @@ How it works:
 - Each pod puts what is final into its own engine, whose files are the same as those on a shared volume.
 - Without a majority, nothing is acknowledged. The pods that are left still answer searches. If the pod is restarted then, it answers again once there is a leader, because it cannot know what it has missed.
 - A read with `consistency` asks a majority whether the leader still leads.
-- The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate. Requests of clients that a pod passes on to the leader are always encrypted, see [Security](../SECURITY.md#inside-a-cluster).
+- The messages between the pods are signed with a key made from the API key, and encrypted if the pods have a certificate. Requests of clients that a pod passes on to the leader are always encrypted, see [Security](access.md#inside-a-cluster).
 - To set or remove `tlsSecret`, scale the StatefulSet to 0 first. Pods with and without it do not understand each other, so an update of one pod after the other would stop at the first one.
 
 A pod whose volume is empty is a new member, with a new number. It gets everything from the leader first, and votes only after that, in the place of the old volume. So a broken volume is replaced like this: delete the volume claim and the pod.
@@ -358,7 +358,7 @@ Segments never change, so only those that the bucket does not have are uploaded.
 
 If only a part of a backup is back, because the restore failed in the middle, was for one collection while others of the backup are missing here, or left out users and API keys that this installation does not have either, then no backup is made on time for one interval (`GRAURI_BACKUP_HOURS`). So `latest` does not become a backup with only this part, and the same request can be sent again. The log says until when, and so does `note` in the answer. A complete restore of everything ends the pause, and `POST /backups` makes a backup at any time. Copied logs lead on only from a backup, so make one when everything is back. Only the running leader knows of the pause: after a restart or a change of the leader, choose the backup by its name instead of `latest`.
 
-Users and API keys are in every backup, but a restore leaves them out unless it is sent with `"accounts": true`. Then they come back as they were in the backup, with their passwords, keys, roles and end dates, and the answer counts them under `accounts`. This works only for a restore of everything, only with `GRAURI_API_KEY` and not with any other key, token or session, and only while this installation has no users and no keys of its own; otherwise the request is refused before anything is changed. A backup that holds no users and no keys is refused as well: choose an older one by its name. The accounts come back before the collections and are valid at once, so stop the applications until the restore is done. If a collection fails after that, the accounts are already there, and the second request needs no `accounts`. A restore that leaves them out says in `note` how many the backup holds. Sessions of the old installation are not valid in the new one, so everybody signs in again. See [Security](../SECURITY.md#users-and-api-keys) for what this means.
+Users and API keys are in every backup, but a restore leaves them out unless it is sent with `"accounts": true`. Then they come back as they were in the backup, with their passwords, keys, roles and end dates, and the answer counts them under `accounts`. This works only for a restore of everything, only with `GRAURI_API_KEY` and not with any other key, token or session, and only while this installation has no users and no keys of its own; otherwise the request is refused before anything is changed. A backup that holds no users and no keys is refused as well: choose an older one by its name. The accounts come back before the collections and are valid at once, so stop the applications until the restore is done. If a collection fails after that, the accounts are already there, and the second request needs no `accounts`. A restore that leaves them out says in `note` how many the backup holds. Sessions of the old installation are not valid in the new one, so everybody signs in again. See [Security](access.md#users-and-api-keys) for what this means.
 
 The dashboard does the same under **Backups**: it lists the backups with the result of their last check, makes and checks backups, and shows which times can be restored. A restore takes a backup or a time and then shows which collections it has and which of them exist now. Those are kept, and a copy with another name is restored next to them, unless you choose to replace them. Then a second step names what will be deleted and has to be confirmed. Aliases come back only with a restore of all collections under their own names. Editors can make and check backups there, administrators can restore.
 
@@ -579,7 +579,7 @@ The vectors are not brought to the length 1, so use the distance Cosine. In memo
 
 ## Rules for documents
 
-[Rules](../SECURITY.md#only-some-documents-of-a-collection) are applied in one place, `src/rights.rs`, and not by each kind of query:
+[Rules](access.md#only-some-documents-of-a-collection) are applied in one place, `src/rights.rs`, and not by each kind of query:
 
 - A list has every route of the REST interface with a decision: the answer has nothing from points, hidden points are left out, only for collections without a rule, or never. gRPC calls use the same routes. Requests that are not in the list are refused, and a unit test fails when `src/api.rs` has a route without a decision.
 - While a request of a limited key runs, its thread has a view. Whenever a collection is taken by its name, the view notes which rules apply, also for collections of `lookup_from` and `with_lookup` and behind an alias. A collection that the key does not name is refused there as well.
@@ -594,9 +594,9 @@ IDF and BM25 statistics are counted from the visible points for every request, w
 
 ## Dashboard
 
-`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, tells why a point is missing from a result, and handles snapshots, [backups](#backups), users and API keys with their [rules for documents](../SECURITY.md#only-some-documents-of-a-collection). It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
+`http://<address>:6333/dashboard` shows collections and points, searches by meaning, by words or by a similar point, tells why a point is missing from a result, and handles snapshots, [backups](#backups), users and API keys with their [rules for documents](access.md#only-some-documents-of-a-collection). It loads nothing from other servers. The source is in `ui/`; `npm ci && npm run build` there writes the files in `web/`, which become part of the program.
 
-The first sign-in uses the API key of the server. Then add users: each gets a role and a temporary password. See [Security](../SECURITY.md#users-and-api-keys).
+The first sign-in uses the API key of the server. Then add users: each gets a role and a temporary password. See [Security](access.md#users-and-api-keys).
 
 ## Alerts
 

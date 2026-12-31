@@ -7,8 +7,8 @@ Every setting is an environment variable. The Helm column names the chart value 
 | `GRAURI_DATA` | fixed `/data` | `./data` (image: `/data`) | Directory for all data and snapshots |
 | `GRAURI_API_KEY` | Secret, `api-key` | empty | Key for all requests, sent as `api-key` or `Authorization: Bearer`. Without it, everyone has full access |
 | `GRAURI_READ_ONLY_API_KEY` | Secret, `read-only-api-key` | empty | A second key that can search and read but not change anything. Needs `GRAURI_API_KEY` |
-| `GRAURI_TOKENS` | `tokens` | `false` | `true` also accepts signed tokens with rights for single collections, see [Security](../SECURITY.md#tokens). Needs `GRAURI_API_KEY` |
-| `GRAURI_OIDC_ISSUER` | `oidc.issuer` | empty | Turns on signing in to the dashboard with accounts of a company, see [Security](../SECURITY.md#accounts-of-a-company). The address of the OpenID Connect provider, exactly as it names itself. Needs `GRAURI_API_KEY` and the next three |
+| `GRAURI_TOKENS` | `tokens` | `false` | `true` also accepts signed tokens with rights for single collections, see [Security](access.md#tokens). Needs `GRAURI_API_KEY` |
+| `GRAURI_OIDC_ISSUER` | `oidc.issuer` | empty | Turns on signing in to the dashboard with accounts of a company, see [Security](access.md#accounts-of-a-company). The address of the OpenID Connect provider, exactly as it names itself. Needs `GRAURI_API_KEY` and the next three |
 | `GRAURI_OIDC_CLIENT_ID` | `oidc.clientId` | empty | Name of Grauri at the provider |
 | `GRAURI_OIDC_URL` | `oidc.url` | empty | Address of Grauri in the browser. The provider has to allow `<this address>/auth/company/callback` |
 | `GRAURI_OIDC_ROLES` | `oidc.roles` | empty | What the groups may do, as JSON: `{"admins": "admin", "team": {"role": "reader", "collections": ["docs"]}}` |

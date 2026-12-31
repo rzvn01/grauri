@@ -1,6 +1,6 @@
 # Compatibility with Qdrant
 
-Grauri follows the REST and gRPC interfaces of Qdrant 1.20. The test suite sends the same requests to Qdrant 1.20.3 and to Grauri, over REST and gRPC, and compares the answers.
+Grauri is a database of its own, not a fork of Qdrant. Its REST and gRPC API is compatible with clients for Qdrant 1.20. The test suite sends the same requests to Qdrant 1.20.3 and to Grauri, over REST and gRPC, and compares the answers.
 
 Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and LangChain, LlamaIndex, Haystack and Mem0, and the Qdrant connections of Dify, Flowise, n8n and Open WebUI.
 
@@ -21,7 +21,7 @@ Tested unchanged: the official clients for Python, JavaScript, Go and Rust, and 
 | Fusion | RRF with `k` and weights, DBSF with weights |
 | Filters | must, should, must_not, min_should, nested, match (value, any, except, text, phrase, prefix, substring), ranges, dates, geo, values count, is empty, is null (both also with `true` or `false` in a condition on a field), has id, has vector, slice |
 | Text | The tokenizers word, whitespace, prefix, multilingual and code; stop words, stemming, removing accents (`ascii_folding`) |
-| Access | API key, read-only key, and tokens (JWT) with the same claims; Grauri adds the claim `grauri_documents` for [some documents of a collection](../SECURITY.md#only-some-documents-of-a-collection) |
+| Access | API key, read-only key, and tokens (JWT) with the same claims; Grauri adds the claim `grauri_documents` for [some documents of a collection](access.md#only-some-documents-of-a-collection) |
 | Texts and pictures to vectors | `qdrant/bm25`, and [embedding models of many kinds](technical.md#models-in-the-server), computed by the server. Pictures as Base64, not as an address |
 | State of the server | `GET /cluster`, `/telemetry` and `/issues` answer like a single node: no cluster, the name and the version, no issues. Every key that can list the collections can ask for them, and `/telemetry` counts only the collections that the key can see |
 
