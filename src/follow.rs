@@ -10,7 +10,6 @@ use crate::engine::{
 use crate::frame;
 use crate::fsio::{self, crash_point};
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +39,7 @@ impl Beat {
             return Err(Error::TooLarge);
         }
         text.resize(SIZE, b' ');
-        let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("LEADER"))?;
+        let mut f = fsio::open_or_create(&dir.join("LEADER"))?;
         f.write_all(&text)?;
         f.sync_data()?;
         Ok(())

@@ -133,6 +133,30 @@ pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     }
 }
 
+/// An error that names its file.
+fn named(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// Opens a file to write into it, and creates it if it is missing. The two are asked separately:
+/// for a file that another computer has open and that cannot be reached, an NFS server can answer
+/// the request for both with an error that says that the file exists.
+pub fn open_or_create(path: &Path) -> io::Result<File> {
+    let mut last = None;
+    for _ in 0..5 {
+        match OpenOptions::new().write(true).open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            done => return done.map_err(|e| named(path, e)),
+        }
+        match OpenOptions::new().write(true).create_new(true).mode(0o640).open(path) {
+            // Somebody else was faster.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+            done => return done.map_err(|e| named(path, e)),
+        }
+    }
+    Err(named(path, last.expect("there was a reason to try again")))
+}
+
 /// Creates a file that does not exist. Its name must be one that only this process uses.
 pub fn create_new(path: &Path) -> io::Result<File> {
     // The files hold password hashes. Other accounts of the computer have no use for them.
@@ -140,13 +164,13 @@ pub fn create_new(path: &Path) -> io::Result<File> {
         // An NFS server that gets the request twice can answer the second one like this, although it
         // has made the file for the first one. Nobody else uses the name, so the file is ours.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new().write(true).open(path)?;
+            let file = OpenOptions::new().write(true).open(path).map_err(|e| named(path, e))?;
             match file.metadata()?.len() {
                 0 => Ok(file),
-                _ => Err(io::Error::new(e.kind(), format!("{} is there already", path.display()))),
+                _ => Err(named(path, e)),
             }
         }
-        done => done,
+        done => done.map_err(|e| named(path, e)),
     }
 }
 
@@ -165,7 +189,7 @@ pub fn publish_exclusive(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<boo
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_fresh(dst)? == bytes,
         // Whoever published this version has removed the drafts of others for it.
         Err(e) if e.kind() == io::ErrorKind::NotFound && dst.exists() => read_fresh(dst)? == bytes,
-        Err(e) => return Err(e),
+        Err(e) => return Err(named(dst, e)),
     };
     crash_point("manifest-after-link");
     sync_dir(dst.parent().expect("manifest has a parent"))?;
@@ -184,6 +208,12 @@ pub mod tests {
         let e = super::create_new(&path).unwrap_err();
         assert!(e.kind() == io::ErrorKind::AlreadyExists && e.to_string().contains("log"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        // Neither what is there nor what is missing is a problem here, and nothing is cut off.
+        std::io::Write::write_all(&mut super::open_or_create(&path).unwrap(), b"").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        super::open_or_create(&dir.path().join("new")).unwrap();
+        let e = super::open_or_create(&dir.path().join("no/folder")).unwrap_err();
+        assert!(e.kind() == io::ErrorKind::NotFound && e.to_string().contains("no/folder"), "{e}");
     }
 
     use parking_lot::Mutex;

@@ -1,6 +1,7 @@
 use super::status::TRAIL_MARKS;
 use super::writer::{is_last_chance, merge_from};
 use super::*;
+use std::fs::OpenOptions;
 
 /// How long a merge waits before it begins, in ms.
 static PAUSE: AtomicU64 = AtomicU64::new(0);

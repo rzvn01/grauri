@@ -50,7 +50,7 @@ def start(cell, i):
 class Service:
     """Leads every new connection to a server that is ready."""
     def __init__(self, cell):
-        self.cell, self.away, self.hold, self.open = cell, False, 0.0, []
+        self.cell, self.away, self.hold, self.open = cell, False, 0.0, set()
         self.s = socket.create_server(("127.0.0.1", service(cell)), backlog=200)
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -73,9 +73,14 @@ class Service:
                 continue
             [s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) for s in (c, to)]
             to.settimeout(None)
-            self.open += [c, to]
-            threading.Thread(target=self.pump, args=(to, c, False), daemon=True).start()
-            return self.pump(c, to, True)
+            self.open |= {c, to}
+            back = threading.Thread(target=self.pump, args=(to, c, False), daemon=True)
+            back.start()
+            self.pump(c, to, True)
+            back.join()
+            self.open -= {c, to}
+            to.close()
+            break
         c.close()
 
     def pump(self, a, b, inward):
@@ -99,12 +104,11 @@ class Service:
     def cut(self, on):
         self.away = on
         if on:
-            for s in self.open:
+            for s in list(self.open):
                 try:
                     s.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            self.open = []
 
 
 R2 = random.Random(R.random())

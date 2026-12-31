@@ -117,7 +117,7 @@ pub(super) fn claim(dir: &Path, token: &str, only_new: bool) -> Result<Manifest>
 /// same file lets NFS clients revalidate it with a plain open.
 pub(crate) fn write_owner(dir: &Path, token: &str) -> Result<()> {
     let path = dir.join("OWNER");
-    let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let mut f = fsio::open_or_create(&path)?;
     f.write_all(token.as_bytes())?;
     f.sync_all()?;
     fsio::sync_dir(dir)?;

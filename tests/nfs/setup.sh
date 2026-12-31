@@ -26,6 +26,11 @@ for i in 1 2; do
     # Same hostname on both clients: without this the server sees one machine.
     ip netns exec node$i sh -c "echo grauri-node$i > /sys/fs/nfs/net/nfs_client/identifier"
 done
+# Docker drops what goes from one network to another, and the nodes talk to each other here.
+if command -v iptables > /dev/null; then
+    iptables -w -C FORWARD -s 10.213.0.0/16 -d 10.213.0.0/16 -j ACCEPT 2> /dev/null ||
+        iptables -w -I FORWARD -s 10.213.0.0/16 -d 10.213.0.0/16 -j ACCEPT
+fi
 echo "$EXPORT 10.213.0.0/16(rw,sync,no_subtree_check,no_root_squash,fsid=77)" > /etc/exports.d/grauri.exports
 systemctl start rpcbind nfs-server
 exportfs -ra

@@ -4,7 +4,7 @@ Versions below 1.0 can change settings and files between two versions. Every ver
 
 ## 0.18.1
 
-- On some NFS servers a takeover could fail with "File exists": the server had made the new file and said so only the second time. Grauri knows its own file now.
+- On some NFS servers a takeover could fail with "File exists". Files that are there are opened as such now, a new file is recognised as the own one when the server names it only the second time, and errors name the file.
 - The first version with a public container image.
 
 ## 0.18.0
