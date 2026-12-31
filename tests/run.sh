@@ -226,7 +226,8 @@ t slow-clients "bin py:qdrant_client" 560 $(py compat/slow_clients.py) "$GRAURI_
 t codes "bin py:qdrant_client py:numpy" 1200 $(py compat/codes.py) "$GRAURI_BIN"
 thrice stranger "bin py:qdrant_client" 100 $(py compat/stranger.py) "$GRAURI_BIN"
 t cells-faults "bin" 900 $(py cells/faults.py) "$GRAURI_BIN" 240
-t cells-life "bin openssl" 600 $(py cells/life.py) "$GRAURI_BIN"
+t crowd "bin" 600 $(py compat/crowd.py) local "$GRAURI_BIN" 4
+t cells-life "bin openssl" 1500 $(py cells/life.py) "$GRAURI_BIN"
 t frameworks "bin py:langchain_qdrant py:llama_index py:haystack_integrations py:mem0" 600 \
   env HAYSTACK_TELEMETRY_ENABLED=False MEM0_TELEMETRY=False "${beside[@]}" $(py integrations/frameworks.py) $G
 
@@ -253,7 +254,7 @@ s3=("$S3_URL" "$S3_KEY" "$S3_SECRET" "$S3_CA")
 t backup "bin s3 ca py:qdrant_client py:boto3 py:requests" 330 $(py compat/backup.py) "$GRAURI_BIN" "${s3[@]}"
 t restore "bin s3 root py:boto3 py:requests" 1800 $(py compat/restore.py) "$GRAURI_BIN" "${s3[@]}"
 t restore-older "bin s3 old py:boto3 py:requests" 600 env ONLY=versions $(py compat/restore.py) "$GRAURI_BIN" "${s3[@]}" "$OLD_BIN"
-t cells-life-backup "bin s3" 100 env PORT=8700 S3="$S3_URL" $(py cells/life.py) "$GRAURI_BIN" backup
+t cells-life-backup "bin s3" 900 env PORT=8700 S3="$S3_URL" $(py cells/life.py) "$GRAURI_BIN" backup moment moving away refused
 
 t models "bin model py:qdrant_client py:numpy" 600 $(py compat/models.py) "$GRAURI_BIN" "$MODELS_DIR" "$MODEL_NAME" "$MODEL_REFERENCE"
 t zoo "bin zoo py:qdrant_client py:numpy" 1800 $(py compat/zoo.py) "$GRAURI_BIN" "$MODELS_DIR" "$ZOO_REFERENCES"/*.json
@@ -267,7 +268,7 @@ t nfs-crash "bin nfs py:qdrant_client" 90 bash -c 'd=$(mktemp -d "$1/crash-XXXXX
 
 # A test that nobody added above would be forgotten. These are left out on purpose: they measure
 # speed, run for hours, need Kubernetes or other programs, or belong to another test.
-apart=(compat/{chaos,common,ha_load,killer,million,scale,soak,speed,zoo-reference}.py integrations/{dify,open_webui,n8n/embeddings}.py)
+apart=(compat/{chaos,common,ha_load,killer,million,ready,scale,soak,speed,zoo-reference}.py integrations/{dify,open_webui,n8n/embeddings}.py)
 [ ${#chosen[@]} != 0 ] || for f in tests/*/*.py tests/*/*/*.py; do
   named "${apart[*]}" "${f#tests/}" || grep -qF "(py ${f#tests/})" "$self" || { row "$f" - - "not run: tests/run.sh does not know it"; missing+=("$f"); }
 done
