@@ -149,7 +149,7 @@ same("replace point", lambda c: c.upsert("docs", [m.PointStruct(id=18, vector=v3
 same("batch update", lambda c: [r.status for r in c.batch_update_points("docs", [
     m.DeleteOperation(delete=m.PointIdsList(points=[19])),
     m.SetPayloadOperation(set_payload=m.SetPayload(payload={"b": 1}, points=[21])),
-    m.UpsertOperation(upsert=m.PointsList(points=[m.PointStruct(id=19, vector={"dense": v1}, payload={"back": 1})]))], wait=True)])
+    m.UpsertOperation(upsert=m.PointsList(points=[m.PointStruct(id=19, vector={"dense": v1[::-1]}, payload={"back": 1})]))], wait=True)])
 VS = [vec() for _ in range(7)]
 new = [m.PointStruct(id=i, vector={"dense": VS[k]}, payload={"mode": k}) for k, i in enumerate((20, 90001))]
 same("insert only", lambda c: c.upsert("docs", new, wait=True, update_mode=m.UpdateMode.INSERT_ONLY))
@@ -200,7 +200,9 @@ for q in ("rob", "Robot", "sens", "bel mot"):
 same("text without scoring", lambda c: c.query_points("texts", query=m.TextQuery(text="robot"), using="pre"))
 # Without this, the client refuses the name and asks no server.
 A.cloud_inference = B.cloud_inference = True
-same("unknown model", lambda c: c.query_points("texts", query=m.Document(text="x", model="nope/nope"), using="s"))
+# Qdrant answers 500 there, because it has no service for models.
+unknown = run(B, lambda c: c.query_points("texts", query=m.Document(text="x", model="nope/nope"), using="s"))
+assert unknown == {"error": 400}, unknown
 A.cloud_inference = B.cloud_inference = False
 q1, q2 = vec(4), vec(4)
 pre2 = [m.Prefetch(query=q1, using="d", limit=20), m.Prefetch(query=q2, using="d", limit=20)]
@@ -275,9 +277,7 @@ def rest(c, method, path, body=None):
     url, key = (sys.argv[1], None) if c is A else (sys.argv[2], os.environ.get("GRAURI_API_KEY"))
     r = requests.request(method, url + path, json=body, headers={"api-key": key} if key else {}, timeout=60)
     if not r.ok:
-        e = RuntimeError(r.text)
-        e.status_code = r.status_code
-        raise e
+        raise Refusal(r.status_code, r.text)
     return r.json()["result"]
 
 
@@ -324,4 +324,4 @@ same("error: bad id", lambda c: c.retrieve("docs", ["not-a-uuid"]))
 same("delete collection", lambda c: c.delete_collection("eu"))
 same("delete collection again", lambda c: c.delete_collection("eu"))
 same("collections left", lambda c: sorted(x.name for x in c.get_collections().collections))
-finish(mistakes=11, hollow=29)
+finish(mistakes=15, hollow=33)

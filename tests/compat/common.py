@@ -60,10 +60,17 @@ def ties(rows):
     return rows
 
 
+class Refusal(Exception):
+    """A server refused a request that was sent without the client."""
+    def __init__(self, status_code, text):
+        super().__init__(text)
+        self.status_code = status_code
+
+
 def run(c, f):
     try:
         return ties(plain(f(c)))
-    except (UnexpectedResponse, grpc.RpcError) as e:  # Any other error is one of the test, and no answer of a server.
+    except (UnexpectedResponse, grpc.RpcError, Refusal) as e:  # Any other error is one of the test, and no answer of a server.
         code = e.code().name if hasattr(e, "code") else None
         return {"error": CODES.get(code, code) or e.status_code}
 
