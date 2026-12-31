@@ -157,7 +157,7 @@ fn pod(address: &str) -> &str {
 impl Group {
     /// Prepares the volume. Nothing is sent before `start`.
     pub fn open(dir: &Path, s: Settings, runtime: Handle) -> Result<Arc<Group>, Error> {
-        std::fs::create_dir_all(dir)?;
+        crate::fsio::make_folder(dir)?;
         let own = dir.join("group");
         let file = own.join("member");
         let fail = |m: String| Error::Unfit(m);
@@ -175,7 +175,7 @@ impl Group {
             if own.join("state").exists() {
                 return Err(Error::Corrupt("group/member is missing".into()));
             }
-            std::fs::create_dir_all(&own)?;
+            crate::fsio::make_folder(&own)?;
             crate::fsio::sync_dir(dir)?;
             // Not 0, which means that a number is not known.
             let id = u64::from_le_bytes(random()) >> 12 | 1;

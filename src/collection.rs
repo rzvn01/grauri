@@ -141,6 +141,8 @@ pub struct Inner {
     /// Before deleted points leave, the search indexes get links around them: up to this slot,
     /// and how many points were deleted when the last slot was reached.
     mending: AtomicUsize,
+    /// Where that ends: as many slots as there were when it began.
+    mend_to: AtomicUsize,
     mended: AtomicUsize,
 }
 
@@ -175,6 +177,7 @@ impl Inner {
             stale: 0,
             stuck: None,
             mending: AtomicUsize::new(0),
+            mend_to: AtomicUsize::new(0),
             mended: AtomicUsize::new(0),
         }
     }

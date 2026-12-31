@@ -138,6 +138,29 @@ fn named(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
+/// Makes a folder and those above it, if they are missing. On NFS, a folder that another computer
+/// has just made can be there for the request that wants to make it, and not yet for the next one
+/// that looks at it. So it is looked at again for a while.
+pub fn make_folder(path: &Path) -> io::Result<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = match fs::metadata(path) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => "it is no folder".to_string(),
+            Err(e) => e.to_string(),
+        };
+        match fs::create_dir_all(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if std::time::Instant::now() > end {
+                    return Err(io::Error::new(e.kind(), format!("{}: {e}, but {seen}", path.display())));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done.map_err(|e| named(path, e)),
+        }
+    }
+}
+
 /// Opens a file to write into it, and creates it if it is missing. The two are asked separately:
 /// for a file that another computer has open and that cannot be reached, an NFS server can answer
 /// the request for both with an error that says that the file exists.
@@ -208,6 +231,9 @@ pub mod tests {
         let e = super::create_new(&path).unwrap_err();
         assert!(e.kind() == io::ErrorKind::AlreadyExists && e.to_string().contains("log"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        let folder = dir.path().join("a/b");
+        super::make_folder(&folder).unwrap();
+        super::make_folder(&folder).unwrap();
         // Neither what is there nor what is missing is a problem here, and nothing is cut off.
         std::io::Write::write_all(&mut super::open_or_create(&path).unwrap(), b"").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"x");

@@ -148,7 +148,7 @@ pub fn create(db: &Db, collection: Option<&str>) -> ApiResult<Value> {
         return Err(crate::Error::Full(free).into());
     }
     let dir = folder(db, collection)?;
-    fs::create_dir_all(&dir).map_err(io)?;
+    crate::fsio::make_folder(&dir).map_err(io)?;
     let time = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f");
     let to = dir.join(format!("{}-{time}.snapshot", collection.unwrap_or("full-snapshot")));
     let Unfinished(tmp) = &Unfinished(to.with_extension("partial"));

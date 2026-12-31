@@ -263,6 +263,8 @@ fn churn(parts: usize, in_files: bool) {
             });
         }
         let _stop = Stop(&end);
+        // GRAURI_TEST_LIMIT_S is for looking for the reason.
+        let limit = std::env::var("GRAURI_TEST_LIMIT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1200);
         let mut last = vec![0; parts];
         let done = || {
             // Several parts together have many more.
@@ -271,7 +273,13 @@ fn churn(parts: usize, in_files: bool) {
             often && work.grown.iter().all(|n| n.load(SeqCst) >= 10) && asked.load(SeqCst) > 1000
         };
         while !end.load(SeqCst) && !done() {
-            assert!(start.elapsed() < Duration::from_secs(1200), "too little happened");
+            assert!(
+                start.elapsed() < Duration::from_secs(limit),
+                "too little happened: {parts} parts, compactions {:?}, index grown {:?}, {} requests",
+                work.compactions,
+                work.grown,
+                asked.load(SeqCst)
+            );
             for (i, part) in c.parts.iter().enumerate() {
                 let (generation, indexed) = {
                     let inner = part.read();

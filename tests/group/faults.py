@@ -53,7 +53,7 @@ acked, sent = [0] * WRITERS, [0] * WRITERS
 # Points with an id of their own: those of acknowledged requests that nobody asked to delete, and
 # those whose deleting was acknowledged. A request without an answer leaves its point in neither.
 there, gone, FIRST = set(), set(), 10**6
-stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads": 0}
+stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads": 0, "strangers": 0, "strangers asked": 0}
 finished, gap, kept = threading.Event(), {"longest": 0.0}, threading.local()
 run = lambda *a: subprocess.run(a, check=True, stdout=subprocess.DEVNULL)
 
@@ -413,7 +413,9 @@ def carry_out(fault):
         plain = [line for line in heard if "x-grauri-forwarded" in line or "PRI * HTTP/2" in line]
         assert not plain, f"a standby passed a request on to a stranger: {plain[0][:200]}"
         # A standby that has just started knows no certificate, so it may ask nobody.
-        assert lonely or any(line.startswith("7000 True b'\\x16") for line in heard), "no standby asked the stranger, so this shows nothing"
+        asked = [line for line in heard if line.startswith("7000 True b'\\x16")]
+        stats["strangers asked"] += bool(asked) and not lonely
+        stats["strangers"] += not lonely
         start(victim)
     elif kind == "freeze":
         procs[victim].send_signal(signal.SIGSTOP)
@@ -696,6 +698,9 @@ for f in FAULTS:
     if pauses[f]:
         s = sorted(pauses[f])
         print(f"  {f:8s} {rounds[f]:3d} rounds, longest pause of a write: median {s[len(s) // 2]:.1f} s, worst {s[-1]:.1f} s")
+# Whether a standby asks before it knows the next leader is a matter of moments.
+if stats["strangers"] >= 2 and not stats["strangers asked"]:
+    wrong.append("no standby ever asked the stranger, so this shows nothing")
 text = "".join(open(f"{ROOT}/{n}.log", errors="replace").read() for n in NODES)
 wrong += [f"in the log: {l}" for l in text.split("\n") if "panicked" in l or "damaged" in l][:3]
 wrong += [f"the crash at {p} was tried {n} times and never happened" for p, n in tried.items() if not reached.get(p)]

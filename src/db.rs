@@ -341,7 +341,7 @@ impl Db {
 
     /// Opens the directory for this process alone.
     pub fn open(dir: &Path) -> Result<Arc<Db>, Error> {
-        std::fs::create_dir_all(dir)?;
+        crate::fsio::make_folder(dir)?;
         let db = Db::new(dir, None, "")?;
         let engine = db.load_as_leader(false)?;
         db.start_leading(Arc::new(engine))?;
@@ -351,7 +351,7 @@ impl Db {
 
     /// Joins the instances that share the directory. Returns when all data is loaded.
     pub fn join(dir: &Path, ha: Arc<Ha>, own: &str) -> Result<Arc<Db>, Error> {
-        std::fs::create_dir_all(dir)?;
+        crate::fsio::make_folder(dir)?;
         let db = Db::new(dir, Some(ha.clone()), own)?;
         let (tx, ready) = std::sync::mpsc::sync_channel(1);
         let shared = db.clone();

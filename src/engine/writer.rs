@@ -70,7 +70,7 @@ impl Writer {
     /// Makes this process the only one that can have writes acknowledged.
     /// With `only_new`, a directory that somebody has used is left alone.
     pub(crate) fn claim(dir: &Path, only_new: bool) -> Result<(Manifest, String)> {
-        fs::create_dir_all(dir)?;
+        fsio::make_folder(dir)?;
         let token = new_token()?;
         let claimed = claim(dir, &token, only_new)?;
         crash_point("claimed");

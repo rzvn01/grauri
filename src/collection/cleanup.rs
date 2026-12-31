@@ -62,11 +62,12 @@ impl Inner {
         self.crowded() && (self.has_graph() || self.slots.len() >= 20_000)
     }
 
-    /// Whether the search indexes need new links before deleted points leave. A few that were
-    /// deleted since then do no harm.
+    /// Whether the search indexes need new links before deleted points leave. Those that were deleted
+    /// since then do no harm: if points go all the time, this would begin again for ever otherwise.
+    /// Only after a long time, with twice as many, it is worth it once more.
     pub fn needs_mending(&self) -> bool {
         let (dead, then) = (self.slots.len() - self.ids.len(), self.mended.load(Relaxed));
-        self.crowded() && self.has_graph() && (then == 0 || dead > then + then / 4)
+        self.crowded() && self.has_graph() && (then == 0 || dead > 2 * then)
     }
 
     /// Whether deleted points can leave now.
@@ -77,7 +78,12 @@ impl Inner {
     /// Gives the next points links around deleted ones, with several threads. Runs beside
     /// searches. No point may change meanwhile.
     pub fn mend(&self, threads: usize) {
-        let (from, all) = (self.mending.load(Relaxed), self.slots.len());
+        let from = self.mending.load(Relaxed);
+        if from == 0 {
+            // Not further: points that are written all the time would move the end away for ever.
+            self.mend_to.store(self.slots.len(), Relaxed);
+        }
+        let all = self.mend_to.load(Relaxed);
         let end = (from + 256 * threads).min(all);
         let (next, gone) = (AtomicUsize::new(from), |slot: u32| !self.live(slot));
         let work = || loop {
@@ -91,7 +97,7 @@ impl Inner {
         };
         std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(work))));
         if end == all {
-            self.mended.store(all - self.ids.len(), Relaxed);
+            self.mended.store(self.slots.len() - self.ids.len(), Relaxed);
         }
         self.mending.store(if end == all { 0 } else { end }, Relaxed);
     }
@@ -163,7 +169,7 @@ impl Inner {
         for (d, v) in self.dense.values_mut().zip(vectors) {
             old.1.push(d.renumber(&moved, v));
         }
-        (self.mending, self.mended) = Default::default();
+        (self.mending, self.mend_to, self.mended) = Default::default();
         for x in self.multi.values_mut() {
             keep(&mut x.vectors, &moved);
         }

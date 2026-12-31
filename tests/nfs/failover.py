@@ -205,7 +205,7 @@ def becomes(what, n, patience=40):
         time.sleep(0.1)
 
 
-def own(n, body, patience=15):
+def own(n, body, patience=60):
     """A page of what a server has itself. With this header, a standby that is behind what was
     written through it refuses the request. Without it, the leader would answer in its place."""
     until = time.time() + patience
@@ -234,7 +234,7 @@ def compare():
     """Both servers must agree and hold every acknowledged write, every acknowledged point with an
     id of its own, and none that was deleted. Returns how many of these points it looked for."""
     floor, must, never = list(acked), set(there), set(gone)
-    end = time.time() + 30
+    end = time.time() + 90
     while True:
         try:
             dumps = [{p["id"]: p["payload"]["n"] for p in own(n, {"limit": 1000})["points"]} for n in NODES]

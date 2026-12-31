@@ -152,7 +152,7 @@ pub fn save(
         (head, inner.generation, end)
     };
     let to = file(dir, owner, name);
-    fs::create_dir_all(folder(dir))?;
+    crate::fsio::make_folder(&folder(dir))?;
     let part = to.with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
     let write = || -> std::io::Result<bool> {
         let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);

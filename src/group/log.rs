@@ -192,7 +192,7 @@ fn write_state(dir: &Path, s: &State) -> io::Result<()> {
 impl Log {
     /// Reads what is on the volume, without an end that was not synced.
     pub fn open(dir: &Path) -> Result<Log, Error> {
-        fs::create_dir_all(dir)?;
+        fsio::make_folder(dir)?;
         let state = read_state(dir)?;
         let mut names = Vec::new();
         for f in fs::read_dir(dir)? {
