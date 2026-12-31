@@ -21,7 +21,7 @@ pip install -r tests/requirements.txt
 GRAURI_BIN=target/release/grauri tests/run.sh names documents explain
 ```
 
-The [technical notes](docs/technical.md#tests) describe every test. After a change in `ui/`, run `npm ci && npm run build` there and commit the files in `web/`. After a change of `Cargo.lock`, run `python3 licenses.py` before that.
+The [technical notes](docs/technical.md#tests) describe every test. After a change in `ui/`, run `npm ci && npm run build` there on Linux and commit the files in `web/`: on other systems, colours are rounded differently, and the check of the workflow fails. After a change of `Cargo.lock`, run `python3 licenses.py` before that.
 
 ## Where things are
 
