@@ -268,6 +268,15 @@ def lose():
 atexit.register(lambda: [p.kill() for p in procs.values()])
 for n in NODES:
     start(n)
+def tell():
+    """What the servers said, if they do not even begin."""
+    if not checked:
+        for n in NODES:
+            print(f"--- server {n}\n" + "".join(open(f"/tmp/{NAME}-{n}.log", errors="replace").readlines()[-15:]))
+
+
+checked = None
+atexit.register(tell)
 [ready(n) for n in NODES]
 leader()
 call(1, "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})

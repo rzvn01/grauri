@@ -133,10 +133,21 @@ pub fn read_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Creates a file that does not exist.
+/// Creates a file that does not exist. Its name must be one that only this process uses.
 pub fn create_new(path: &Path) -> io::Result<File> {
     // The files hold password hashes. Other accounts of the computer have no use for them.
-    OpenOptions::new().write(true).create_new(true).mode(0o640).open(path)
+    match OpenOptions::new().write(true).create_new(true).mode(0o640).open(path) {
+        // An NFS server that gets the request twice can answer the second one like this, although it
+        // has made the file for the first one. Nobody else uses the name, so the file is ours.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().write(true).open(path)?;
+            match file.metadata()?.len() {
+                0 => Ok(file),
+                _ => Err(io::Error::new(e.kind(), format!("{} is there already", path.display()))),
+            }
+        }
+        done => done,
+    }
 }
 
 /// Publishes `bytes` as `dst` only if `dst` does not exist yet. Returns false
@@ -164,6 +175,17 @@ pub fn publish_exclusive(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<boo
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn an_empty_file_with_the_own_name_is_the_own_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::io::Write::write_all(&mut super::create_new(&path).unwrap(), b"").unwrap();
+        std::io::Write::write_all(&mut super::create_new(&path).unwrap(), b"x").unwrap();
+        let e = super::create_new(&path).unwrap_err();
+        assert!(e.kind() == io::ErrorKind::AlreadyExists && e.to_string().contains("log"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
     use parking_lot::Mutex;
     use std::cell::RefCell;
     use std::io;

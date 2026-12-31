@@ -2,6 +2,11 @@
 
 Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
 
+## 0.18.1
+
+- On some NFS servers a takeover could fail with "File exists": the server had made the new file and said so only the second time. Grauri knows its own file now.
+- The first version with a public container image.
+
 ## 0.18.0
 
 Upgrade all pods of an installation before you use what is new, and all cells before the first move of a part.

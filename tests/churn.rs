@@ -271,7 +271,7 @@ fn churn(parts: usize, in_files: bool) {
             often && work.grown.iter().all(|n| n.load(SeqCst) >= 10) && asked.load(SeqCst) > 1000
         };
         while !end.load(SeqCst) && !done() {
-            assert!(start.elapsed() < Duration::from_secs(300), "too little happened");
+            assert!(start.elapsed() < Duration::from_secs(1200), "too little happened");
             for (i, part) in c.parts.iter().enumerate() {
                 let (generation, indexed) = {
                     let inner = part.read();

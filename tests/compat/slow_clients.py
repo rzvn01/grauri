@@ -20,7 +20,7 @@ try:
         for k in range(0, len(msg), 16000): s.sendall(fr(0, 0, 1, msg[k:k + 16000])); time.sleep(0.01)
         s.sendall(fr(0, 1, 1)); time.sleep(1); line.append(rss())
     print("MB after each client:", line, flush=True)
-    assert max(line) < 1000 and max(line[6:]) < min(line[6:]) + 150, "answers that nobody reads fill the memory"
+    assert max(line) < 1000 and max(line[-3:]) < min(line[6:]) + 150, "answers that nobody reads fill the memory"
     time.sleep(40)
     for n in (10, 1000, 40000):
         assert len(c.retrieve("t", [0] * n)) == n

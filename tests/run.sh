@@ -24,6 +24,8 @@
 #   PYTHON             a Python with the packages of tests/requirements.txt (default: python3)
 #   RESULTS            the folder for the outputs (default: a new one in the temporary folder)
 
+# Some tests start many servers and keep many connections.
+ulimit -n 65536 2> /dev/null || ulimit -n "$(ulimit -Hn)"
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 if [ "$1" = --beside ]; then # --beside <port> <command ...>: the command runs beside a new, empty server
