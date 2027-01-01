@@ -337,10 +337,12 @@ def silence():
 def searches(n, role, patience=10):
     """The only one of three that is left answers from what it has."""
     until, floor = time.time() + patience, list(acked)
+    # Without this, the newest points of faster writers can fill the whole answer.
+    mine = {"must": [{"has_id": [t * 100 for t in range(WRITERS)]}]}
     while True:
         try:
             ready(n, 1)
-            found = call(n, "POST", C + "/points/search", {"vector": [1, 1], "limit": 1000, "with_payload": True}, timeout=5)
+            found = call(n, "POST", C + "/points/search", {"vector": [1, 1], "limit": 1000, "with_payload": True, "filter": mine}, timeout=5)
             break
         except (OSError, AssertionError) as e:
             assert time.time() < until, f"server {n}, which {role} and is alone, answers no search: {e}"
