@@ -4,5 +4,5 @@ description: Vector database that runs on network file systems
 type: application
 home: https://grauri.com
 sources: [https://github.com/rzvn01/grauri]
-version: 0.18.1
-appVersion: "0.18.1"
+version: 0.19.0
+appVersion: "0.19.0"

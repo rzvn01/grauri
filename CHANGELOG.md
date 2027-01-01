@@ -4,7 +4,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
 
-## [Unreleased]
+## [0.19.0] - 2027-01-01
 
 ### Added
 
@@ -110,5 +110,6 @@ Upgrade all pods of an installation before you use what is new, and all cells be
 - Keys, users and tokens that see only some documents of a collection.
 - Vectors and payloads on disk with short codes in memory.
 
+[0.19.0]: https://github.com/rzvn01/grauri/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/rzvn01/grauri/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/rzvn01/grauri/releases/tag/v0.18.0
