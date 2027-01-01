@@ -3,7 +3,7 @@
 //! One thread per process decides the role. A standby follows the leader's log
 //! and takes over when the leader stays silent or says that it stops.
 use crate::db::Db;
-use crate::engine::{owned_by, Engine, Error, Status};
+use crate::engine::{owned_by, Engine, Error, Lead, Status};
 use crate::follow::{Beat, Follower, Takeover};
 use crate::group::{Group, Turn};
 use parking_lot::Mutex;
@@ -81,6 +81,14 @@ fn place(index: u64) -> Position {
 }
 
 impl Term {
+    /// Higher for every later leader. The others know it from `Beat::epoch`.
+    pub fn number(&self) -> u64 {
+        match self {
+            Term::Shared { status, .. } => status.epoch,
+            Term::Group(turn) => turn.number().0,
+        }
+    }
+
     /// Asks the shared directory or the group whether nobody else leads. Gives the position
     /// of the newest write, also when this instance has just stopped leading.
     pub fn confirm(&self) -> Option<Position> {

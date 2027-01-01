@@ -1,6 +1,24 @@
 //! The way of a change into the log: whether there is room for it on the disk and in memory, and waiting until it is stored.
 use super::*;
 
+thread_local! {
+    static MEANT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until this is dropped, changes of this thread are only for that time of leading. The request
+/// may have waited here while the lead was lost and won again, and another leader has carried it out.
+pub struct Meant(Option<u64>);
+
+pub fn meant_for(term: Option<u64>) -> Meant {
+    Meant(MEANT.replace(term))
+}
+
+impl Drop for Meant {
+    fn drop(&mut self) {
+        MEANT.set(self.0);
+    }
+}
+
 /// The last look at the free room.
 #[derive(Default)]
 pub(super) struct Room {
@@ -198,6 +216,9 @@ impl Db {
         // Counted first: whoever has stopped leading waits for all who still found the engine.
         let _change = OnTheWay::new(&self.changing, 1);
         let engine = self.engine.read().clone().ok_or(ApiError::Standby)?;
+        if MEANT.get().is_some_and(|m| self.ha.is_some() && engine.term().is_ok_and(|t| t.0 != m)) {
+            return Err(ApiError::Standby);
+        }
         #[cfg(test)]
         for Op::Put(k, _) | Op::Delete(k) in &ops {
             assert!(known(k), "no start would accept the entry {}", String::from_utf8_lossy(k));

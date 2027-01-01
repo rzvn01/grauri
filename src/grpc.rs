@@ -1,7 +1,7 @@
 //! gRPC interface. Every call is translated into the request the REST interface
 //! would receive, so both share one implementation.
 #![allow(deprecated)]
-use crate::access::{only_reads, only_reads_grpc, Access, Keys, READ_LIMIT, STRICT, WHO};
+use crate::access::{only_reads, only_reads_grpc, Access, Keys, MEANT, READ_LIMIT, STRICT, WHO};
 use crate::answer::{self, MADE};
 use crate::api;
 use crate::db::Db;
@@ -159,9 +159,11 @@ impl Service {
         let who = WHO.try_with(Access::clone).unwrap_or(Access::Denied);
         let need = NEED.try_with(|n| *n).unwrap_or(0);
         let strict = STRICT.try_with(|s| *s).unwrap_or(false);
+        let meant = MEANT.try_with(|m| *m).unwrap_or(None);
         let turn = (who.turn().await, limits::change(reads).await);
         let work = move || {
             let _turn = turn;
+            let _meant = crate::db::meant_for(meant);
             let _strict = crate::far::strict(strict);
             let path: Vec<&str> = path.iter().map(String::as_str).collect();
             // Large requests may have to begin again, so what they ask for is kept.
@@ -1802,8 +1804,9 @@ pub fn router(db: Arc<Db>, limit: usize, keys: Keys, count: fn(bool)) -> axum::R
                         Err(why) => return refused_grpc(&why).into_http(),
                     };
                     let strict = head.headers.contains_key(crate::relay::NEWEST);
+                    let meant = crate::relay::meant_for(&head.headers);
                     let run = next.run(axum::extract::Request::from_parts(head, raw.into()));
-                    let run = STRICT.scope(strict, run);
+                    let run = MEANT.scope(meant, STRICT.scope(strict, run));
                     let run = async {
                         let answer = run.await;
                         answer::message(answer, MADE.with(|m| m.take()))

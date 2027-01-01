@@ -55,6 +55,8 @@ acked, sent = [0] * WRITERS, [0] * WRITERS
 there, gone, FIRST = set(), set(), 10**6
 stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads": 0, "strangers": 0, "strangers asked": 0}
 finished, gap, kept = threading.Event(), {"longest": 0.0}, threading.local()
+# A request without an answer can be carried out later than newer ones, one with an answer never again.
+unanswered = set()
 run = lambda *a: subprocess.run(a, check=True, stdout=subprocess.DEVNULL)
 
 
@@ -170,11 +172,12 @@ def write(t, seed):
         while not finished.is_set():
             on, k = r.choice(NODES), k + 1
             new = FIRST * (t + 1) + k
-            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n}} for i in range(10)] + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]
+            points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n, "k": k}} for i in range(10)] + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]
             try:
                 call(on, "PUT", C + "/points?wait=true", {"points": points}, timeout=8)
             except (OSError, http.client.HTTPException):
                 stats["unanswered"] += 1
+                unanswered.add((t, k))
                 time.sleep(0.05)
                 continue
             acked[t] = n
@@ -184,9 +187,9 @@ def write(t, seed):
             stats["writes"] += 1
             gap["longest"] = max(gap["longest"], time.time() - begin)
             try:
-                got = call(on, "GET", f"{C}/points/{t * 100}", timeout=3)["payload"]["n"]
-                if got < n:
-                    wrong.append(f"server {on} acknowledged {n} and then showed {got}")
+                got = call(on, "GET", f"{C}/points/{t * 100}", timeout=3)["payload"]
+                if got["n"] < n and (t, got["k"]) not in unanswered:
+                    wrong.append(f"server {on} acknowledged {n} and then showed {got['n']}")
             except (OSError, http.client.HTTPException):
                 pass
             break
@@ -218,9 +221,9 @@ def read(seed):
             values = {p["payload"]["n"] for p in rows} | {p["vector"][0] for p in rows}
             if len(values) > 1:
                 wrong.append(f"server {on} shows half of a write: {values}")
-            strict = call(on, "GET", C + "/points/%d?consistency=all" % (t * 100), timeout=3)["payload"]["n"] if r.random() < 0.2 and floor else floor
-            if strict < floor:
-                wrong.append(f"strict read on {on} shows {strict} after {floor} was acknowledged")
+            strict = call(on, "GET", C + "/points/%d?consistency=all" % (t * 100), timeout=3)["payload"] if r.random() < 0.2 and floor else {"n": floor}
+            if strict["n"] < floor and (t, strict["k"]) not in unanswered:
+                wrong.append(f"strict read on {on} shows {strict['n']} after {floor} was acknowledged")
         except (OSError, http.client.HTTPException):
             stats["failed reads"] += 1
             time.sleep(0.1)

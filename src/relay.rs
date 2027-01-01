@@ -29,6 +29,9 @@ use tokio_rustls::rustls::{self, DigitallySignedStruct, SignatureScheme};
 /// was tried, `maybe` that the write may or may not have been stored.
 pub const RETRY: &str = "x-grauri-retry";
 const FORWARDED: &str = "x-grauri-forwarded";
+/// The time of leading that a request is for. A copy can wait in the network until long after
+/// another instance has carried out the request, and by then the old leader may lead again.
+const TERM: &str = "x-grauri-term";
 /// Asks for the newest state.
 pub const NEWEST: &str = "consistency";
 /// Log position after a write.
@@ -49,6 +52,11 @@ pub struct Relay {
     limit: usize,
     /// Certificate the leader is expected to show, from its beat.
     expected: Arc<Mutex<String>>,
+}
+
+/// The time of leading that a request is for, if it says so.
+pub fn meant_for(headers: &HeaderMap) -> Option<u64> {
+    headers.get(TERM)?.to_str().ok()?.parse().ok()
 }
 
 enum Sent {
@@ -189,6 +197,7 @@ impl Relay {
             return self.pass(r, next).await;
         }
         let forwarded = r.headers().contains_key(FORWARDED);
+        let meant = meant_for(r.headers()).filter(|_| forwarded);
         let reads = self.reads(&r);
         // Repeating these can give the same result. That depends on what is in them.
         let maybe = reads
@@ -245,7 +254,13 @@ impl Relay {
             let sent = if state.leading {
                 // The term is taken first: the instance may stop leading meanwhile.
                 let term = self.ha.term();
-                let mut answer = next.clone().run(build()).await;
+                let number = term.as_ref().map_or(0, |t| t.number());
+                if meant.is_some_and(|m| m != number) {
+                    return self.refuse("this instance does not lead", Some("no"));
+                }
+                let mut r = build();
+                r.headers_mut().insert(TERM, number.into());
+                let mut answer = next.clone().run(r).await;
                 // An answer that needed no write is only right while leading.
                 let confirm = move || term.and_then(|t| t.confirm());
                 if text(answer.headers(), RETRY).is_some() {
@@ -316,6 +331,10 @@ impl Relay {
         let state = self.ha.state();
         if state.leading {
             let term = self.ha.term();
+            let meant = meant_for(r.headers()).filter(|_| r.headers().contains_key(FORWARDED));
+            if meant.is_some_and(|m| term.as_ref().is_none_or(|t| t.number() != m)) {
+                return self.refuse("this instance does not lead", None);
+            }
             let answer = next.run(r).await;
             let confirm = move || term.and_then(|t| t.confirm());
             return match tokio::task::spawn_blocking(confirm).await {
@@ -358,6 +377,7 @@ impl Relay {
         }
         *r.version_mut() = if self.grpc { axum::http::Version::HTTP_2 } else { axum::http::Version::HTTP_11 };
         r.headers_mut().insert(FORWARDED, HeaderValue::from_static("1"));
+        r.headers_mut().insert(TERM, leader.epoch.into());
         if let (false, Some(from)) =
             (r.headers().contains_key("x-forwarded-for"), r.extensions().get::<Source>())
         {

@@ -21,7 +21,7 @@ use grauri::backup::{Backup, Plan};
 use grauri::company::{self, Company, Refused};
 use grauri::group::{self, Group};
 use grauri::ha::{Ha, Settings};
-use grauri::relay::{parts_of, refused, Relay, NEWEST, RETRY};
+use grauri::relay::{meant_for, parts_of, refused, Relay, NEWEST, RETRY};
 use grauri::storage::Storage;
 use grauri::types::{ApiError, Fault};
 use grauri::{

@@ -245,8 +245,10 @@ pub(super) async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Re
     let who = app.keys.check(&app.db, &headers);
     let work = app.clone();
     let strict = headers.contains_key(NEWEST) || args.iter().any(|(k, _)| k == "consistency");
+    let meant = meant_for(&headers);
     let result = tokio::task::spawn_blocking(move || {
         let _turn = turn;
+        let _meant = grauri::db::meant_for(meant);
         let _strict = far::strict(strict);
         let body = match bytes.is_empty() {
             true => Value::Null,
@@ -293,6 +295,7 @@ pub(super) async fn serve(State(app): State<Arc<App>>, req: Request<Body>) -> Re
 
 /// Answers a question of the front about a part of a collection.
 pub(super) async fn part(app: Arc<App>, req: Request<Body>, reads: bool) -> Response {
+    let meant = meant_for(req.headers());
     let (bytes, _held) = match limits::collect(req.into_body(), app.limit.max(64 << 20), reads).await {
         Ok(b) => b,
         Err(why) => return reply(refused(&why), &json!({"status": {"error": why.to_string()}})),
@@ -300,6 +303,7 @@ pub(super) async fn part(app: Arc<App>, req: Request<Body>, reads: bool) -> Resp
     let turn = limits::change(reads).await;
     let work = move || {
         let _turn = turn;
+        let _meant = grauri::db::meant_for(meant);
         let mut told = far::Told::default();
         let raw = far::answer(&app.db, &bytes, reads, &mut told);
         (raw, told.0.filter(|_| app.db.ha.is_some()))

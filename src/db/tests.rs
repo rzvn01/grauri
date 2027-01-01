@@ -982,6 +982,27 @@ fn losing_the_lead_waits_for_changes_without_the_list() {
     assert!(c.gate.is_closed());
 }
 
+/// A request can wait in an instance while that loses the lead and wins it again.
+#[test]
+fn a_change_for_an_earlier_time_of_leading_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, grpc) = ("a:1".to_string(), "a:2".to_string());
+    let ha = Arc::new(Ha::new(Settings { address, grpc, timeout: Duration::from_secs(1) }));
+    let db = Db::join(dir.path(), ha, "a").unwrap();
+    until("it does not lead", || db.leads_now());
+    db.create("c", json!({"vectors": {}})).unwrap();
+    let now = db.engine.read().clone().unwrap().term().unwrap().0;
+    assert_eq!(db.ha.as_ref().unwrap().term().unwrap().number(), now);
+    {
+        let _meant = meant_for(Some(now));
+        put(&db, &[1], 1).unwrap();
+        let _earlier = meant_for(Some(now - 1));
+        assert!(matches!(put(&db, &[1], 2), Err(ApiError::Standby)));
+    }
+    assert_eq!(by(&db, 1), Some(1));
+    put(&db, &[1], 3).unwrap();
+}
+
 /// While everything is loaded again, all collections seem to be missing.
 #[test]
 fn collections_that_are_loaded_are_not_listed_as_deleted() {

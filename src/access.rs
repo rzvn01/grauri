@@ -57,6 +57,8 @@ tokio::task_local! {
     pub static WHO: Access;
     /// Whether it asks for the newest state.
     pub static STRICT: bool;
+    /// The time of leading that it is for.
+    pub static MEANT: Option<u64>;
 }
 
 impl Access {

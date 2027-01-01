@@ -20,6 +20,7 @@ pub use restore::{Moment, Restored, Scratch};
 use role::{known, read_front};
 use update::check_path;
 pub use update::{remove_at, Mode, Own, Selector, Update};
+pub use write::{meant_for, Meant};
 use write::{Kept, OnTheWay, Room};
 
 use crate::accounts::{self, Accounts, Save};

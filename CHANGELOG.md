@@ -18,6 +18,7 @@ Versions below 1.0 can change settings and files between two versions. Every ver
 
 ### Fixed
 
+- With a standby or a group: a write that was acknowledged could be carried out a second time, seconds later, and replace newer values or bring back a deleted point. It happened when the network of the leader was away for a moment and the same instance led again soon after. Requests between the instances now name the leader that they are for.
 - Dashboard: a key that is held down no longer confirms a question. Questions before something is deleted begin at Cancel, and their button is red.
 - Dashboard: a new temporary password or API key is always in view, also below a long list.
 - Dashboard: without a text model, the search asks for the ID of a point. The console shows answers that are not JSON.
