@@ -1,21 +1,21 @@
 /* The loading page, exactly as on the sign-in page and before the app took over. Its colours and faces stay inside it. */
 #boot,
 .boot {
-  --canvas: oklch(93.6% 0.016 295);
-  --panel: oklch(99% 0.014 295);
-  --line: oklch(87% 0.017 295);
-  --fg: oklch(23% 0.028 295);
-  --muted: oklch(46% 0.028 295);
+  --canvas: oklch(95.5% 0.004 295);
+  --panel: oklch(99.5% 0.002 295);
+  --line: oklch(89% 0.006 295);
+  --fg: oklch(24% 0.010 295);
+  --muted: oklch(47% 0.014 295);
   --din: Bahnschrift, 'Barlow Semi', 'Roboto Condensed', 'Arial Narrow', sans-serif;
   color: var(--fg);
   font: 0.9375rem/1.45 'Segoe UI', Selawik, system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
 }
 [data-theme='dark'] :is(#boot, .boot) {
-  --canvas: oklch(17% 0.018 295);
-  --panel: oklch(21% 0.019 295);
-  --line: oklch(30% 0.020 295);
-  --fg: oklch(94% 0.017 295);
-  --muted: oklch(72% 0.024 295);
+  --canvas: oklch(17% 0.004 295);
+  --panel: oklch(22% 0.006 295);
+  --line: oklch(31% 0.010 295);
+  --fg: oklch(94% 0.005 295);
+  --muted: oklch(73% 0.014 295);
 }
 .boot * {
   box-sizing: border-box;
@@ -115,12 +115,12 @@
   border-radius: 12px;
   box-shadow: 0 6px 18px -6px rgb(0 0 0 / 0.5);
 }
-/* The purple light of the sign-in page and the loading screen */
+/* The violet light of the sign-in page and the loading screen */
 :root {
-  --glow-c: oklch(60% 0.24 300);
-  --glow-h: oklch(68% 0.2 325);
-  --glow-m: oklch(78% 0.13 285);
-  --glow-l: oklch(58% 0.2 275);
+  --glow-c: oklch(52% 0.11 295);
+  --glow-h: oklch(68% 0.09 310);
+  --glow-m: oklch(76% 0.07 290);
+  --glow-l: oklch(46% 0.09 285);
 }
 /* Loading screen: a full-screen card over drifting colour light, like the sign-in page */
 .boot {
@@ -257,7 +257,7 @@
   height: 42px;
   border: 0;
   border-radius: 8px;
-  background: linear-gradient(100deg, oklch(52% 0.22 285), oklch(54% 0.24 312));
+  background: #5d4a91;
   color: #fff;
   font: inherit;
   font-weight: 650;

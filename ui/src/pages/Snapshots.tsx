@@ -13,7 +13,7 @@ import { messageOf, pointsText, size, utc } from '@/words'
 export function Snapshots() {
   const { data: all } = useCollections()
   const { data: server } = useInfo()
-  const { edit, create: restores, all: everything } = useRights()
+  const { admin, edit, create, all: everything } = useRights()
   const names = all?.map((c) => c.name) ?? []
   const places: [string, string][] = [...(everything ? [['', '/snapshots'] as [string, string]] : []), ...names.map((n) => [n, link(n) + '/snapshots'] as [string, string])]
   const [of, setOf] = useState<string | null>(null)
@@ -28,7 +28,7 @@ export function Snapshots() {
     },
   })
   const reload = () => client.invalidateQueries({ queryKey: ['snapshots'] })
-  const create = useMutation({ mutationFn: () => call<{ name: string }>('POST', chosen), onSuccess: (s) => { notify(`${s.name} was created`); void reload() }, onError: report })
+  const make = useMutation({ mutationFn: () => call<{ name: string }>('POST', chosen), onSuccess: (s) => { notify(`${s.name} was created`); void reload() }, onError: report })
   const recover = useMutation({
     mutationFn: (s: Snapshot) => call('PUT', s.path + '/recover', { location: `file:///snapshots/${s.of ? s.of + '/' : ''}${s.name}`, replace: true }),
     onSuccess: (_, s) => { notify(s.of ? `${s.of} was restored` : 'The collections were restored'); void client.invalidateQueries({ queryKey: ['collections'] }); void reload() },
@@ -60,7 +60,7 @@ export function Snapshots() {
         {edit && !!places.length && (
           <>
             <Select aria-label="Snapshot of" value={chosen} onChange={(e) => setOf(e.target.value)}>{places.map(([n, p]) => <option key={p} value={p}>{n || 'All collections'}</option>)}</Select>
-            <Button variant="primary" aria-disabled={create.isPending || undefined} onClick={() => create.isPending || create.mutate()}><Plus />{create.isPending ? 'Creating …' : 'Create snapshot'}</Button>
+            <Button variant="primary" aria-disabled={make.isPending || undefined} onClick={() => make.isPending || make.mutate()}><Plus />{make.isPending ? 'Creating …' : 'Create snapshot'}</Button>
           </>
         )}
       </PageHeader>
@@ -76,7 +76,7 @@ export function Snapshots() {
                 <Cell numeric>{size(s.size)}</Cell>
                 <Cell>
                   <RowActions of={s.name} narrow="sm" all={[
-                    restores && { name: recover.isPending && recover.variables === s ? 'Restoring …' : 'Restore', run: () => void restore(s).catch(report) },
+                    (s.of ? create : admin) && { name: recover.isPending && recover.variables === s ? 'Restoring …' : 'Restore', run: () => void restore(s).catch(report) },
                     { name: 'Download', run: () => void download(`${s.path}/${encodeURIComponent(s.name)}`, s.name).catch(report) },
                     edit && { name: 'Delete', run: () => void remove(s).catch(report) },
                   ]} />

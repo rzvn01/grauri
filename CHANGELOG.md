@@ -4,6 +4,16 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
 
+## [Unreleased]
+
+### Changed
+
+- Dashboard: a calmer violet on neutral backgrounds.
+
+### Fixed
+
+- Dashboard: editors no longer see **Restore** next to a snapshot of all collections. Only administrators may restore it, and the server refused it before too.
+
 ## [0.19.0] - 2027-01-01
 
 ### Added

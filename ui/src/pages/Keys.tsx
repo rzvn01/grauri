@@ -36,7 +36,7 @@ export function Keys() {
   const past = (k: ApiKey) => !!k.expires && k.expires * 1000 < Date.now()
   return (
     <>
-      <PageHeader title="API keys" about="One key for each application, sent as api-key. The clients of Qdrant work with them, over REST and gRPC." />
+      <PageHeader title="API keys" about="One key for each application, sent as api-key, over REST and gRPC." />
       <div className="pt-4">{fresh && <ShownOnce name={'Key for ' + fresh.name} secret={fresh.key} note="Shown once. Store it where the application reads its secrets." onCopy={() => notify('Copied')} />}</div>
       <div className="px-(--edge)"><ErrorText>{error ? messageOf(error) : ''}</ErrorText></div>
       {data?.keys.length ? (
