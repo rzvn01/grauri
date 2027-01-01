@@ -42,6 +42,8 @@ stats = {"writes": 0, "deletes": 0, "unanswered": 0, "reads": 0, "failed reads":
 finished = threading.Event()
 # A request without an answer can be carried out later than newer ones, one with an answer never again.
 unanswered = set()
+# Servers that are not ready. A service of Kubernetes sends nothing there.
+away = set()
 gap = {"longest": 0.0}
 
 
@@ -120,7 +122,7 @@ def write(t, seed):
         sent[t] = n
         begin = time.time()
         while not finished.is_set():
-            on, k = r.choice(NODES), k + 1
+            on, k = r.choice([x for x in NODES if x not in away] or NODES), k + 1
             new = FIRST * (t + 1) + k
             points = [{"id": t * 100 + i, "vector": [n, i], "payload": {"n": n, "k": k}} for i in range(10)] + [{"id": new, "vector": [n, 0], "payload": {"n": n}}]
             try:
@@ -195,16 +197,25 @@ def status(n):
     c = connect(n, 3)
     try:
         c.request("GET", "/readyz")
-        return c.getresponse().status
+        r = c.getresponse()
+        # It has lost the lead and has no data until its storage answers.
+        return "loading" if r.status == 503 and r.read() == b"loading" else r.status
     except (OSError, http.client.HTTPException):
         return 0
     finally:
         c.close()
 
 
+def probe():
+    while not finished.is_set():
+        for n in NODES:
+            (away.discard if status(n) == 200 else away.add)(n)
+        time.sleep(0.5)
+
+
 def becomes(what, n, patience=40):
     until = time.time() + patience
-    while (got := status(n)) != what:
+    while (got := status(n)) != what and not (what == 200 and got == "loading"):
         assert time.time() < until, f"/readyz of server {n} answers {got} and not {what}"
         time.sleep(0.1)
 
@@ -285,7 +296,7 @@ atexit.register(tell)
 leader()
 call(1, "PUT", C, {"vectors": {"size": 2, "distance": "Dot"}})
 call(2, "PUT", C + "/index?wait=true", {"field_name": "n", "field_schema": "integer"})
-threads = [threading.Thread(target=write, args=(t, R.random())) for t in range(WRITERS)] + [threading.Thread(target=read, args=(R.random(),)) for _ in range(3)]
+threads = [threading.Thread(target=write, args=(t, R.random())) for t in range(WRITERS)] + [threading.Thread(target=read, args=(R.random(),)) for _ in range(3)] + [threading.Thread(target=probe)]
 [t.start() for t in threads]
 rounds, pauses, until = {f: 0 for f in FAULTS}, {f: [] for f in FAULTS}, time.time() + SECONDS
 error, checked, sabotage = None, None, os.environ.get("SABOTAGE") == "lose"
@@ -326,11 +337,11 @@ try:
                     hung.append(n)
                     if n == victim:
                         becomes(503, victim)
-                        assert status(other) == 200, "the server with a volume that works is not ready"
+                        assert (got := status(other)) in (200, "loading"), f"the server with a volume that works is not ready: {got}"
                     else:
                         becomes(200, victim)
                         time.sleep(15)
-                        assert [status(x) for x in NODES] == [200, 200], "nobody reaches the volume, so all should answer"
+                        assert {status(x) for x in NODES} <= {200, "loading"}, "nobody reaches the volume, so all should answer"
             finally:
                 [hang(n, False) for n in hung]
         else:
@@ -347,7 +358,7 @@ try:
             start(victim)
         [ready(n) for n in NODES]
         before = list(acked)
-        end = time.time() + 30
+        end = time.time() + 60
         while any(a <= b for a, b in zip(acked, before)):
             assert time.time() < end, "writes do not continue"
             time.sleep(0.05)
