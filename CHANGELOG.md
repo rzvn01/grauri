@@ -4,11 +4,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 Versions below 1.0 can change settings and files between two versions. Every version reads the data of the ones before it. The way back is only safe where nothing new was stored: from 0.18 on, a program refuses data that holds entries it does not know, and older programs delete such entries.
 
-## [Unreleased]
+## [0.19.1] - 2027-01-01
 
 ### Changed
 
 - Dashboard: a calmer violet on neutral backgrounds.
+- The documentation and the messages describe Grauri on its own. Nothing changes for clients.
 
 ### Fixed
 
@@ -57,7 +58,7 @@ Upgrade all pods of an installation before you use what is new, and all cells be
 - Snapshots of divided collections.
 - A restore of everything can bring back users and API keys, with `"accounts": true`.
 - The chart can install alert rules (`prometheusRule.enabled`).
-- More requests of Qdrant clients work: older recommendations and discovery in batches and groups, `/cluster`, `/telemetry`, `/issues`. A busy server answers 429 and a time limit 408.
+- More requests of client libraries work: older recommendations and discovery in batches and groups, `/cluster`, `/telemetry`, `/issues`. A busy server answers 429 and a time limit 408.
 - `GET /` and the first line of the log name the commit. The dashboard shows the licences of all packages in the program.
 
 ### Changed
@@ -120,6 +121,7 @@ Upgrade all pods of an installation before you use what is new, and all cells be
 - Keys, users and tokens that see only some documents of a collection.
 - Vectors and payloads on disk with short codes in memory.
 
+[0.19.1]: https://github.com/rzvn01/grauri/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/rzvn01/grauri/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/rzvn01/grauri/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/rzvn01/grauri/releases/tag/v0.18.0

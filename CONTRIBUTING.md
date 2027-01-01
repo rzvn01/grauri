@@ -22,7 +22,7 @@ Open a [feature request](https://github.com/rzvn01/grauri/issues/new/choose) and
 What else matters:
 
 - Nothing may lose an acknowledged write. Changes of storage, takeover, backup or rights need the tests in `tests/nfs`, `tests/group` or `tests/cells` as well.
-- The API stays compatible with Qdrant clients. If something differs on purpose, [docs/compatibility.md](docs/compatibility.md) says so.
+- The client libraries and frameworks that the tests use keep working unchanged. [docs/compatibility.md](docs/compatibility.md) says what the API supports.
 - Documentation changes together with the code. [CHANGELOG.md](CHANGELOG.md) names what users notice.
 - Code of others needs a licence that fits Apache 2.0, and goes into [NOTICE](NOTICE).
 

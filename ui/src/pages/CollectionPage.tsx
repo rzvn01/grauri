@@ -47,7 +47,7 @@ function waysOf(info: Collection, server?: Info): Way[] {
   const within = (n: string) => (n ? ` in ${n}` : '')
   return [
     ...(server?.models ?? []).flatMap((m) => dense.filter((v) => v.size === m.size).map((v) => ({ text: `Meaning${within(v.name)} (${m.name})`, using: v.name, query: (text: string) => ({ text, model: m.name }) }))),
-    ...vectors.filter((v) => v.kind === 'sparse').map((v) => ({ text: `Words in ${v.name} (BM25)`, using: v.name, query: (text: string) => ({ text, model: 'qdrant/bm25' }) })),
+    ...vectors.filter((v) => v.kind === 'sparse').map((v) => ({ text: `Words in ${v.name} (BM25)`, using: v.name, query: (text: string) => ({ text, model: 'bm25' }) })),
     ...Object.entries(info.payload_schema).filter(([, s]) => s.data_type === 'text' && s.params?.scoring).map(([f]) => ({ text: `Words in the field ${f}`, using: f, query: (text: string) => ({ text }) })),
     ...vectors.filter((v) => v.kind !== 'sparse' || !dense.length).map((v) => ({ text: `Like the point with this ID${v.name ? ', by ' + v.name : ''}`, using: v.name, query: idOf })),
   ]

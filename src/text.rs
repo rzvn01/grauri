@@ -276,12 +276,12 @@ pub fn is_document(v: &Value) -> bool {
     v["text"].is_string() && v["model"].is_string()
 }
 
-/// The sparse vector of a text, for the model `qdrant/bm25`.
+/// The sparse vector of a text, for the model `bm25`, which clients also call `qdrant/bm25`.
 pub fn embed(v: &Value, query: bool) -> ApiResult<Vector> {
     let model = v["model"].as_str().unwrap_or_default().to_lowercase();
     if model != "qdrant/bm25" && model != "bm25" {
         return Err(bad(format!(
-            "the model `{model}` is not available; besides `qdrant/bm25`, the server has the models in GRAURI_MODELS"
+            "the model `{model}` is not available; besides `bm25`, the server has the models in GRAURI_MODELS"
         )));
     }
     let o = &v["options"];

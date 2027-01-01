@@ -1,4 +1,4 @@
-//! The routes of the REST API. Clients for Qdrant can use them.
+//! The routes of the REST API.
 use crate::access::{only_reads, Access};
 use crate::backup::Backup;
 use crate::collection::{ignored_settings, FULL_SCAN_KB};

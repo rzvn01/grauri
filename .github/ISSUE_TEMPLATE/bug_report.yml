@@ -25,7 +25,7 @@ body:
     attributes:
       label: Version
       description: The values of build and commit in the answer of GET /
-      placeholder: 0.19.0, 540bd0c
+      placeholder: 0.19.1, 3446680
     validations:
       required: true
   - type: dropdown

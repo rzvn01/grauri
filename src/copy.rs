@@ -1,5 +1,5 @@
 //! `grauri copy`: moves collections from one server to another. Both can be Grauri
-//! or Qdrant, because only their common REST interface is used.
+//! or another server with the same REST interface.
 use crate::s3::{roots, Connector};
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -12,7 +12,7 @@ pub const USAGE: &str = "\
 usage: grauri copy <from> <to> [collection] ...
 
 Copies collections with their settings, indexes, points and aliases, for example
-  grauri copy http://qdrant:6333 http://grauri:6333
+  grauri copy http://old-server:6333 http://grauri:6333
 Without names, all collections are copied. Collections that exist at the target are
 not touched, unless --continue is given: then their points are written again. Stop
 changes at the source first, or run it a second time with --continue.

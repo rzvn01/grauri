@@ -20,7 +20,7 @@ export function About() {
           {facts.map(([k, v]) => <div key={k} className="contents"><dt className="text-muted">{k}</dt><dd className="wrap-anywhere">{v}</dd></div>)}
         </dl>
       </Part>
-      <Part title="Licences" about={<>Grauri is independent and not affiliated with Qdrant Solutions GmbH. <a className="text-action underline underline-offset-3" href="./licenses.txt" target="_blank" rel="noreferrer">Licences of the packages in this dashboard</a> and <a className="text-action underline underline-offset-3" href="./licenses-server.txt" target="_blank" rel="noreferrer">in the server</a></>} />
+      <Part title="Licences" about={<><a className="text-action underline underline-offset-3" href="./licenses.txt" target="_blank" rel="noreferrer">Licences of the packages in this dashboard</a> and <a className="text-action underline underline-offset-3" href="./licenses-server.txt" target="_blank" rel="noreferrer">in the server</a></>} />
     </>
   )
 }

@@ -88,7 +88,7 @@ token = jwt.encode({"exp": int(time.time()) + 3600, "access": [], "grauri_docume
 
 Some things stay visible: names and settings of the collection, with its fields that have an index, and how long an answer takes, which grows with the number of all points and with how many of them contain a searched word. If that is too much, use a collection of its own. Whoever may change points can also change the field that a rule looks at.
 
-Create a payload index for the field of the rule, or every search reads the payload of all points it meets. Versions of Grauri without this function, and Qdrant, give such keys and tokens no access to the limited collections.
+Create a payload index for the field of the rule, or every search reads the payload of all points it meets. Versions of Grauri without this function give such keys and tokens no access to the limited collections.
 
 ## Inside a cluster
 

@@ -1,8 +1,8 @@
 # Grauri
 
-[![Build](https://github.com/rzvn01/grauri/actions/workflows/build.yml/badge.svg)](https://github.com/rzvn01/grauri/actions/workflows/build.yml) [![License](https://img.shields.io/badge/license-Apache%202.0-6d3fc8)](LICENSE)
+[![Build](https://github.com/rzvn01/grauri/actions/workflows/build.yml/badge.svg)](https://github.com/rzvn01/grauri/actions/workflows/build.yml) [![License](https://img.shields.io/badge/license-Apache%202.0-5d4a91)](LICENSE)
 
-A vector database that keeps its data safe on network file systems (NFS). It is an independent database written in Rust, with a REST and a gRPC API. The API is compatible with Qdrant clients, so you can use the client libraries and frameworks that exist already.
+A vector database that keeps its data safe on network file systems (NFS). It is an independent database written in Rust, with a REST and a gRPC API. You can use it with client libraries and frameworks that exist already, such as LangChain, LlamaIndex and n8n.
 
 *Grauri* is Romanian for starlings. In a flock, each bird follows its nearest neighbours.
 
@@ -15,7 +15,7 @@ A vector database that keeps its data safe on network file systems (NFS). It is 
 - Filters on payload fields, grouping, facets, recommendations, MMR and score formulas
 - Compression to 8, 4, 2 or 1 bits per dimension for large collections, with originals on disk
 - Embedding models inside the server: send texts instead of vectors
-- `grauri copy` moves collections from Qdrant and back
+- `grauri copy` moves collections from one server to another
 - Scheduled backups to S3 that upload only new data
 - A dashboard in the browser with users, roles and API keys, at `/dashboard`
 - TLS, a second API key that can only read, tokens with rights for single collections, snapshots and Prometheus metrics
@@ -32,7 +32,7 @@ cd grauri
 docker compose up
 ```
 
-Then use any client for Qdrant, here the one for Python (`pip install qdrant-client`):
+Then store and search from Python (`pip install qdrant-client`). [Other languages](https://grauri.com/docs/clients) work too:
 
 ```python
 from qdrant_client import QdrantClient, models
@@ -56,7 +56,7 @@ This setup has no API key, so keep it on your own computer.
 The full documentation is at **[grauri.com](https://grauri.com/docs/about)**. In this repository:
 
 - [Settings](docs/settings.md)
-- [Compatibility with Qdrant](docs/compatibility.md)
+- [Supported features](docs/compatibility.md)
 - [Access and encryption](docs/access.md)
 - [Technical notes](docs/technical.md): storage, memory, backups, limits and tests
 - [Changelog](CHANGELOG.md)
@@ -67,4 +67,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug, build and test. 
 
 ## License
 
-[Apache License 2.0](LICENSE). Grauri is an independent project: it is not a fork of Qdrant and not affiliated with Qdrant Solutions GmbH. [NOTICE](NOTICE) lists the files that come from Qdrant.
+[Apache License 2.0](LICENSE). [NOTICE](NOTICE) lists the files that come from other projects, with their licences.

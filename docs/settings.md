@@ -49,7 +49,7 @@ Certificate files are checked every minute. A renewed certificate is used for ne
 
 ## Collections
 
-These settings of a collection have an effect. Other settings of Qdrant are accepted and listed under `warnings` in the collection info where they make a difference.
+These settings of a collection have an effect. Other settings are accepted and listed under `warnings` in the collection info where they make a difference.
 
 | Setting | Effect |
 | --- | --- |
