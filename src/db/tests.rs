@@ -982,6 +982,36 @@ fn losing_the_lead_waits_for_changes_without_the_list() {
     assert!(c.gate.is_closed());
 }
 
+/// While everything is loaded again, all collections seem to be missing.
+#[test]
+fn collections_that_are_loaded_are_not_listed_as_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    db.create("c", json!({"vectors": {}})).unwrap();
+    let c = db.get("c").unwrap();
+    let all: BTreeMap<String, _> = (0..500).map(|n| (format!("c{n}"), c.clone())).collect();
+    for name in all.keys().map(String::as_str).chain(["gone"]) {
+        std::fs::create_dir_all(db.snapshots.join(name)).unwrap();
+        std::fs::write(db.snapshots.join(name).join("x.snapshot"), "").unwrap();
+    }
+    let (mut refused, end) = (0, Instant::now() + Duration::from_secs(60));
+    for round in (0..200).cycle() {
+        *db.collections.write() = all.clone();
+        let found = std::thread::scope(|s| {
+            let list = s.spawn(|| crate::snapshot::deleted(&db));
+            std::thread::sleep(Duration::from_micros(round * 10));
+            db.clear();
+            list.join().unwrap()
+        });
+        // One that begins only now finds nothing. With standbys, it is refused because not all is loaded.
+        refused += usize::from(matches!(found, Err(ApiError::Standby)));
+        if refused == 20 {
+            break;
+        }
+        assert!(Instant::now() < end, "only {refused} lists were refused");
+    }
+}
+
 /// Searches that begin while the indexer waits behind a long one.
 #[test]
 fn work_in_the_background_holds_up_no_searches() {
