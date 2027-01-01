@@ -627,8 +627,8 @@ pub struct Turn {
     leader: Leader,
     /// Nobody waits for changes any longer that may still become final.
     over: AtomicBool,
-    /// When the last question to the others began, and whether the answer was yes.
-    asked: Mutex<Option<(Instant, bool)>>,
+    /// When the last question to the others began, and the last entry if the answer was yes.
+    asked: Mutex<Option<(Instant, Option<u64>)>>,
 }
 
 impl Turn {
@@ -647,13 +647,15 @@ impl Turn {
         if over() {
             return None;
         }
-        if let Some((_, yes)) = asked.filter(|(at, _)| *at >= came) {
-            return if yes { applied() } else { None };
+        if let Some((_, last)) = asked.filter(|(at, _)| *at >= came) {
+            // Not what the metrics say: they can be older than the write that the caller has just made.
+            return last;
         }
         let begin = Instant::now();
         let found = self.group.newest().filter(|(leader, _)| *leader == self.leader && !over());
-        *asked = Some((begin, found.is_some()));
-        Some(found?.1.max(applied()?))
+        let last = found.and_then(|(_, last)| Some(last.max(applied()?)));
+        *asked = Some((begin, last));
+        last
     }
 }
 
@@ -696,5 +698,59 @@ impl Lead for Turn {
             && m.vote.leader_id().to_committed() == self.leader
             && heard
             && !self.over.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    /// A standby answers by itself once it has everything up to this position. If it were too low,
+    /// the client could see an older value than the one that it has just stored.
+    #[test]
+    fn the_position_after_a_write_covers_the_write() {
+        let d = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let own = Member { name: "a".into(), address: "127.0.0.1:1".into(), grpc: String::new() };
+        let settings = Settings {
+            own,
+            all: vec!["a:1".into()],
+            secret: "secret of the test".into(),
+            timeout: Duration::from_secs(2),
+            fingerprint: String::new(),
+            made: String::new(),
+            storage: Storage::watch(d.path()),
+        };
+        let group = Group::open(d.path(), settings, runtime.handle().clone()).unwrap();
+        let (engine, at) = state::tests::open(d.path());
+        group.start(engine, at).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let turn = loop {
+            if let Some(turn) = group.begin() {
+                break turn;
+            }
+            assert!(Instant::now() < end, "nobody leads");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let first = turn.confirm().unwrap();
+        let (stored, low) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..400 {
+                        let op = Op::Put(b"x".to_vec(), b"y".to_vec());
+                        turn.clone().propose(vec![op]).unwrap().wait().unwrap();
+                        // Each of these is an entry of its own, and all of them are final.
+                        let least = first + stored.fetch_add(1, Ordering::SeqCst) + 1;
+                        if turn.confirm().unwrap() < least {
+                            low.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(low.load(Ordering::SeqCst), 0, "positions that were too low, of 6400");
+        turn.end();
     }
 }

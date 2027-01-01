@@ -13,6 +13,7 @@ Versions below 1.0 can change settings and files between two versions. Every ver
 
 ### Fixed
 
+- With a volume for each pod: in rare cases, a pod that does not lead could show the state before a write that it had just confirmed. Now it answers by itself only once it has that write.
 - Dashboard: editors no longer see **Restore** next to a snapshot of all collections. Only administrators may restore it, and the server refused it before too.
 
 ## [0.19.0] - 2027-01-01
